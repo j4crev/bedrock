@@ -129,7 +129,7 @@ jobs:
       - name: Install clang-17, lld-17 & llvm-17
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-17 lld-17 llvm-17
+          sudo apt-get install -y --no-install-recommends clang-17 lld-17 llvm-17 libclang-rt-17-dev
           mkdir -p "$RUNNER_TEMP/llvm17-bin"
           ln -sf "$(command -v clang-17)" "$RUNNER_TEMP/llvm17-bin/clang"
           ln -sf "$(command -v llvm-profdata-17)" "$RUNNER_TEMP/llvm17-bin/llvm-profdata"
