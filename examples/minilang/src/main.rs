@@ -223,6 +223,7 @@ mod tests {
                 .expect("build geometry binary");
             let out = Command::new(&bin).output().expect("run geometry binary");
             let _ = fs::remove_file(&bin);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
             assert!(out.status.success());
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert_eq!(stdout.trim(), "geometry demo\n45\n25.25\n10\n3.50");

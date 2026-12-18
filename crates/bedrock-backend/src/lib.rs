@@ -351,6 +351,20 @@ mod tests {
     use super::*;
     use bedrock_ir::{parse_module, verify_module};
 
+    fn is_llvm_bitcode(bytes: &[u8]) -> bool {
+        if bytes.starts_with(b"BC\xc0\xde") {
+            return true;
+        }
+        // Darwin/Mach-O bitcode wrapper header (20 bytes):
+        // magic = 0x0B17C0DE (LE: DE C0 17 0B), with raw `BC\xc0\xde` payload at `offset`.
+        if bytes.len() >= 20 && bytes.starts_with(b"\xde\xc0\x17\x0b") {
+            let offset = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            return offset.checked_add(4).and_then(|end| bytes.get(offset..end))
+                == Some(b"BC\xc0\xde");
+        }
+        false
+    }
+
     #[test]
     fn llvm_emitter_emits_simd_alias_scopes_and_musttail() {
         let src = r#"
@@ -528,7 +542,8 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
         let e_machine = u16::from_le_bytes([arm_obj.bytes[18], arm_obj.bytes[19]]);
         assert_eq!(e_machine, 183, "expected EM_AARCH64 (183), got {e_machine}");
 
-        // 3. ThinLTO bitcode emission produces LLVM bitcode wrapper/magic (`BC\xc0\xde`)
+        // 3. ThinLTO bitcode emission produces raw LLVM bitcode (`BC\xc0\xde`) or a
+        // Darwin/Mach-O bitcode wrapper (`0x0B17C0DE` LE -> `BC\xc0\xde` at header offset).
         let lto_opts = CompileOptions {
             module_name: "math_lto".to_string(),
             opt_level: OptLevel::Speed,
@@ -537,11 +552,10 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             lto: LtoMode::Thin,
         };
         let lto_obj = LlvmBackend::new().compile(&m, &lto_opts).unwrap();
-        assert!(lto_obj.bytes.len() >= 4);
-        assert_eq!(
-            &lto_obj.bytes[0..4],
-            b"BC\xc0\xde",
-            "ThinLTO object should start with LLVM bitcode magic"
+        assert!(
+            is_llvm_bitcode(&lto_obj.bytes),
+            "ThinLTO object should start with LLVM bitcode or wrapper magic, got {:?}",
+            &lto_obj.bytes[..lto_obj.bytes.len().min(24)]
         );
 
         // 4. TargetSpec validation rejects flag/IR injection

@@ -1964,11 +1964,23 @@ fn @main(%argc: i32, %argv: ptr) -> i32 @loc("demo.lang":15:1) {{
 
     // Portable DWARF inspection (Linux `readelf` / `llvm-dwarfdump`, macOS `dwarfdump`).
     if cfg!(target_os = "macos") {
+        let dsym_dwarf = std::path::PathBuf::from(format!("{}.dSYM", dbg_bin.display()))
+            .join("Contents/Resources/DWARF")
+            .join(dbg_bin.file_name().unwrap());
+        let target = if dsym_dwarf.exists() {
+            &dsym_dwarf
+        } else {
+            &dbg_bin
+        };
         let dd = Command::new("dwarfdump")
-            .args(["--debug-line", "--debug-info", dbg_bin.to_str().unwrap()])
+            .args(["--debug-line", "--debug-info", target.to_str().unwrap()])
             .output()
             .unwrap();
-        assert!(dd.status.success());
+        assert!(
+            dd.status.success(),
+            "dwarfdump failed:\n{}",
+            String::from_utf8_lossy(&dd.stderr)
+        );
         let txt = String::from_utf8_lossy(&dd.stdout);
         assert!(
             txt.contains("demo.lang"),
@@ -2225,7 +2237,18 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {{
         "ThinLTO emit-obj failed:\n{}",
         String::from_utf8_lossy(&lto_cmd.stderr)
     );
-    assert_eq!(&fs::read(&lto_obj).unwrap()[0..4], b"BC\xc0\xde");
+    let lto_bytes = fs::read(&lto_obj).unwrap();
+    let is_bc = lto_bytes.starts_with(b"BC\xc0\xde")
+        || (lto_bytes.len() >= 20 && lto_bytes.starts_with(b"\xde\xc0\x17\x0b") && {
+            let off = u32::from_le_bytes([lto_bytes[8], lto_bytes[9], lto_bytes[10], lto_bytes[11]])
+                as usize;
+            off.checked_add(4).and_then(|end| lto_bytes.get(off..end)) == Some(b"BC\xc0\xde")
+        });
+    assert!(
+        is_bc,
+        "ThinLTO object should start with LLVM bitcode or Darwin wrapper magic, got {:?}",
+        &lto_bytes[..lto_bytes.len().min(24)]
+    );
 
     let has_thinlto_linker = cfg!(target_os = "macos")
         || Command::new("ld.lld")

@@ -655,6 +655,20 @@ pub fn compile_modules_with_stats(
                     stderr: String::from_utf8_lossy(&link_out.stderr).into_owned(),
                 });
             }
+
+            // On macOS, Mach-O `ld` does not copy DWARF sections into linked binaries; it
+            // records `N_OSO` debug-map pointers to the input `.o` files. Run `dsymutil`
+            // before `temp_dir` is dropped so debuggers and `dwarfdump` get a `.dSYM` bundle.
+            if cfg.debug_info && target_is_macos && cfg!(target_os = "macos") {
+                if let Ok(dsym_out) = Command::new("dsymutil").arg(output_path).output() {
+                    if !dsym_out.status.success() {
+                        return Err(DriverError::Linker {
+                            linker: "dsymutil".to_string(),
+                            stderr: String::from_utf8_lossy(&dsym_out.stderr).into_owned(),
+                        });
+                    }
+                }
+            }
         }
     }
 
