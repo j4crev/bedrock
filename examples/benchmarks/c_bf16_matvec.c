@@ -41,10 +41,16 @@ int main(void) {
     float *y = (float *)aligned_alloc(64, rows * sizeof(float));
     if (!w || !q || !y) return 1;
 
+    // Periodic 64-entry bf16 LUT matching `bedrock_bf16_matvec.brir`
+    uint16_t lut[64] __attribute__((aligned(64)));
+    for (size_t i = 0; i < 64; i++) {
+        lut[i] = f32_to_bf16((float)(i & 31) * 0.03125f);
+    }
     for (size_t r = 0; r < rows; r++) {
         uint16_t *row = w + r * dim;
-        for (size_t c = 0; c < dim; c++) {
-            row[c] = f32_to_bf16((float)((r + c) & 31) * 0.03125f);
+        const uint16_t *pat = lut + (r & 31);
+        for (size_t c = 0; c < dim; c += 32) {
+            memcpy(row + c, pat, 32 * sizeof(uint16_t));
         }
     }
     for (size_t c = 0; c < dim; c++) {

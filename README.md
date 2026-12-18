@@ -10,17 +10,17 @@ A toolkit for building and maintaining compiled native languages. Bedrock provid
 
 ## Benchmarks
 
-Head-to-head against equivalent C baselines compiled with the **same `clang` backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.2.0`, best of 5):
+Head-to-head against algorithmically identical C baselines compiled with the **same `clang` backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.2.0`, best of 5):
 
 | Benchmark | Bedrock (`-O3 --cpu=native`) | C Baseline (`clang -O3`) | Speedup vs C |
 | :--- | ---: | ---: | ---: |
-| **128 MB newline scan** (wide-SIMD / auto-SIMD) | 17.53 ms / 19.25 ms | 19.21 ms (`mmap` loop) | **1.10×** / 1.00× |
-| **10M-row 6-field analytics** (auto SoA + dead-col elim) | 17.78 ms | 19.69 ms (manual SoA) / 64.33 ms (AoS) | **1.11×** / **3.62×** |
-| **128 MB literal grep** (`stream_find_eq` + `ctz`) | 17.11 ms | 16.49 ms (`memchr`/`memcmp`) | 0.96× (**1.27×** vs `rg`) |
-| **16384×1024 `f32` MatVec** (×20, 671M FLOPs) | 58.13 ms | 60.57 ms (`-ffast-math`) | **1.04×** |
-| **2.5M-row CSV column sum** (54.7 MB) | 36.26 ms | 41.67 ms (`mmap` scanner) | **1.15×** (**11.9×** vs `awk`) |
-| **50M-opcode bytecode VM** (`musttail` `tailcc`) | 25.18 ms | 29.14 ms (computed-goto) / 47.05 ms (`switch`) | **1.16×** / **1.87×** |
-| **16384×1024 `bf16` MatVec** (×20, 671M FLOPs) | 20.40 ms | 23.56 ms (`-ffast-math`) | **1.15×** |
+| **128 MB newline scan** (auto-SIMD / wide-SIMD) | 22.03 ms / 22.11 ms | 24.93 ms (`mmap` loop) | **1.13×** / **1.13×** |
+| **10M-row 6-field analytics** (auto SoA + dead-col elim) | 18.50 ms | 19.58 ms (manual SoA) / 63.02 ms (AoS) | **1.06×** / **3.41×** |
+| **128 MB literal grep** (`stream_find_eq` + `ctz`) | 18.18 ms | 18.83 ms (`memchr`/`memcmp`) | **1.04×** (**1.21×** vs `rg`) |
+| **16384×1024 `f32` MatVec** (×20, 671M FLOPs) | 58.87 ms | 59.81 ms (4-row `-ffast-math`) | **1.02×** |
+| **2.5M-row CSV column sum** (54.7 MB) | 37.04 ms | 44.64 ms (`mmap` scanner) | **1.21×** (**11.3×** vs `awk`) |
+| **50M-opcode bytecode VM** (`musttail` `tailcc`) | 25.25 ms | 28.54 ms (computed-goto) / 48.58 ms (`switch`) | **1.13×** / **1.92×** |
+| **16384×1024 `bf16` MatVec** (×20, 671M FLOPs) | 20.80 ms | 21.64 ms (`-ffast-math`) | **1.04×** |
 
 See [examples/benchmarks/README.md](examples/benchmarks/README.md) for all baselines (`wc`, `grep`, `rg`, `awk`) and reproduce locally with `python3 examples/benchmarks/run.py`.
 

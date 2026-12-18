@@ -40,12 +40,12 @@ int main(int argc, char **argv) {
             }
             if (cur < end && *cur == ',') cur++;
 
-            uint64_t amt = 0;
-            while (cur < end && *cur >= '0' && *cur <= '9') {
-                amt = amt * 10 + (uint64_t)(*cur - '0');
-                cur++;
-            }
             if (age >= 21) {
+                uint64_t amt = 0;
+                while (cur < end && *cur >= '0' && *cur <= '9') {
+                    amt = amt * 10 + (uint64_t)(*cur - '0');
+                    cur++;
+                }
                 sum += amt;
             }
             while (cur < end && *cur != '\n') cur++;

@@ -12,17 +12,17 @@ Requires `cargo` and `clang` 17+ on `PATH` (or `BEDROCK_CLANG`). Every benchmark
 
 ## Results (Bedrock 0.2.0)
 
-Measured on Linux `x86_64` (**AMD EPYC 9354P**, `Debian clang 19.1.7`, warm page cache, best of 5 iterations; all outputs verified identical):
+Measured on Linux `x86_64` (**AMD EPYC 9354P**, `Debian clang 19.1.7`, warm page cache, best of 5 iterations; algorithmically matched C baselines with identical initialization/skip logic, all outputs verified identical):
 
 | # | Workload | Bedrock (`-O3 --cpu=native`) | C Baseline (`clang -O3 -march=native`) | CLI / Other Baselines | Bedrock vs C |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **128.9 MB newline scan** | **17.53 ms** (7.71 GB/s, wide-SIMD)<br>19.25 ms (7.02 GB/s, auto-SIMD) | 19.21 ms (7.04 GB/s, `mmap` loop) | GNU `wc -l`: 20.11 ms (6.72 GB/s) | **1.10×** (wide-SIMD)<br>1.00× (auto-SIMD) |
-| 2 | **10M-row 6-field analytics** | **17.78 ms** (SoA + dead-col elim) | 19.69 ms (manual 2-col SoA)<br>64.33 ms (AoS struct array) | — | **1.11×** vs C SoA<br>**3.62×** vs C AoS |
-| 3 | **128.0 MB literal grep** (2,300 hits) | **17.11 ms** (7.85 GB/s) | **16.49 ms** (8.14 GB/s, `memchr`/`memcmp`) | `rg -F`: 21.81 ms (6.16 GB/s)<br>GNU `grep -F`: 44.96 ms (2.99 GB/s) | 0.96× vs C<br>**1.27×** vs `rg` · **2.63×** vs `grep` |
-| 4 | **16384×1024 `f32` MatVec** (×20, 671M FLOPs) | **58.13 ms** (11.55 GFLOP/s) | 60.57 ms (11.08 GFLOP/s, `-ffast-math`) | — | **1.04×** |
-| 5 | **2.5M-row CSV column sum** (54.7 MB) | **36.26 ms** (1.58 GB/s) | 41.67 ms (1.38 GB/s, `mmap` scanner) | `awk -F,`: 431.32 ms (0.13 GB/s) | **1.15×** vs C<br>**11.9×** vs `awk` |
-| 6 | **50M-opcode bytecode VM** | **25.18 ms** (1,985.8 Mops/s, `musttail`) | 29.14 ms (1,715.6 Mops/s, computed-goto)<br>47.05 ms (1,062.7 Mops/s, `switch`) | — | **1.16×** vs computed-goto<br>**1.87×** vs `switch` |
-| 7 | **16384×1024 `bf16` MatVec** (×20, 671M FLOPs) | **20.40 ms** (32.90 GFLOP/s) | 23.56 ms (28.48 GFLOP/s, `-ffast-math`) | — | **1.15×** |
+| 1 | **128.9 MB newline scan** | **22.03 ms** (6.14 GB/s, auto-SIMD)<br>22.11 ms (6.11 GB/s, wide-SIMD) | 24.93 ms (5.42 GB/s, `mmap` loop) | GNU `wc -l`: 24.26 ms (5.57 GB/s) | **1.13×** (auto-SIMD)<br>**1.13×** (wide-SIMD) |
+| 2 | **10M-row 6-field analytics** | **18.50 ms** (SoA + dead-col elim) | 19.58 ms (manual 2-col SoA)<br>63.02 ms (AoS struct array) | — | **1.06×** vs C SoA<br>**3.41×** vs C AoS |
+| 3 | **128.0 MB literal grep** (2,300 hits) | **18.18 ms** (7.39 GB/s) | 18.83 ms (7.13 GB/s, `memchr`/`memcmp`) | `rg -F`: 21.93 ms (6.12 GB/s)<br>GNU `grep -F`: 44.93 ms (2.99 GB/s) | **1.04×** vs C<br>**1.21×** vs `rg` · **2.47×** vs `grep` |
+| 4 | **16384×1024 `f32` MatVec** (×20, 671M FLOPs) | **58.87 ms** (11.40 GFLOP/s) | 59.81 ms (11.22 GFLOP/s, 4-row `-ffast-math`) | — | **1.02×** |
+| 5 | **2.5M-row CSV column sum** (54.7 MB) | **37.04 ms** (1.55 GB/s) | 44.64 ms (1.28 GB/s, `mmap` scanner) | `awk -F,`: 417.19 ms (0.14 GB/s) | **1.21×** vs C<br>**11.3×** vs `awk` |
+| 6 | **50M-opcode bytecode VM** | **25.25 ms** (1,980.0 Mops/s, `musttail`) | 28.54 ms (1,752.1 Mops/s, computed-goto)<br>48.58 ms (1,029.2 Mops/s, `switch`) | — | **1.13×** vs computed-goto<br>**1.92×** vs `switch` |
+| 7 | **16384×1024 `bf16` MatVec** (×20, 671M FLOPs) | **20.80 ms** (32.26 GFLOP/s) | 21.64 ms (31.01 GFLOP/s, `-ffast-math`) | — | **1.04×** |
 
 ## What Each Benchmark Measures
 
