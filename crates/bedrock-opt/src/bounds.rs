@@ -538,6 +538,7 @@ fn incoming_args_for_block(
 
 /// Checks whether a header block `bi` gates its body (which reaches back-edge `pred`) with an
 /// upper-bound check proving `param + step` cannot overflow signed integer max.
+#[allow(clippy::too_many_arguments)]
 fn back_edge_step_cannot_wrap(
     func: &Function,
     cfg: &CfgInfo,

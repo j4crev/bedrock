@@ -299,10 +299,10 @@ fn collect_sysv_leaves(ty: &CType, base_off: u32, abi: CAbi, out: &mut Vec<(u32,
 fn has_unaligned_field(ty: &CType, base_off: u32, abi: CAbi) -> bool {
     match ty {
         CType::Bool | CType::I8 | CType::U8 => false,
-        CType::I16 | CType::U16 => base_off % 2 != 0,
-        CType::I32 | CType::U32 | CType::F32 => base_off % 4 != 0,
-        CType::I64 | CType::U64 | CType::F64 | CType::Ptr => base_off % 8 != 0,
-        CType::I128 | CType::U128 => base_off % 16 != 0,
+        CType::I16 | CType::U16 => !base_off.is_multiple_of(2),
+        CType::I32 | CType::U32 | CType::F32 => !base_off.is_multiple_of(4),
+        CType::I64 | CType::U64 | CType::F64 | CType::Ptr => !base_off.is_multiple_of(8),
+        CType::I128 | CType::U128 => !base_off.is_multiple_of(16),
         CType::Array(elem, len) => {
             if *len == 0 {
                 return false;
@@ -1407,6 +1407,7 @@ pub fn emit_c_call(
 
 /// Emits a variadic C-ABI call through `b`, automatically applying C default argument promotions
 /// (`f32 -> f64`, `bool`/`i8`/`u8`/`i16`/`u16` -> `i32`) to every variadic argument.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_c_call_variadic(
     b: &mut IrBuilder<'_>,
     callee: impl Into<Callee>,

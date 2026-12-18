@@ -189,7 +189,12 @@ int main(int argc, char **argv) {
 "#;
     fs::write(&host_c, c_source).unwrap();
 
-    let mut clang = Command::new("clang");
+    let clang_bin = std::env::var("BEDROCK_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let use_sanitizers = std::env::var("BEDROCK_CAPI_SANITIZERS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let mut clang = Command::new(&clang_bin);
     clang.args([
         "-std=c99",
         "-Wall",
@@ -202,6 +207,13 @@ int main(int argc, char **argv) {
         "-o",
         host_bin.to_str().unwrap(),
     ]);
+    if use_sanitizers {
+        clang.args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-g",
+        ]);
+    }
 
     #[cfg(target_os = "linux")]
     clang.args(["-lpthread", "-ldl", "-lm"]);
@@ -218,8 +230,15 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
-    let host_run = Command::new(&host_bin)
-        .arg(&produced_bin)
+    let mut host_cmd = Command::new(&host_bin);
+    host_cmd.arg(&produced_bin);
+    if use_sanitizers {
+        // Avoid false positives from Rust std/test globals while still catching real leaks/UB/OOB.
+        host_cmd.env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+        #[cfg(target_os = "linux")]
+        host_cmd.env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1");
+    }
+    let host_run = host_cmd
         .output()
         .expect("failed to execute C host compiler");
     assert!(
@@ -244,8 +263,9 @@ int main(int argc, char **argv) {
 #[test]
 fn header_is_clean_c99_and_cpp17() {
     let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/bedrock.h");
+    let clang_bin = std::env::var("BEDROCK_CLANG").unwrap_or_else(|_| "clang".to_string());
     for (lang, std_flag) in [("c-header", "-std=c99"), ("c++-header", "-std=c++17")] {
-        let out = Command::new("clang")
+        let out = Command::new(&clang_bin)
             .args([
                 "-x",
                 lang,

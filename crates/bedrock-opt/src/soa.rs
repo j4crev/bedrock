@@ -245,11 +245,7 @@ pub fn lower_soa_module(module: &mut Module) {
                     Inst::SoaFree {
                         deallocator: Some(d),
                         ..
-                    } => {
-                        if !func_addr_vals.contains(d) {
-                            needs_libc_free = true;
-                        }
-                    }
+                    } if !func_addr_vals.contains(d) => needs_libc_free = true,
                     _ => {}
                 }
             }

@@ -16,6 +16,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-lint-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run clippy (warnings as errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -64,6 +94,12 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
 
+      - name: Run C API static-link test under ASan/UBSan (Linux)
+        if: runner.os == 'Linux'
+        env:
+          BEDROCK_CAPI_SANITIZERS: "1"
+        run: cargo test -p bedrock-capi --test c_static_link
+
       - name: Run workspace tests (release)
         run: cargo test --workspace --release
 
@@ -79,3 +115,46 @@ jobs:
             echo "Checking $f"
             ./target/release/bedrock check "$f"
           done
+
+  clang-17-floor:
+    name: Clang 17 Floor (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang-17, lld-17 & llvm-17
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-17 lld-17 llvm-17
+          mkdir -p "$RUNNER_TEMP/llvm17-bin"
+          ln -sf "$(command -v clang-17)" "$RUNNER_TEMP/llvm17-bin/clang"
+          ln -sf "$(command -v llvm-profdata-17)" "$RUNNER_TEMP/llvm17-bin/llvm-profdata"
+          echo "$RUNNER_TEMP/llvm17-bin" >> "$GITHUB_PATH"
+          echo "BEDROCK_CLANG=$RUNNER_TEMP/llvm17-bin/clang" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-clang17-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-clang17-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Run workspace tests against Clang 17
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace

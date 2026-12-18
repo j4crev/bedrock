@@ -716,7 +716,7 @@ int32_t c_check_variadic(const char *fmt, ...) {
             &mut mb,
             "c_read_packed",
             "c_read_packed",
-            &[packed_cty.clone()],
+            std::slice::from_ref(&packed_cty),
             Some(&CType::I32),
             abi,
         );
@@ -724,7 +724,7 @@ int32_t c_check_variadic(const char *fmt, ...) {
             &mut mb,
             "c_read_union",
             "c_read_union",
-            &[union_cty.clone()],
+            std::slice::from_ref(&union_cty),
             Some(&CType::I32),
             abi,
         );
@@ -832,7 +832,7 @@ int32_t c_check_variadic(const char *fmt, ...) {
             let r_pk = emit_c_call(
                 &mut b,
                 ext_packed,
-                &[packed_cty.clone()],
+                std::slice::from_ref(&packed_cty),
                 Some(&CType::I32),
                 &[CArgValue::AggregatePtr(pk_slot)],
                 None,
@@ -847,7 +847,7 @@ int32_t c_check_variadic(const char *fmt, ...) {
             let r_u = emit_c_call(
                 &mut b,
                 ext_union,
-                &[union_cty.clone()],
+                std::slice::from_ref(&union_cty),
                 Some(&CType::I32),
                 &[CArgValue::AggregatePtr(u_slot)],
                 None,
