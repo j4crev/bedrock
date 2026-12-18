@@ -2,6 +2,10 @@
 ; Memory-maps `id,region,age,amount,tag\n` rows via POSIX libc, filtering `age >= 21`
 ; and summing `amount` with zero per-line heap allocations.
 
+tbaa @root
+tbaa @bytes : @root
+tbaa @ptrs : @root
+
 extern fn @open(ptr, i32) -> i32
 extern fn @lseek(i32, i64, i32) -> i64
 extern fn @mmap(ptr, u64, i32, i32, i32, i64) -> ptr
@@ -9,7 +13,7 @@ extern fn @munmap(ptr, u64) -> i32
 extern fn @close(i32) -> i32
 extern fn @write(i32, ptr, u64) -> i64
 
-fn @print_u64(%val: u64) -> void {
+fn @print_u64(%val: u64 noundef) -> void {
   entry:
     %buf = stack_alloc 32, align 1
     %c31 = iconst u64 31
@@ -53,7 +57,7 @@ fn @print_u64(%val: u64) -> void {
 }
 
 ; Parse complete CSV lines in `[base + start, base + end)` and return sum of col4 where col3 >= 21.
-fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
+fn @csv_sum_mem(%base: ptr noalias(readonly, nonnull), %start: u64 noundef, %end: u64 noundef) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %zero = iconst u64 0
     %one = iconst u64 1
@@ -74,9 +78,9 @@ fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
     br_if %ok1, read_c1(%p1), done(%acc)
 
   read_c1(%r1: u64):
-    %ptr1 = ptr_add %base, %r1
-    %b1 = load u8 %ptr1 [region=1, readonly]
-    %n1 = add %r1, %one
+    %ptr1 = ptr_add inbounds %base, %r1
+    %b1 = load u8 %ptr1 [region=1, readonly, align=1, tbaa=@bytes]
+    %n1 = add nuw %r1, %one
     %is_c1 = icmp eq %b1, %comma
     br_if %is_c1, skip_c2(%n1), check_nl1(%b1, %n1)
 
@@ -89,9 +93,9 @@ fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
     br_if %ok2, read_c2(%p2), done(%acc)
 
   read_c2(%r2: u64):
-    %ptr2 = ptr_add %base, %r2
-    %b2 = load u8 %ptr2 [region=1, readonly]
-    %n2 = add %r2, %one
+    %ptr2 = ptr_add inbounds %base, %r2
+    %b2 = load u8 %ptr2 [region=1, readonly, align=1, tbaa=@bytes]
+    %n2 = add nuw %r2, %one
     %is_c2 = icmp eq %b2, %comma
     br_if %is_c2, parse_age(%n2, %zero), check_nl2(%b2, %n2)
 
@@ -104,9 +108,9 @@ fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
     br_if %oka, read_age(%pa, %age), done(%acc)
 
   read_age(%ra: u64, %cur_age: u64):
-    %ptra = ptr_add %base, %ra
-    %ba = load u8 %ptra [region=1, readonly]
-    %na = add %ra, %one
+    %ptra = ptr_add inbounds %base, %ra
+    %ba = load u8 %ptra [region=1, readonly, align=1, tbaa=@bytes]
+    %na = add nuw %ra, %one
     %is_ca = icmp eq %ba, %comma
     br_if %is_ca, check_age(%na, %cur_age), check_age_digit(%ba, %na, %cur_age)
 
@@ -134,9 +138,9 @@ fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
     br_if %okm, read_amt(%pm, %amt), finish_amt_eof(%amt)
 
   read_amt(%rm: u64, %cur_amt: u64):
-    %ptrm = ptr_add %base, %rm
-    %bm = load u8 %ptrm [region=1, readonly]
-    %nm = add %rm, %one
+    %ptrm = ptr_add inbounds %base, %rm
+    %bm = load u8 %ptrm [region=1, readonly, align=1, tbaa=@bytes]
+    %nm = add nuw %rm, %one
     %is_cm = icmp eq %bm, %comma
     br_if %is_cm, add_amt_skip(%nm, %cur_amt), check_amt_nl(%bm, %nm, %cur_amt)
 
@@ -172,9 +176,9 @@ fn @csv_sum_mem(%base: ptr, %start: u64, %end: u64) -> u64 {
     br_if %oks, read_skip(%ps, %sacc), done(%sacc)
 
   read_skip(%rs: u64, %racc: u64):
-    %ptrs = ptr_add %base, %rs
-    %bs = load u8 %ptrs [region=1, readonly]
-    %ns = add %rs, %one
+    %ptrs = ptr_add inbounds %base, %rs
+    %bs = load u8 %ptrs [region=1, readonly, align=1, tbaa=@bytes]
+    %ns = add nuw %rs, %one
     %is_nls = icmp eq %bs, %nl
     br_if %is_nls, row_start(%ns, %racc), skip_to_nl(%ns, %racc)
 
@@ -194,8 +198,8 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
 
   open_file:
     %o8 = iconst u64 8
-    %arg1_p = ptr_add %argv, %o8
-    %path = load ptr %arg1_p
+    %arg1_p = ptr_add inbounds %argv, %o8
+    %path = load ptr %arg1_p [align=8, nonnull, tbaa=@ptrs]
     %o_rdonly = iconst i32 0
     %fd = call @open(%path, %o_rdonly)
     %z32 = iconst i32 0

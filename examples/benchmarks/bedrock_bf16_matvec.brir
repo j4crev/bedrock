@@ -3,11 +3,16 @@
 ; dequantizing 64 weights per iteration via Bedrock's vectorized `bf16_to_f32` (`v32u8 -> v16f32`) +
 ; 4-way `fma fast` accumulators + `vreduce_add fast` using standard libc `aligned_alloc`/`free`.
 
+tbaa @root
+tbaa @ctx : @root
+tbaa @bf16 : @root
+tbaa @f32 : @root
+
 extern fn @aligned_alloc(u64, u64) -> ptr
 extern fn @free(ptr) -> void
 extern fn @write(i32, ptr, u64) -> i64
 
-fn @print_u64(%val: u64) -> void {
+fn @print_u64(%val: u64 noundef) -> void {
   entry:
     %buf = stack_alloc 32, align 1
     %c31 = iconst u64 31
@@ -55,23 +60,27 @@ fn @print_u64(%val: u64) -> void {
 ;   [8..16]:  q ptr (dim f32)
 ;   [16..24]: y ptr (rows f32)
 ;   [24..32]: dim (u64)
-fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
+fn @bf16_matvec_worker(%start: u64 noundef, %end: u64 noundef, %ctx: ptr noalias(readonly, nonnull)) -> void [argmem_readwrite, willreturn] {
   entry:
     %o8 = iconst u64 8
     %o16 = iconst u64 16
     %o24 = iconst u64 24
-    %w_base = load ptr %ctx
-    %q_ptr_p = ptr_add %ctx, %o8
-    %q_base = load ptr %q_ptr_p
-    %y_ptr_p = ptr_add %ctx, %o16
-    %y_base = load ptr %y_ptr_p
-    %dim_p = ptr_add %ctx, %o24
-    %dim = load u64 %dim_p
+    %w_base = load ptr %ctx [align=8, nonnull, tbaa=@ctx]
+    %q_ptr_p = ptr_add inbounds %ctx, %o8
+    %q_base = load ptr %q_ptr_p [align=8, nonnull, tbaa=@ctx]
+    %y_ptr_p = ptr_add inbounds %ctx, %o16
+    %y_base = load ptr %y_ptr_p [align=8, nonnull, tbaa=@ctx]
+    %dim_p = ptr_add inbounds %ctx, %o24
+    %dim = load u64 %dim_p [align=8, tbaa=@ctx]
 
     %zero = iconst u64 0
     %one = iconst u64 1
     %two = iconst u64 2
     %four = iconst u64 4
+    %m63 = iconst u64 63
+    %dim_rem = and %dim, %m63
+    %dim_mult64 = icmp eq %dim_rem, %zero
+    assume %dim_mult64
     %c16 = iconst u64 16
     %c64 = iconst u64 64
     %b32 = iconst u64 32
@@ -79,7 +88,7 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     %b96 = iconst u64 96
     %b128 = iconst u64 128
     %b192 = iconst u64 192
-    %row_bytes = mul %dim, %two
+    %row_bytes = mul nuw %dim, %two
     %fz = fconst f32 0.0
     %vz = vsplat v16f32 %fz
     br row_loop(%start)
@@ -89,35 +98,35 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     br_if %has_row, row_init(), done()
 
   row_init:
-    %off0 = mul %r, %row_bytes
-    %rp = ptr_add %w_base, %off0
+    %off0 = mul nuw %r, %row_bytes
+    %rp = ptr_add inbounds %w_base, %off0
     br col64_vec(%zero, %vz, %vz, %vz, %vz)
 
   col64_vec(%c: u64, %a0: v16f32, %a1: v16f32, %a2: v16f32, %a3: v16f32):
-    %crem = sub %dim, %c
+    %crem = sub nuw %dim, %c
     %has64 = icmp uge %crem, %c64
     br_if %has64, col64_body(), col64_fold()
 
   col64_body:
-    %qoff = mul %c, %four
-    %qp0 = ptr_add %q_base, %qoff
-    %qp1 = ptr_add %qp0, %b64
-    %qp2 = ptr_add %qp0, %b128
-    %qp3 = ptr_add %qp0, %b192
-    %qv0 = load v16f32 %qp0 [region=2, readonly, align=64]
-    %qv1 = load v16f32 %qp1 [region=2, readonly, align=64]
-    %qv2 = load v16f32 %qp2 [region=2, readonly, align=64]
-    %qv3 = load v16f32 %qp3 [region=2, readonly, align=64]
+    %qoff = mul nuw %c, %four
+    %qp0 = ptr_add inbounds %q_base, %qoff
+    %qp1 = ptr_add inbounds %qp0, %b64
+    %qp2 = ptr_add inbounds %qp0, %b128
+    %qp3 = ptr_add inbounds %qp0, %b192
+    %qv0 = load v16f32 %qp0 [region=2, readonly, align=64, tbaa=@f32]
+    %qv1 = load v16f32 %qp1 [region=2, readonly, align=64, tbaa=@f32]
+    %qv2 = load v16f32 %qp2 [region=2, readonly, align=64, tbaa=@f32]
+    %qv3 = load v16f32 %qp3 [region=2, readonly, align=64, tbaa=@f32]
 
-    %woff = mul %c, %two
-    %wp0 = ptr_add %rp, %woff
-    %wp1 = ptr_add %wp0, %b32
-    %wp2 = ptr_add %wp0, %b64
-    %wp3 = ptr_add %wp0, %b96
-    %b0 = load v32u8 %wp0 [region=1, readonly, align=32]
-    %b1 = load v32u8 %wp1 [region=1, readonly, align=32]
-    %b2 = load v32u8 %wp2 [region=1, readonly, align=32]
-    %b3 = load v32u8 %wp3 [region=1, readonly, align=32]
+    %woff = mul nuw %c, %two
+    %wp0 = ptr_add inbounds %rp, %woff
+    %wp1 = ptr_add inbounds %wp0, %b32
+    %wp2 = ptr_add inbounds %wp0, %b64
+    %wp3 = ptr_add inbounds %wp0, %b96
+    %b0 = load v32u8 %wp0 [region=1, readonly, align=64, tbaa=@bf16]
+    %b1 = load v32u8 %wp1 [region=1, readonly, align=32, tbaa=@bf16]
+    %b2 = load v32u8 %wp2 [region=1, readonly, align=64, tbaa=@bf16]
+    %b3 = load v32u8 %wp3 [region=1, readonly, align=32, tbaa=@bf16]
 
     %w0 = bf16_to_f32 %b0
     %w1 = bf16_to_f32 %b1
@@ -129,8 +138,8 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     %na2 = fma fast %w2, %qv2, %a2
     %na3 = fma fast %w3, %qv3, %a3
 
-    %c_next = add %c, %c64
-    br col64_vec(%c_next, %na0, %na1, %na2, %na3)
+    %c_next = add nuw %c, %c64
+    br col64_vec(%c_next, %na0, %na1, %na2, %na3) [loop(unroll=2)]
 
   col64_fold:
     %a01 = fadd fast %a0, %a1
@@ -139,20 +148,20 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     br col16_vec(%c, %asum)
 
   col16_vec(%c16i: u64, %av: v16f32):
-    %crem16 = sub %dim, %c16i
+    %crem16 = sub nuw %dim, %c16i
     %has16 = icmp uge %crem16, %c16
     br_if %has16, col16_body(), col_reduce()
 
   col16_body:
-    %qoff16 = mul %c16i, %four
-    %qp16 = ptr_add %q_base, %qoff16
-    %qv16 = load v16f32 %qp16 [region=2, readonly, align=64]
-    %woff16 = mul %c16i, %two
-    %wp16 = ptr_add %rp, %woff16
-    %bv16 = load v32u8 %wp16 [region=1, readonly, align=32]
+    %qoff16 = mul nuw %c16i, %four
+    %qp16 = ptr_add inbounds %q_base, %qoff16
+    %qv16 = load v16f32 %qp16 [region=2, readonly, align=64, tbaa=@f32]
+    %woff16 = mul nuw %c16i, %two
+    %wp16 = ptr_add inbounds %rp, %woff16
+    %bv16 = load v32u8 %wp16 [region=1, readonly, align=32, tbaa=@bf16]
     %wv16 = bf16_to_f32 %bv16
     %nav = fma fast %wv16, %qv16, %av
-    %c16_next = add %c16i, %c16
+    %c16_next = add nuw %c16i, %c16
     br col16_vec(%c16_next, %nav)
 
   col_reduce:
@@ -164,22 +173,22 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     br_if %tcc, col_tbody(), row_finish()
 
   col_tbody:
-    %tqoff = mul %ct, %four
-    %tqp = ptr_add %q_base, %tqoff
-    %tqv = load f32 %tqp [region=2, readonly]
-    %twoff = mul %ct, %two
-    %twp = ptr_add %rp, %twoff
-    %tb = load u16 %twp [region=1, readonly]
+    %tqoff = mul nuw %ct, %four
+    %tqp = ptr_add inbounds %q_base, %tqoff
+    %tqv = load f32 %tqp [region=2, readonly, align=4, tbaa=@f32]
+    %twoff = mul nuw %ct, %two
+    %twp = ptr_add inbounds %rp, %twoff
+    %tb = load u16 %twp [region=1, readonly, align=2, tbaa=@bf16]
     %tw = bf16_to_f32 %tb
     %nta = fma fast %tw, %tqv, %ta
-    %ct2 = add %ct, %one
+    %ct2 = add nuw %ct, %one
     br col_tail(%ct2, %nta)
 
   row_finish:
-    %y_off = mul %r, %four
-    %yp = ptr_add %y_base, %y_off
-    store f32 %yp, %ta [region=3]
-    %r_next = add %r, %one
+    %y_off = mul nuw %r, %four
+    %yp = ptr_add inbounds %y_base, %y_off
+    store f32 %yp, %ta [region=3, align=4, tbaa=@f32]
+    %r_next = add nuw %r, %one
     br row_loop(%r_next)
 
   done:
@@ -188,12 +197,12 @@ fn @bf16_matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
 
 ; Vectorized bf16 initialization: W[r, c] = f32_to_bf16(((r + c) & 31) * 0.03125)
 ; Builds a 64-entry (128-byte) periodic bf16 LUT in L1 once, then fills rows via `v64u8` stores.
-fn @bf16_init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
+fn @bf16_init_worker(%start: u64 noundef, %end: u64 noundef, %ctx: ptr noalias(readonly, nonnull)) -> void [argmem_readwrite, willreturn] {
   entry:
     %o24 = iconst u64 24
-    %w_base = load ptr %ctx
-    %dim_p = ptr_add %ctx, %o24
-    %dim = load u64 %dim_p
+    %w_base = load ptr %ctx [align=8, nonnull, tbaa=@ctx]
+    %dim_p = ptr_add inbounds %ctx, %o24
+    %dim = load u64 %dim_p [align=8, tbaa=@ctx]
     %zero = iconst u64 0
     %one = iconst u64 1
     %two = iconst u64 2
@@ -201,7 +210,7 @@ fn @bf16_init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     %b64 = iconst u64 64
     %mask = iconst u64 31
     %scale = fconst f32 0.03125
-    %row_bytes = mul %dim, %two
+    %row_bytes = mul nuw %dim, %two
     %lut = stack_alloc 128, align 64
     br lut_loop(%zero)
 
@@ -214,11 +223,11 @@ fn @bf16_init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     %lmf = uitofp f32 %lm
     %lval = fmul fast %lmf, %scale
     %lbf = f32_to_bf16 %lval
-    %loff = mul %li, %two
-    %lp = ptr_add %lut, %loff
-    store u16 %lp, %lbf [region=4]
-    %li2 = add %li, %one
-    br lut_loop(%li2)
+    %loff = mul nuw %li, %two
+    %lp = ptr_add inbounds %lut, %loff
+    store u16 %lp, %lbf [region=4, align=2, tbaa=@bf16]
+    %li2 = add nuw %li, %one
+    br lut_loop(%li2) [loop(vectorize, parallel)]
 
   rloop(%r: u64):
     %rc = icmp ult %r, %end
@@ -226,11 +235,11 @@ fn @bf16_init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
 
   rbody:
     %rm = and %r, %mask
-    %lut_off = mul %rm, %two
-    %lut_p = ptr_add %lut, %lut_off
-    %vpat = load v64u8 %lut_p [region=4]
-    %row_off = mul %r, %row_bytes
-    %row_ptr = ptr_add %w_base, %row_off
+    %lut_off = mul nuw %rm, %two
+    %lut_p = ptr_add inbounds %lut, %lut_off
+    %vpat = load v64u8 %lut_p [region=4, align=2, tbaa=@bf16]
+    %row_off = mul nuw %r, %row_bytes
+    %row_ptr = ptr_add inbounds %w_base, %row_off
     br cloop(%zero)
 
   cloop(%boff: u64):
@@ -238,13 +247,13 @@ fn @bf16_init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
     br_if %cc, cbody(), rnext()
 
   cbody:
-    %p0 = ptr_add %row_ptr, %boff
-    store v64u8 %p0, %vpat [region=1, align=64]
-    %boff2 = add %boff, %b64
-    br cloop(%boff2)
+    %p0 = ptr_add inbounds %row_ptr, %boff
+    store v64u8 %p0, %vpat [region=1, align=64, tbaa=@bf16]
+    %boff2 = add nuw %boff, %b64
+    br cloop(%boff2) [loop(parallel)]
 
   rnext:
-    %r2 = add %r, %one
+    %r2 = add nuw %r, %one
     br rloop(%r2)
 
   rdone:
@@ -280,27 +289,27 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
 
   qbody:
     %qm = and %qi, %qmask
-    %qm1 = add %qm, %one
+    %qm1 = add nuw %qm, %one
     %qmf = uitofp f32 %qm1
     %qv = fmul fast %qmf, %qscale
-    %qoff = mul %qi, %four
-    %qp = ptr_add %q_ptr, %qoff
-    store f32 %qp, %qv
-    %qi2 = add %qi, %one
-    br qloop(%qi2)
+    %qoff = mul nuw %qi, %four
+    %qp = ptr_add inbounds %q_ptr, %qoff
+    store f32 %qp, %qv [align=4, tbaa=@f32]
+    %qi2 = add nuw %qi, %one
+    br qloop(%qi2) [loop(vectorize, parallel)]
 
   setup_ctx:
     %ctx = stack_alloc 32, align 8
     %o8 = iconst u64 8
     %o16 = iconst u64 16
     %o24 = iconst u64 24
-    store ptr %ctx, %w_ptr
-    %c1 = ptr_add %ctx, %o8
-    store ptr %c1, %q_ptr
-    %c2 = ptr_add %ctx, %o16
-    store ptr %c2, %y_ptr
-    %c3 = ptr_add %ctx, %o24
-    store u64 %c3, %dim
+    store ptr %ctx, %w_ptr [align=8, tbaa=@ctx]
+    %c1 = ptr_add inbounds %ctx, %o8
+    store ptr %c1, %q_ptr [align=8, tbaa=@ctx]
+    %c2 = ptr_add inbounds %ctx, %o16
+    store ptr %c2, %y_ptr [align=8, tbaa=@ctx]
+    %c3 = ptr_add inbounds %ctx, %o24
+    store u64 %c3, %dim [align=8, tbaa=@ctx]
 
     call @bf16_init_worker(%zero, %rows, %ctx)
 
@@ -313,7 +322,8 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
 
   it_body:
     call @bf16_matvec_worker(%zero, %rows, %ctx)
-    %it2 = add %it, %one
+    asm sideeffect "", "r,~{memory}" (%y_ptr)
+    %it2 = add nuw %it, %one
     br it_loop(%it2)
 
   sum_init:
@@ -325,12 +335,12 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
     br_if %sc, sbody(), finish()
 
   sbody:
-    %soff = mul %si, %four
-    %sp = ptr_add %y_ptr, %soff
-    %sv = load f32 %sp
+    %soff = mul nuw %si, %four
+    %sp = ptr_add inbounds %y_ptr, %soff
+    %sv = load f32 %sp [align=4, tbaa=@f32]
     %acc2 = fadd fast %acc, %sv
-    %si2 = add %si, %one
-    br sloop(%si2, %acc2)
+    %si2 = add nuw %si, %one
+    br sloop(%si2, %acc2) [loop(vectorize)]
 
   finish:
     %sum_u64 = fptoui u64 %acc

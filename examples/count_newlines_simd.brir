@@ -2,6 +2,10 @@
 ; Memory-maps argv[1] via POSIX libc and scans 256 bytes/iter with hand-written
 ; 4x `v64u8` + `v64u8` + `v16u8` + scalar tail.
 
+tbaa @root
+tbaa @bytes : @root
+tbaa @ptrs : @root
+
 extern fn @open(ptr, i32) -> i32
 extern fn @lseek(i32, i64, i32) -> i64
 extern fn @mmap(ptr, u64, i32, i32, i32, i64) -> ptr
@@ -9,7 +13,7 @@ extern fn @munmap(ptr, u64) -> i32
 extern fn @close(i32) -> i32
 extern fn @write(i32, ptr, u64) -> i64
 
-fn @print_u64(%val: u64) -> void {
+fn @print_u64(%val: u64 noundef) -> void {
   entry:
     %buf = stack_alloc 32, align 1
     %c31 = iconst u64 31
@@ -52,7 +56,7 @@ fn @print_u64(%val: u64) -> void {
     ret
 }
 
-fn @count_byte_simd(%base: ptr, %len: u64, %needle: u8) -> u64 {
+fn @count_byte_simd(%base: ptr noalias(readonly, nonnull), %len: u64 noundef, %needle: u8 noundef) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %zero = iconst u64 0
     %one = iconst u64 1
@@ -66,19 +70,19 @@ fn @count_byte_simd(%base: ptr, %len: u64, %needle: u8) -> u64 {
     br w256_loop(%zero, %zero)
 
   w256_loop(%i256: u64, %h256: u64):
-    %rem256 = sub %len, %i256
+    %rem256 = sub nuw %len, %i256
     %in256 = icmp uge %rem256, %c256
     br_if %in256, w256_body(), w64_loop(%i256, %h256)
 
   w256_body:
-    %p0 = ptr_add %base, %i256
-    %p1 = ptr_add %p0, %c64
-    %p2 = ptr_add %p0, %c128
-    %p3 = ptr_add %p0, %c192
-    %v0 = load v64u8 %p0 [region=1, readonly]
-    %v1 = load v64u8 %p1 [region=1, readonly]
-    %v2 = load v64u8 %p2 [region=1, readonly]
-    %v3 = load v64u8 %p3 [region=1, readonly]
+    %p0 = ptr_add inbounds %base, %i256
+    %p1 = ptr_add inbounds %p0, %c64
+    %p2 = ptr_add inbounds %p0, %c128
+    %p3 = ptr_add inbounds %p0, %c192
+    %v0 = load v64u8 %p0 [region=1, readonly, align=64, tbaa=@bytes]
+    %v1 = load v64u8 %p1 [region=1, readonly, align=64, tbaa=@bytes]
+    %v2 = load v64u8 %p2 [region=1, readonly, align=64, tbaa=@bytes]
+    %v3 = load v64u8 %p3 [region=1, readonly, align=64, tbaa=@bytes]
     %eq0 = icmp eq %v0, %vn64
     %eq1 = icmp eq %v1, %vn64
     %eq2 = icmp eq %v2, %vn64
@@ -91,42 +95,42 @@ fn @count_byte_simd(%base: ptr, %len: u64, %needle: u8) -> u64 {
     %pc1 = popcnt %m1
     %pc2 = popcnt %m2
     %pc3 = popcnt %m3
-    %s01 = add %pc0, %pc1
-    %s23 = add %pc2, %pc3
-    %sall = add %s01, %s23
-    %nh256 = add %h256, %sall
-    %ni256 = add %i256, %c256
-    br w256_loop(%ni256, %nh256)
+    %s01 = add nuw %pc0, %pc1
+    %s23 = add nuw %pc2, %pc3
+    %sall = add nuw %s01, %s23
+    %nh256 = add nuw %h256, %sall
+    %ni256 = add nuw %i256, %c256
+    br w256_loop(%ni256, %nh256) [loop(unroll=disable)]
 
   w64_loop(%i64: u64, %h64: u64):
-    %rem64 = sub %len, %i64
+    %rem64 = sub nuw %len, %i64
     %in64 = icmp uge %rem64, %c64
     br_if %in64, w64_body(), v16_loop(%i64, %h64)
 
   w64_body:
-    %q0 = ptr_add %base, %i64
-    %vq = load v64u8 %q0 [region=1, readonly]
+    %q0 = ptr_add inbounds %base, %i64
+    %vq = load v64u8 %q0 [region=1, readonly, align=64, tbaa=@bytes]
     %eqq = icmp eq %vq, %vn64
     %mq = vbitmask %eqq
     %pcq = popcnt %mq
-    %nh64 = add %h64, %pcq
-    %ni64 = add %i64, %c64
+    %nh64 = add nuw %h64, %pcq
+    %ni64 = add nuw %i64, %c64
     br w64_loop(%ni64, %nh64)
 
   v16_loop(%i16: u64, %h16: u64):
-    %rem16 = sub %len, %i16
+    %rem16 = sub nuw %len, %i16
     %in16 = icmp uge %rem16, %c16
     br_if %in16, v16_body(), tail_loop(%i16, %h16)
 
   v16_body:
-    %addr = ptr_add %base, %i16
-    %chunk = load v16u8 %addr [region=1, readonly]
+    %addr = ptr_add inbounds %base, %i16
+    %chunk = load v16u8 %addr [region=1, readonly, align=16, tbaa=@bytes]
     %cmp = icmp eq %chunk, %vn16
     %mask = vbitmask %cmp
     %pop32 = popcnt %mask
     %pop64 = zext u64 %pop32
-    %nh16 = add %h16, %pop64
-    %ni16 = add %i16, %c16
+    %nh16 = add nuw %h16, %pop64
+    %ni16 = add nuw %i16, %c16
     br v16_loop(%ni16, %nh16)
 
   tail_loop(%ti: u64, %thits: u64):
@@ -134,12 +138,12 @@ fn @count_byte_simd(%base: ptr, %len: u64, %needle: u8) -> u64 {
     br_if %tcond, tail_body(), done(%thits)
 
   tail_body:
-    %taddr = ptr_add %base, %ti
-    %b = load u8 %taddr [region=1, readonly]
+    %taddr = ptr_add inbounds %base, %ti
+    %b = load u8 %taddr [region=1, readonly, align=1, tbaa=@bytes]
     %is_eq = icmp eq %b, %needle
     %inc = select %is_eq, %one, %zero
-    %tnext_hits = add %thits, %inc
-    %tnext_i = add %ti, %one
+    %tnext_hits = add nuw %thits, %inc
+    %tnext_i = add nuw %ti, %one
     br tail_loop(%tnext_i, %tnext_hits)
 
   done(%result: u64):
@@ -158,8 +162,8 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
 
   open_file:
     %off8 = iconst u64 8
-    %arg1_p = ptr_add %argv, %off8
-    %path = load ptr %arg1_p
+    %arg1_p = ptr_add inbounds %argv, %off8
+    %path = load ptr %arg1_p [align=8, nonnull, tbaa=@ptrs]
     %o_rdonly = iconst i32 0
     %fd = call @open(%path, %o_rdonly)
     %zero32 = iconst i32 0

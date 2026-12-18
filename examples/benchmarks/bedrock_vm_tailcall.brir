@@ -5,9 +5,13 @@
 ; and jumps directly through the handler table with its own indirect-branch predictor slot,
 ; proving zero stack growth and fast threaded dispatch vs C `switch` / computed-goto.
 
+tbaa @root
+tbaa @code : @root
+tbaa @tbl : @root
+
 extern fn @write(i32, ptr, u64) -> i64
 
-fn @print_u64(%val: u64) -> void {
+fn @print_u64(%val: u64 noundef) -> void {
   entry:
     %buf = stack_alloc 32, align 1
     %c31 = iconst u64 31
@@ -50,83 +54,83 @@ fn @print_u64(%val: u64) -> void {
     ret
 }
 
-tail fn @op_halt(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_halt(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [pure, willreturn, noundef] {
   entry:
     ret %acc
 }
 
-tail fn @op_add_imm(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_add_imm(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %one = iconst u64 1
     %two = iconst u64 2
     %sh3 = iconst u64 3
-    %p1 = add %pc, %one
-    %ip = ptr_add %code, %p1
-    %imm8 = load u8 %ip [region=1, readonly]
+    %p1 = add nuw %pc, %one
+    %ip = ptr_add inbounds %code, %p1
+    %imm8 = load u8 %ip [region=1, readonly, align=1, tbaa=@code]
     %imm = zext u64 %imm8
     %nacc = add %acc, %imm
-    %npc = add %pc, %two
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %npc = add nuw %pc, %two
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %sh3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @op_sub_imm(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_sub_imm(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %one = iconst u64 1
     %two = iconst u64 2
     %sh3 = iconst u64 3
-    %p1 = add %pc, %one
-    %ip = ptr_add %code, %p1
-    %imm8 = load u8 %ip [region=1, readonly]
+    %p1 = add nuw %pc, %one
+    %ip = ptr_add inbounds %code, %p1
+    %imm8 = load u8 %ip [region=1, readonly, align=1, tbaa=@code]
     %imm = zext u64 %imm8
     %nacc = sub %acc, %imm
-    %npc = add %pc, %two
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %npc = add nuw %pc, %two
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %sh3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @op_mul_step(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_mul_step(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %one = iconst u64 1
     %three = iconst u64 3
     %t = mul %acc, %three
     %nacc = add %t, %reg
-    %npc = add %pc, %one
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %npc = add nuw %pc, %one
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %three
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @op_xor_reg(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_xor_reg(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %one = iconst u64 1
     %sh3 = iconst u64 3
     %nacc = xor %acc, %reg
-    %npc = add %pc, %one
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %npc = add nuw %pc, %one
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %sh3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @op_shift_mix(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_shift_mix(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %one = iconst u64 1
     %s7 = iconst u64 7
@@ -135,60 +139,60 @@ tail fn @op_shift_mix(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tb
     %nreg = xor %reg, %shr
     %shl = shl %nreg, %s3
     %nacc = add %acc, %shl
-    %npc = add %pc, %one
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %npc = add nuw %pc, %one
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %s3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %nacc, %nreg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @op_dec_loop(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @op_dec_loop(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %zero = iconst u64 0
     %one = iconst u64 1
-    %ncnt = sub %cnt, %one
+    %ncnt = sub nuw %cnt, %one
     %cont = icmp ne %ncnt, %zero
     br_if %cont, loop_back(), fall_out()
 
   loop_back:
     %sh3 = iconst u64 3
-    %p1 = add %pc, %one
-    %ip = ptr_add %code, %p1
-    %tgt8 = load u8 %ip [region=1, readonly]
+    %p1 = add nuw %pc, %one
+    %ip = ptr_add inbounds %code, %p1
+    %tgt8 = load u8 %ip [region=1, readonly, align=1, tbaa=@code]
     %npc = zext u64 %tgt8
-    %np = ptr_add %code, %npc
-    %nop8 = load u8 %np [region=1, readonly]
+    %np = ptr_add inbounds %code, %npc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %sh3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %npc, %acc, %reg, %ncnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 
   fall_out:
     %two = iconst u64 2
     %sh3b = iconst u64 3
-    %npc2 = add %pc, %two
-    %np2 = ptr_add %code, %npc2
-    %nop8b = load u8 %np2 [region=1, readonly]
+    %npc2 = add nuw %pc, %two
+    %np2 = ptr_add inbounds %code, %npc2
+    %nop8b = load u8 %np2 [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nopb = zext u64 %nop8b
     %toff2 = shl %nopb, %sh3b
-    %tp2 = ptr_add %tbl, %toff2
-    %fn2 = load ptr %tp2 [region=2, readonly]
+    %tp2 = ptr_add inbounds %tbl, %toff2
+    %fn2 = load ptr %tp2 [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn2(%code, %npc2, %acc, %reg, %ncnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
-tail fn @vm_enter(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+tail fn @vm_enter(%code: ptr noalias(readonly, nonnull), %pc: u64 noundef, %acc: u64 noundef, %reg: u64 noundef, %cnt: u64 noundef, %tbl: ptr noalias(readonly, nonnull)) -> u64 [argmem_read, willreturn, noundef] {
   entry:
     %sh3 = iconst u64 3
-    %np = ptr_add %code, %pc
-    %nop8 = load u8 %np [region=1, readonly]
+    %np = ptr_add inbounds %code, %pc
+    %nop8 = load u8 %np [region=1, readonly, align=1, range=0..7, tbaa=@code]
     %nop = zext u64 %nop8
     %toff = shl %nop, %sh3
-    %tp = ptr_add %tbl, %toff
-    %fn = load ptr %tp [region=2, readonly]
+    %tp = ptr_add inbounds %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly, align=8, nonnull, tbaa=@tbl]
     tail_call_indirect %fn(%code, %pc, %acc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
 }
 
@@ -212,19 +216,19 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
     %t32 = iconst u64 32
     %t40 = iconst u64 40
     %t48 = iconst u64 48
-    store ptr %tbl, %f0
-    %tp1 = ptr_add %tbl, %t8
-    store ptr %tp1, %f1
-    %tp2 = ptr_add %tbl, %t16
-    store ptr %tp2, %f2
-    %tp3 = ptr_add %tbl, %t24
-    store ptr %tp3, %f3
-    %tp4 = ptr_add %tbl, %t32
-    store ptr %tp4, %f4
-    %tp5 = ptr_add %tbl, %t40
-    store ptr %tp5, %f5
-    %tp6 = ptr_add %tbl, %t48
-    store ptr %tp6, %f6
+    store ptr %tbl, %f0 [align=8, tbaa=@tbl]
+    %tp1 = ptr_add inbounds %tbl, %t8
+    store ptr %tp1, %f1 [align=8, tbaa=@tbl]
+    %tp2 = ptr_add inbounds %tbl, %t16
+    store ptr %tp2, %f2 [align=8, tbaa=@tbl]
+    %tp3 = ptr_add inbounds %tbl, %t24
+    store ptr %tp3, %f3 [align=8, tbaa=@tbl]
+    %tp4 = ptr_add inbounds %tbl, %t32
+    store ptr %tp4, %f4 [align=8, tbaa=@tbl]
+    %tp5 = ptr_add inbounds %tbl, %t40
+    store ptr %tp5, %f5 [align=8, tbaa=@tbl]
+    %tp6 = ptr_add inbounds %tbl, %t48
+    store ptr %tp6, %f6 [align=8, tbaa=@tbl]
 
     ; Emit 15-byte bytecode program:
     ; [ADD_IMM 13, XOR_REG, MUL_STEP, SHIFT_MIX, SUB_IMM 7, XOR_REG, ADD_IMM 29, SHIFT_MIX, MUL_STEP, DEC_LOOP 0, HALT]
@@ -294,6 +298,7 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
     ; 0x9e3779b97f4a7c15 == -7046029254386353131i64
     %reg0 = iconst u64 -7046029254386353131
     %iters = iconst u64 5000000
+    asm sideeffect "", "r,~{memory}" (%code)
     %res = call @vm_enter(%code, %pc0, %acc0, %reg0, %iters, %tbl)
     call @print_u64(%res)
     %ok = iconst i32 0

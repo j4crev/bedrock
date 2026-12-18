@@ -14,7 +14,7 @@ soa @Users {
 
 extern fn @write(i32, ptr, u64) -> i64
 
-fn @print_u64(%val: u64) -> void {
+fn @print_u64(%val: u64 noundef) -> void {
   entry:
     %buf = stack_alloc 32, align 1
     %c31 = iconst u64 31
@@ -76,7 +76,7 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
 
   fill_body:
     %age = and %i, %mask63
-    %score = add %i, %one
+    %score = add nuw %i, %one
     %v0 = mul %i, %k1
     %v1 = mul %i, %k2
     %v2 = mul %i, %k3
@@ -87,8 +87,8 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
     soa_store @Users.p1 %tbl, %i, %v1
     soa_store @Users.p2 %tbl, %i, %v2
     soa_store @Users.p3 %tbl, %i, %v3
-    %next_i = add %i, %one
-    br fill(%next_i)
+    %next_i = add nuw %i, %one
+    br fill(%next_i) [loop(vectorize, interleave=4, parallel)]
 
   query(%j: u64, %sum: u64):
     %qcond = icmp ult %j, %n
@@ -99,9 +99,9 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {
     %u_score = soa_load @Users.score %tbl, %j
     %ok = icmp uge %u_age, %min_age
     %addend = select %ok, %u_score, %zero
-    %next_sum = add %sum, %addend
-    %next_j = add %j, %one
-    br query(%next_j, %next_sum)
+    %next_sum = add nuw %sum, %addend
+    %next_j = add nuw %j, %one
+    br query(%next_j, %next_sum) [loop(vectorize, interleave=4)]
 
   finish(%ans: u64):
     call @print_u64(%ans)
