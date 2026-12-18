@@ -2,8 +2,9 @@ use std::fmt::Write;
 
 use crate::ir::{
     BlockId, BranchTarget, Callee, DataDecl, DataInit, DataLinkage, DataRelocTarget, DebugTypeDecl,
-    DebugTypeKind, DebugTypeRef, FastMathFlags, FnAttrs, FnLinkage, Function, Inst, LoopHint,
-    MemAttrs, MemoryEffect, Module, SourceLoc, TbaaTypeDecl, Term, Type, UnrollHint, ValueId,
+    DebugTypeKind, DebugTypeRef, FastMathFlags, FnAttrs, FnLinkage, Function, InlineHint, Inst,
+    LoopHint, MemAttrs, MemoryEffect, Module, SourceLoc, TbaaTypeDecl, Term, Type, UnrollHint,
+    ValueId,
 };
 
 fn format_escaped_bytes(bytes: &[u8], out: &mut String) {
@@ -123,8 +124,28 @@ pub fn format_module(module: &Module) -> String {
         out.push('\n');
     }
 
-    if !module.externs.is_empty() && !module.functions.is_empty() {
+    if !module.externs.is_empty() && (module.trap_handler.is_some() || !module.functions.is_empty())
+    {
         out.push('\n');
+    }
+
+    if let Some(handler) = module.trap_handler {
+        let hname = match handler {
+            Callee::Func(id) => module
+                .functions
+                .get(id.0 as usize)
+                .map(|f| f.name.as_str())
+                .unwrap_or("?"),
+            Callee::Extern(id) => module
+                .externs
+                .get(id.0 as usize)
+                .map(|e| e.name.as_str())
+                .unwrap_or("?"),
+        };
+        writeln!(out, "trap_handler @{hname}").unwrap();
+        if !module.functions.is_empty() {
+            out.push('\n');
+        }
     }
 
     for (fi, func) in module.functions.iter().enumerate() {
@@ -290,6 +311,14 @@ fn format_fn_attrs(attrs: FnAttrs, out: &mut String) {
     }
     if attrs.ret_noundef {
         push("noundef", out);
+    }
+    match attrs.inline {
+        InlineHint::Default => {}
+        InlineHint::NoInline => push("noinline", out),
+        InlineHint::AlwaysInline => push("alwaysinline", out),
+    }
+    if attrs.cold {
+        push("cold", out);
     }
     out.push(']');
 }
@@ -1520,9 +1549,25 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
-                Inst::RegionEnter { dst } => {
-                    writeln!(out, "{} = region_enter", val_name(&names, *dst)).unwrap();
-                }
+                Inst::RegionEnter {
+                    dst,
+                    allocator,
+                    deallocator,
+                } => match (allocator, deallocator) {
+                    (Some(a), Some(d)) => {
+                        writeln!(
+                            out,
+                            "{} = region_enter({}, {})",
+                            val_name(&names, *dst),
+                            val_name(&names, *a),
+                            val_name(&names, *d)
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        writeln!(out, "{} = region_enter", val_name(&names, *dst)).unwrap();
+                    }
+                },
                 Inst::RegionAlloc {
                     dst,
                     region,

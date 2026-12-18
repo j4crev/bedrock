@@ -1298,4 +1298,115 @@ export fn @annotated_loop(%p: ptr noalias(nonnull), %n: u64 noundef) -> f64 [arg
             "opt passes must preserve granular FastMathFlags:\n{ir}"
         );
     }
+
+    #[test]
+    fn inliner_respects_noinline_and_cold_attributes() {
+        let src = r#"
+fn @normal_add(%x: i64) -> i64 {
+  entry:
+    %one = iconst i64 1
+    %r = add %x, %one
+    ret %r
+}
+
+fn @noinline_add(%x: i64) -> i64 [noinline] {
+  entry:
+    %two = iconst i64 2
+    %r = add %x, %two
+    ret %r
+}
+
+fn @cold_add(%x: i64) -> i64 [cold] {
+  entry:
+    %three = iconst i64 3
+    %r = add %x, %three
+    ret %r
+}
+
+export fn @caller(%x: i64) -> i64 {
+  entry:
+    %a = call @normal_add(%x)
+    %b = call @noinline_add(%a)
+    %c = call @cold_add(%b)
+    ret %c
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module(&mut m, &OptConfig::default());
+        verify_module(&m).unwrap();
+        let ir = format_module(&m);
+        assert!(
+            !ir.contains("call @normal_add"),
+            "normal small helper should be inlined:\n{ir}"
+        );
+        assert!(
+            ir.contains("call @noinline_add"),
+            "noinline helper must NOT be inlined:\n{ir}"
+        );
+        assert!(
+            ir.contains("call @cold_add"),
+            "cold helper must NOT be inlined:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn region_lowering_with_static_and_dynamic_custom_allocators() {
+        // Static func_addr hooks must introduce zero libc malloc/free declarations.
+        let static_src = r#"
+extern fn @my_alloc(u64, u64) -> ptr
+extern fn @my_free(ptr) -> void
+
+export fn @use_custom(%n: u64) -> u64 {
+  entry:
+    %af = func_addr @my_alloc
+    %ff = func_addr @my_free
+    %r = region_enter(%af, %ff) @loc("reg.ml":5:3)
+    %p = region_alloc %r, %n, align 16 @loc("reg.ml":6:3)
+    store u64 %p, %n [align=8]
+    %v = load u64 %p [align=8]
+    region_exit %r @loc("reg.ml":9:3)
+    ret %v
+}
+"#;
+        let mut ms = parse_module(static_src).unwrap();
+        verify_module(&ms).unwrap();
+        optimize_module(&mut ms, &OptConfig::default());
+        verify_module(&ms).unwrap();
+        let ir_s = format_module(&ms);
+        assert!(
+            !ir_s.contains("extern fn @malloc") && !ir_s.contains("extern fn @free"),
+            "static custom region hooks must not emit libc malloc/free:\n{ir_s}"
+        );
+        assert!(
+            ir_s.contains("call_indirect %af(") && ir_s.contains("call_indirect %ff("),
+            "static custom region hooks must emit direct call_indirect:\n{ir_s}"
+        );
+
+        // Dynamic pointer hooks must emit runtime null checks + libc malloc/free fallbacks.
+        let dyn_src = r#"
+export fn @use_dyn(%n: u64, %af: ptr, %ff: ptr) -> u64 {
+  entry:
+    %r = region_enter(%af, %ff)
+    %p = region_alloc %r, %n, align 8
+    store u64 %p, %n [align=8]
+    %v = load u64 %p [align=8]
+    region_exit %r
+    ret %v
+}
+"#;
+        let mut md = parse_module(dyn_src).unwrap();
+        verify_module(&md).unwrap();
+        optimize_module(&mut md, &OptConfig::default());
+        verify_module(&md).unwrap();
+        let ir_d = format_module(&md);
+        assert!(
+            ir_d.contains("extern fn @malloc") && ir_d.contains("extern fn @free"),
+            "dynamic region hooks must declare libc fallbacks:\n{ir_d}"
+        );
+        assert!(
+            ir_d.contains("call_indirect %af(") && ir_d.contains("call_indirect %ff("),
+            "dynamic region hooks must include custom call_indirect path:\n{ir_d}"
+        );
+    }
 }

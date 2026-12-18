@@ -5,9 +5,9 @@ use crate::ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
     DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
     ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
-    FuncId, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs,
-    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc,
-    StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
+    FuncId, Function, HalfConvertOp, IcmpOp, InlineHint, Inst, IntBinOp, IntFlags, LoopHint,
+    MemAttrs, MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema,
+    SourceLoc, StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -69,6 +69,7 @@ pub struct ParseSpans {
     pub soas: Vec<TextLoc>,
     pub externs: Vec<TextLoc>,
     pub funcs: Vec<TextLoc>,
+    pub trap_handler: Option<TextLoc>,
     pub blocks: HashMap<(FuncId, BlockId), TextLoc>,
     pub insts: HashMap<(FuncId, BlockId, usize), TextLoc>,
     pub terms: HashMap<(FuncId, BlockId), TextLoc>,
@@ -1550,6 +1551,8 @@ enum RawInst {
     },
     RegionEnter {
         dst: String,
+        allocator: Option<String>,
+        deallocator: Option<String>,
         line: usize,
         col: usize,
     },
@@ -1747,6 +1750,7 @@ impl Parser {
                         | "soa"
                         | "dbg_type"
                         | "tbaa"
+                        | "trap_handler"
                         | "extern"
                         | "export"
                         | "linkonce"
@@ -2376,6 +2380,29 @@ impl Parser {
                     "willreturn" => attrs.willreturn = true,
                     "speculatable" => attrs.speculatable = true,
                     "noundef" => attrs.ret_noundef = true,
+                    "noinline" => {
+                        if attrs.inline == InlineHint::AlwaysInline {
+                            return Err(ParseError::new(
+                                l,
+                                c,
+                                "contradictory function attributes `noinline` and `alwaysinline`",
+                            )
+                            .with_hint("specify at most one of `noinline` or `alwaysinline`"));
+                        }
+                        attrs.inline = InlineHint::NoInline;
+                    }
+                    "alwaysinline" => {
+                        if attrs.inline == InlineHint::NoInline {
+                            return Err(ParseError::new(
+                                l,
+                                c,
+                                "contradictory function attributes `noinline` and `alwaysinline`",
+                            )
+                            .with_hint("specify at most one of `noinline` or `alwaysinline`"));
+                        }
+                        attrs.inline = InlineHint::AlwaysInline;
+                    }
+                    "cold" => attrs.cold = true,
                     other => {
                         return Err(ParseError::new(
                             l,
@@ -2383,7 +2410,7 @@ impl Parser {
                             format!("unknown function attribute `{other}`"),
                         )
                         .with_hint(
-                            "valid function attributes are `pure`, `readonly`, `argmem_read`, `argmem_readwrite`, `willreturn`, `speculatable`, and `noundef`",
+                            "valid function attributes are `pure`, `readonly`, `argmem_read`, `argmem_readwrite`, `willreturn`, `speculatable`, `noundef`, `noinline`, `alwaysinline`, and `cold`",
                         ));
                     }
                 }
@@ -3049,12 +3076,14 @@ impl Parser {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_top_level_item(
         &mut self,
         raw_data: &mut Vec<ParsedDataRaw>,
         soas: &mut Vec<SoaSchema>,
         debug_types: &mut Vec<DebugTypeDecl>,
         tbaa_types: &mut Vec<TbaaTypeDecl>,
+        raw_trap_handler: &mut Option<(String, TextLoc)>,
         externs: &mut Vec<ExternFn>,
         raw_funcs: &mut Vec<ParsedFuncRaw>,
         spans: &mut ParseSpans,
@@ -3069,6 +3098,22 @@ impl Parser {
             }
             "tbaa" => {
                 self.parse_tbaa_decl(tbaa_types)?;
+            }
+            "trap_handler" => {
+                let (name, nl, nc) = self.expect_global()?;
+                let loc = TextLoc::with_len(nl, nc, name.chars().count() + 1);
+                if raw_trap_handler.is_some() {
+                    self.errors.push(
+                        ParseError::new(
+                            nl,
+                            nc,
+                            "duplicate `trap_handler` declaration (at most one per module)",
+                        )
+                        .with_len(loc.len),
+                    );
+                } else {
+                    *raw_trap_handler = Some((name, loc));
+                }
             }
             "soa" => {
                 let (name, nl, nc) = self.expect_global()?;
@@ -3231,7 +3276,7 @@ impl Parser {
                     line,
                     col,
                     format!(
-                        "expected `data`, `soa`, `dbg_type`, `tbaa`, `extern`, `export`, `linkonce`, `tail`, or `fn`, got `{other}`"
+                        "expected `data`, `soa`, `dbg_type`, `tbaa`, `trap_handler`, `extern`, `export`, `linkonce`, `tail`, or `fn`, got `{other}`"
                     ),
                 )
                 .with_len(other.chars().count()));
@@ -3245,6 +3290,7 @@ impl Parser {
         let mut soas = Vec::new();
         let mut debug_types = Vec::new();
         let mut tbaa_types = Vec::new();
+        let mut raw_trap_handler: Option<(String, TextLoc)> = None;
         let mut externs = Vec::new();
         let mut raw_funcs = Vec::new();
         let mut spans = ParseSpans::default();
@@ -3256,6 +3302,7 @@ impl Parser {
                 &mut soas,
                 &mut debug_types,
                 &mut tbaa_types,
+                &mut raw_trap_handler,
                 &mut externs,
                 &mut raw_funcs,
                 &mut spans,
@@ -3475,6 +3522,32 @@ impl Parser {
             functions.push(func);
         }
 
+        let trap_handler = if let Some((name, loc)) = raw_trap_handler {
+            spans.trap_handler = Some(loc);
+            match symbols.get(&name) {
+                Some(&(callee, _)) => Some(callee),
+                None => {
+                    let mut err = ParseError::new(
+                        loc.line,
+                        loc.col,
+                        format!("unknown trap_handler symbol `@{name}`"),
+                    )
+                    .with_len(loc.len);
+                    if let Some(sug) = suggest_closest(&name, symbols.keys().map(String::as_str)) {
+                        err = err.with_hint(format!("did you mean `@{sug}`?"));
+                    } else {
+                        err = err.with_hint(
+                            "declare a matching `fn` or `extern fn` with signature `(ptr, u64, ptr, u64, u32, u32) -> void`",
+                        );
+                    }
+                    self.errors.push(err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         (
             Module {
                 data,
@@ -3483,6 +3556,7 @@ impl Parser {
                 tbaa_types,
                 externs,
                 functions,
+                trap_handler,
             },
             spans,
         )
@@ -5119,7 +5193,25 @@ impl Parser {
                     col,
                 })
             }
-            "region_enter" => Ok(RawInst::RegionEnter { dst, line, col }),
+            "region_enter" => {
+                let (allocator, deallocator) = if self.peek().kind == TokKind::LParen {
+                    self.bump();
+                    let (a, _, _) = self.expect_local()?;
+                    self.expect(&TokKind::Comma)?;
+                    let (d, _, _) = self.expect_local()?;
+                    self.expect(&TokKind::RParen)?;
+                    (Some(a), Some(d))
+                } else {
+                    (None, None)
+                };
+                Ok(RawInst::RegionEnter {
+                    dst,
+                    allocator,
+                    deallocator,
+                    line,
+                    col,
+                })
+            }
             "region_alloc" => {
                 let (region, _, _) = self.expect_local()?;
                 self.expect(&TokKind::Comma)?;
@@ -6789,9 +6881,27 @@ fn lower_raw_func_recovering(
                             needle: needle_id,
                         });
                     }
-                    RawInst::RegionEnter { dst, line, col } => {
+                    RawInst::RegionEnter {
+                        dst,
+                        allocator,
+                        deallocator,
+                        line,
+                        col,
+                    } => {
+                        let alloc_id = match allocator {
+                            Some(a) => Some(resolve_val(&vals, &a, line, col)?),
+                            None => None,
+                        };
+                        let dealloc_id = match deallocator {
+                            Some(d) => Some(resolve_val(&vals, &d, line, col)?),
+                            None => None,
+                        };
                         let id = define_val(&mut func, &mut vals, dst, Type::Region, line, col)?;
-                        insts.push(Inst::RegionEnter { dst: id });
+                        insts.push(Inst::RegionEnter {
+                            dst: id,
+                            allocator: alloc_id,
+                            deallocator: dealloc_id,
+                        });
                     }
                     RawInst::RegionAlloc {
                         dst,

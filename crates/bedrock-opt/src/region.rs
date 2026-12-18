@@ -11,8 +11,9 @@ const INLINE_STACK_BUF_BYTES: u32 = 1024;
 const MIN_HEAP_CHUNK_BYTES: i64 = 4096;
 
 /// Lowers verified lexical `region_enter` / `region_alloc` / `region_exit` instructions into
-/// pure-IR O(1) bump-pointer arenas (1024-byte stack fast-path + chained libc `malloc`/`free`
-/// overflow chunks, with zero hidden Bedrock runtime).
+/// pure-IR O(1) bump-pointer arenas (1024-byte stack fast-path + chained overflow chunks backed
+/// by optional custom `(u64 /*align*/, u64 /*size*/) -> ptr` / `(ptr) -> void` hooks or libc
+/// `malloc`/`free`, with zero hidden Bedrock runtime).
 pub fn lower_regions_module(module: &mut Module) {
     let has_regions = module.functions.iter().any(|f| {
         f.blocks.iter().any(|b| {
@@ -28,11 +29,65 @@ pub fn lower_regions_module(module: &mut Module) {
         return;
     }
 
-    let malloc_target = resolve_or_ensure_libc(module, "malloc", &[Type::U64], Type::Ptr);
-    let free_target = resolve_or_ensure_libc(module, "free", &[Type::Ptr], Type::Void);
+    // Classify allocator/deallocator hooks so statically non-null `func_addr` callbacks
+    // avoid introducing any libc `malloc`/`free` extern declarations at all.
+    let mut needs_libc_malloc = false;
+    let mut needs_libc_free = false;
+    for f in &module.functions {
+        let mut func_addr_vals = HashSet::new();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::FuncAddr { dst, .. } = inst {
+                    func_addr_vals.insert(*dst);
+                }
+            }
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::RegionEnter {
+                    allocator,
+                    deallocator,
+                    ..
+                } = inst
+                {
+                    match allocator {
+                        None => needs_libc_malloc = true,
+                        Some(a) if !func_addr_vals.contains(a) => needs_libc_malloc = true,
+                        Some(_) => {}
+                    }
+                    match deallocator {
+                        None => needs_libc_free = true,
+                        Some(d) if !func_addr_vals.contains(d) => needs_libc_free = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let malloc_target = if needs_libc_malloc {
+        Some(resolve_or_ensure_libc(
+            module,
+            "malloc",
+            &[Type::U64],
+            Type::Ptr,
+        ))
+    } else {
+        None
+    };
+    let free_target = if needs_libc_free {
+        Some(resolve_or_ensure_libc(
+            module,
+            "free",
+            &[Type::Ptr],
+            Type::Void,
+        ))
+    } else {
+        None
+    };
 
     for func in &mut module.functions {
-        lower_regions_in_func(func, &malloc_target, &free_target);
+        lower_regions_in_func(func, malloc_target.as_ref(), free_target.as_ref());
     }
 }
 
@@ -52,8 +107,8 @@ fn fresh_block_name(used: &mut HashSet<String>, base: String) -> String {
 
 fn lower_regions_in_func(
     func: &mut Function,
-    malloc_target: &LibcTarget,
-    free_target: &LibcTarget,
+    malloc_target: Option<&LibcTarget>,
+    free_target: Option<&LibcTarget>,
 ) {
     let has_regions = func.blocks.iter().any(|b| {
         b.insts.iter().any(|i| {
@@ -68,19 +123,46 @@ fn lower_regions_in_func(
     }
 
     let mut used_names: HashSet<String> = func.blocks.iter().map(|b| b.name.clone()).collect();
+    let mut func_addr_vals: HashSet<ValueId> = HashSet::new();
+    let mut null_ptr_vals: HashSet<ValueId> = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                Inst::FuncAddr { dst, .. } => {
+                    func_addr_vals.insert(*dst);
+                }
+                Inst::IConst {
+                    dst,
+                    ty: Type::Ptr,
+                    value: 0,
+                } => {
+                    null_ptr_vals.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
 
-    // 1. Rewrite every `RegionEnter { dst }` in place to initialize a 24-byte stack arena header
-    //    `[chunk_head: ptr, cur: ptr, end: ptr]` backed initially by a 1024-byte stack fast-path buffer.
+    // 1. Rewrite every `RegionEnter { dst, allocator, deallocator }` in place to initialize a
+    //    24-byte stack arena header `[chunk_head: ptr, cur: ptr, end: ptr]` backed initially by
+    //    a 1024-byte stack fast-path buffer.
     let mut region_hdr_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut region_hooks: HashMap<ValueId, (Option<ValueId>, Option<ValueId>)> = HashMap::new();
     for bi in 0..func.blocks.len() {
         let old = func.blocks[bi].take_insts_with_locs();
         let mut new_insts = Vec::with_capacity(old.len());
         let mut new_locs = Vec::with_capacity(old.len());
         for (inst, loc) in old {
-            if let Inst::RegionEnter { dst } = inst {
+            if let Inst::RegionEnter {
+                dst,
+                allocator,
+                deallocator,
+            } = inst
+            {
                 // Reuse `dst` as the `ptr` to the 24-byte arena header!
                 func.value_types[dst.0 as usize] = Type::Ptr;
                 region_hdr_map.insert(dst, dst);
+                region_hooks.insert(dst, (allocator, deallocator));
 
                 let inline_buf = func.alloc_value(Type::Ptr, None);
                 let null_p = func.alloc_value(Type::Ptr, None);
@@ -189,6 +271,7 @@ fn lower_regions_in_func(
                 align,
             } => {
                 let hdr = *region_hdr_map.get(&region).unwrap_or(&region);
+                let allocator = region_hooks.get(&region).and_then(|h| h.0);
                 lower_region_alloc(
                     func,
                     &mut used_names,
@@ -198,13 +281,28 @@ fn lower_regions_in_func(
                     hdr,
                     size,
                     align,
+                    allocator,
+                    &func_addr_vals,
+                    &null_ptr_vals,
                     malloc_target,
                     tag,
                 );
             }
             RegionOp::Exit { region } => {
                 let hdr = *region_hdr_map.get(&region).unwrap_or(&region);
-                lower_region_exit(func, &mut used_names, bi, ii, hdr, free_target, tag);
+                let deallocator = region_hooks.get(&region).and_then(|h| h.1);
+                lower_region_exit(
+                    func,
+                    &mut used_names,
+                    bi,
+                    ii,
+                    hdr,
+                    deallocator,
+                    &func_addr_vals,
+                    &null_ptr_vals,
+                    free_target,
+                    tag,
+                );
             }
         }
     }
@@ -270,7 +368,10 @@ fn lower_region_alloc(
     hdr: ValueId,
     size: ValueId,
     align: u32,
-    malloc_target: &LibcTarget,
+    allocator: Option<ValueId>,
+    func_addr_vals: &HashSet<ValueId>,
+    null_ptr_vals: &HashSet<ValueId>,
+    malloc_target: Option<&LibcTarget>,
     tag: u32,
 ) {
     let (after_insts, after_locs) = func.blocks[bi].split_off_insts(ii + 1);
@@ -532,137 +633,351 @@ fn lower_region_alloc(
             else_val: need,
         },
     ];
-    emit_libc_call(
-        func,
-        malloc_target,
-        vec![chunk_sz],
-        Some(chunk),
-        &mut slow_insts,
-    );
-    slow_insts.extend([
-        Inst::IConst {
-            dst: null_p,
-            ty: Type::Ptr,
-            value: 0,
-        },
-        Inst::Icmp {
-            dst: is_oom,
-            op: IcmpOp::Eq,
-            lhs: chunk,
-            rhs: null_p,
-        },
-        Inst::TrapIf {
-            cond: is_oom,
-            message: "region_alloc out of memory".into(),
-            loc: alloc_loc.clone(),
-        },
-        // Link chunk into header's singly linked list: chunk[0] = hdr[0]; hdr[0] = chunk
-        Inst::Load {
-            dst: old_head,
-            ty: Type::Ptr,
-            addr: hdr,
-            attrs,
-        },
-        Inst::Store {
-            ty: Type::Ptr,
-            addr: chunk,
-            val: old_head,
-            attrs,
-        },
-        Inst::Store {
-            ty: Type::Ptr,
-            addr: hdr,
-            val: chunk,
-            attrs,
-        },
-        // Compute aligned payload pointer starting at chunk + 16
-        Inst::PtrAdd {
-            dst: data_raw,
-            base: chunk,
-            offset: c16,
-            inbounds: true,
-        },
-        Inst::PtrToInt {
-            dst: data_i,
-            ty: Type::U64,
-            val: data_raw,
-        },
-        Inst::IntBin {
-            dst: data_plus,
-            op: IntBinOp::Add,
-            lhs: data_i,
-            rhs: c_am1,
-            flags: IntFlags::NONE,
-        },
-        Inst::IntBin {
-            dst: res_i,
-            op: IntBinOp::And,
-            lhs: data_plus,
-            rhs: c_amask,
-            flags: IntFlags::NONE,
-        },
-        Inst::Icmp {
-            dst: res_align_ovf,
-            op: IcmpOp::Ult,
-            lhs: res_i,
-            rhs: data_i,
-        },
-        Inst::TrapIf {
-            cond: res_align_ovf,
-            message: "region_alloc pointer alignment overflow".into(),
-            loc: alloc_loc.clone(),
-        },
-        Inst::IntToPtr {
-            dst: res_p,
-            val: res_i,
-        },
-        Inst::PtrAdd {
-            dst: res_next,
-            base: res_p,
-            offset: size,
-            inbounds: true,
-        },
-        Inst::PtrAdd {
-            dst: chunk_end,
-            base: chunk,
-            offset: chunk_sz,
-            inbounds: true,
-        },
-        Inst::Store {
-            ty: Type::Ptr,
-            addr: p_cur,
-            val: res_next,
-            attrs,
-        },
-        Inst::Store {
-            ty: Type::Ptr,
-            addr: p_end,
-            val: chunk_end,
-            attrs,
-        },
-    ]);
-    let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
-    func.blocks.push(Block {
-        name: slow_name,
-        params: vec![],
-        insts: slow_insts,
-        inst_locs: slow_locs,
-        term: Term::Br(BranchTarget {
-            block: cont_id,
-            args: vec![res_p],
-        }),
-        term_loc: alloc_loc,
-        loop_hint: None,
-    });
+
+    let emit_custom_chunk_alloc = |func: &mut Function,
+                                   alloc_fn: ValueId,
+                                   raw_sz: ValueId,
+                                   out_chunk: ValueId,
+                                   insts: &mut Vec<Inst>|
+     -> ValueId {
+        let c15 = func.alloc_value(Type::U64, None);
+        let c_mask16 = func.alloc_value(Type::U64, None);
+        let c16_align = func.alloc_value(Type::U64, None);
+        let plus15 = func.alloc_value(Type::U64, None);
+        let plus15_ovf = func.alloc_value(Type::Bool, None);
+        let aligned_sz = func.alloc_value(Type::U64, None);
+        insts.extend([
+            Inst::IConst {
+                dst: c15,
+                ty: Type::U64,
+                value: 15,
+            },
+            Inst::IConst {
+                dst: c_mask16,
+                ty: Type::U64,
+                value: (!15i64) as i128,
+            },
+            Inst::IConst {
+                dst: c16_align,
+                ty: Type::U64,
+                value: 16,
+            },
+            Inst::IntOverflow {
+                dsts: [plus15, plus15_ovf],
+                op: OverflowOp::Uadd,
+                lhs: raw_sz,
+                rhs: c15,
+            },
+            Inst::TrapIf {
+                cond: plus15_ovf,
+                message: "region_alloc size overflow".into(),
+                loc: alloc_loc.clone(),
+            },
+            Inst::IntBin {
+                dst: aligned_sz,
+                op: IntBinOp::And,
+                lhs: plus15,
+                rhs: c_mask16,
+                flags: IntFlags::NONE,
+            },
+            Inst::CallIndirect {
+                dsts: vec![out_chunk],
+                callee_ptr: alloc_fn,
+                param_tys: vec![Type::U64, Type::U64],
+                param_attrs: Vec::new(),
+                ret_tys: vec![Type::Ptr],
+                args: vec![c16_align, aligned_sz],
+            },
+        ]);
+        aligned_sz
+    };
+
+    let build_slow_tail = |chunk_val: ValueId, alloc_sz_val: ValueId| -> Vec<Inst> {
+        vec![
+            Inst::IConst {
+                dst: null_p,
+                ty: Type::Ptr,
+                value: 0,
+            },
+            Inst::Icmp {
+                dst: is_oom,
+                op: IcmpOp::Eq,
+                lhs: chunk_val,
+                rhs: null_p,
+            },
+            Inst::TrapIf {
+                cond: is_oom,
+                message: "region_alloc out of memory".into(),
+                loc: alloc_loc.clone(),
+            },
+            // Link chunk into header's singly linked list: chunk[0] = hdr[0]; hdr[0] = chunk
+            Inst::Load {
+                dst: old_head,
+                ty: Type::Ptr,
+                addr: hdr,
+                attrs,
+            },
+            Inst::Store {
+                ty: Type::Ptr,
+                addr: chunk_val,
+                val: old_head,
+                attrs,
+            },
+            Inst::Store {
+                ty: Type::Ptr,
+                addr: hdr,
+                val: chunk_val,
+                attrs,
+            },
+            // Compute aligned payload pointer starting at chunk + 16
+            Inst::PtrAdd {
+                dst: data_raw,
+                base: chunk_val,
+                offset: c16,
+                inbounds: true,
+            },
+            Inst::PtrToInt {
+                dst: data_i,
+                ty: Type::U64,
+                val: data_raw,
+            },
+            Inst::IntBin {
+                dst: data_plus,
+                op: IntBinOp::Add,
+                lhs: data_i,
+                rhs: c_am1,
+                flags: IntFlags::NONE,
+            },
+            Inst::IntBin {
+                dst: res_i,
+                op: IntBinOp::And,
+                lhs: data_plus,
+                rhs: c_amask,
+                flags: IntFlags::NONE,
+            },
+            Inst::Icmp {
+                dst: res_align_ovf,
+                op: IcmpOp::Ult,
+                lhs: res_i,
+                rhs: data_i,
+            },
+            Inst::TrapIf {
+                cond: res_align_ovf,
+                message: "region_alloc pointer alignment overflow".into(),
+                loc: alloc_loc.clone(),
+            },
+            Inst::IntToPtr {
+                dst: res_p,
+                val: res_i,
+            },
+            Inst::PtrAdd {
+                dst: res_next,
+                base: res_p,
+                offset: size,
+                inbounds: true,
+            },
+            Inst::PtrAdd {
+                dst: chunk_end,
+                base: chunk_val,
+                offset: alloc_sz_val,
+                inbounds: true,
+            },
+            Inst::Store {
+                ty: Type::Ptr,
+                addr: p_cur,
+                val: res_next,
+                attrs,
+            },
+            Inst::Store {
+                ty: Type::Ptr,
+                addr: p_end,
+                val: chunk_end,
+                attrs,
+            },
+        ]
+    };
+
+    match allocator {
+        None => {
+            emit_libc_call(
+                func,
+                malloc_target.unwrap(),
+                vec![chunk_sz],
+                Some(chunk),
+                &mut slow_insts,
+            );
+            slow_insts.extend(build_slow_tail(chunk, chunk_sz));
+            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
+            func.blocks.push(Block {
+                name: slow_name,
+                params: vec![],
+                insts: slow_insts,
+                inst_locs: slow_locs,
+                term: Term::Br(BranchTarget {
+                    block: cont_id,
+                    args: vec![res_p],
+                }),
+                term_loc: alloc_loc,
+                loop_hint: None,
+            });
+        }
+        Some(alloc_fn) if null_ptr_vals.contains(&alloc_fn) => {
+            emit_libc_call(
+                func,
+                malloc_target.unwrap(),
+                vec![chunk_sz],
+                Some(chunk),
+                &mut slow_insts,
+            );
+            slow_insts.extend(build_slow_tail(chunk, chunk_sz));
+            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
+            func.blocks.push(Block {
+                name: slow_name,
+                params: vec![],
+                insts: slow_insts,
+                inst_locs: slow_locs,
+                term: Term::Br(BranchTarget {
+                    block: cont_id,
+                    args: vec![res_p],
+                }),
+                term_loc: alloc_loc,
+                loop_hint: None,
+            });
+        }
+        Some(alloc_fn) if func_addr_vals.contains(&alloc_fn) => {
+            let aligned_sz =
+                emit_custom_chunk_alloc(func, alloc_fn, chunk_sz, chunk, &mut slow_insts);
+            slow_insts.extend(build_slow_tail(chunk, aligned_sz));
+            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
+            func.blocks.push(Block {
+                name: slow_name,
+                params: vec![],
+                insts: slow_insts,
+                inst_locs: slow_locs,
+                term: Term::Br(BranchTarget {
+                    block: cont_id,
+                    args: vec![res_p],
+                }),
+                term_loc: alloc_loc,
+                loop_hint: None,
+            });
+        }
+        Some(alloc_fn) => {
+            // Dynamic allocator pointer: fall back to libc `malloc` if null at runtime.
+            let libc_id = BlockId(slow_id.0 + 1);
+            let custom_id = BlockId(slow_id.0 + 2);
+            let merge_id = BlockId(slow_id.0 + 3);
+            let libc_name = fresh_block_name(used_names, format!("reg{tag}_slow_libc"));
+            let custom_name = fresh_block_name(used_names, format!("reg{tag}_slow_custom"));
+            let merge_name = fresh_block_name(used_names, format!("reg{tag}_slow_merge"));
+
+            let null_fn = func.alloc_value(Type::Ptr, None);
+            let fn_is_null = func.alloc_value(Type::Bool, None);
+            slow_insts.extend([
+                Inst::IConst {
+                    dst: null_fn,
+                    ty: Type::Ptr,
+                    value: 0,
+                },
+                Inst::Icmp {
+                    dst: fn_is_null,
+                    op: IcmpOp::Eq,
+                    lhs: alloc_fn,
+                    rhs: null_fn,
+                },
+            ]);
+            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
+            func.blocks.push(Block {
+                name: slow_name,
+                params: vec![],
+                insts: slow_insts,
+                inst_locs: slow_locs,
+                term: Term::BrIf {
+                    cond: fn_is_null,
+                    then_target: BranchTarget {
+                        block: libc_id,
+                        args: vec![],
+                    },
+                    else_target: BranchTarget {
+                        block: custom_id,
+                        args: vec![],
+                    },
+                },
+                term_loc: alloc_loc.clone(),
+                loop_hint: None,
+            });
+
+            let p_libc = func.alloc_value(Type::Ptr, None);
+            let mut libc_insts = Vec::new();
+            emit_libc_call(
+                func,
+                malloc_target.unwrap(),
+                vec![chunk_sz],
+                Some(p_libc),
+                &mut libc_insts,
+            );
+            let libc_locs = vec![alloc_loc.clone(); libc_insts.len()];
+            func.blocks.push(Block {
+                name: libc_name,
+                params: vec![],
+                insts: libc_insts,
+                inst_locs: libc_locs,
+                term: Term::Br(BranchTarget {
+                    block: merge_id,
+                    args: vec![p_libc, chunk_sz],
+                }),
+                term_loc: alloc_loc.clone(),
+                loop_hint: None,
+            });
+
+            let p_custom = func.alloc_value(Type::Ptr, None);
+            let mut custom_insts = Vec::new();
+            let aligned_sz =
+                emit_custom_chunk_alloc(func, alloc_fn, chunk_sz, p_custom, &mut custom_insts);
+            let custom_locs = vec![alloc_loc.clone(); custom_insts.len()];
+            func.blocks.push(Block {
+                name: custom_name,
+                params: vec![],
+                insts: custom_insts,
+                inst_locs: custom_locs,
+                term: Term::Br(BranchTarget {
+                    block: merge_id,
+                    args: vec![p_custom, aligned_sz],
+                }),
+                term_loc: alloc_loc.clone(),
+                loop_hint: None,
+            });
+
+            let merged_sz = func.alloc_value(Type::U64, None);
+            let merge_insts = build_slow_tail(chunk, merged_sz);
+            let merge_locs = vec![alloc_loc.clone(); merge_insts.len()];
+            func.blocks.push(Block {
+                name: merge_name,
+                params: vec![chunk, merged_sz],
+                insts: merge_insts,
+                inst_locs: merge_locs,
+                term: Term::Br(BranchTarget {
+                    block: cont_id,
+                    args: vec![res_p],
+                }),
+                term_loc: alloc_loc,
+                loop_hint: None,
+            });
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_region_exit(
     func: &mut Function,
     used_names: &mut HashSet<String>,
     bi: usize,
     ii: usize,
     hdr: ValueId,
-    free_target: &LibcTarget,
+    deallocator: Option<ValueId>,
+    func_addr_vals: &HashSet<ValueId>,
+    null_ptr_vals: &HashSet<ValueId>,
+    free_target: Option<&LibcTarget>,
     tag: u32,
 ) {
     let (after_insts, after_locs) = func.blocks[bi].split_off_insts(ii + 1);
@@ -753,18 +1068,152 @@ fn lower_region_exit(
         addr: node,
         attrs,
     }];
-    emit_libc_call(func, free_target, vec![node], None, &mut step_insts);
-    let step_locs = vec![exit_loc.clone(); step_insts.len()];
-    func.blocks.push(Block {
-        name: step_name,
-        params: vec![],
-        insts: step_insts,
-        inst_locs: step_locs,
-        term: Term::Br(BranchTarget {
-            block: loop_id,
-            args: vec![prev],
-        }),
-        term_loc: exit_loc,
-        loop_hint: None,
-    });
+    match deallocator {
+        None => {
+            emit_libc_call(
+                func,
+                free_target.unwrap(),
+                vec![node],
+                None,
+                &mut step_insts,
+            );
+            let step_locs = vec![exit_loc.clone(); step_insts.len()];
+            func.blocks.push(Block {
+                name: step_name,
+                params: vec![],
+                insts: step_insts,
+                inst_locs: step_locs,
+                term: Term::Br(BranchTarget {
+                    block: loop_id,
+                    args: vec![prev],
+                }),
+                term_loc: exit_loc,
+                loop_hint: None,
+            });
+        }
+        Some(free_fn) if null_ptr_vals.contains(&free_fn) => {
+            emit_libc_call(
+                func,
+                free_target.unwrap(),
+                vec![node],
+                None,
+                &mut step_insts,
+            );
+            let step_locs = vec![exit_loc.clone(); step_insts.len()];
+            func.blocks.push(Block {
+                name: step_name,
+                params: vec![],
+                insts: step_insts,
+                inst_locs: step_locs,
+                term: Term::Br(BranchTarget {
+                    block: loop_id,
+                    args: vec![prev],
+                }),
+                term_loc: exit_loc,
+                loop_hint: None,
+            });
+        }
+        Some(free_fn) if func_addr_vals.contains(&free_fn) => {
+            step_insts.push(Inst::CallIndirect {
+                dsts: Vec::new(),
+                callee_ptr: free_fn,
+                param_tys: vec![Type::Ptr],
+                param_attrs: Vec::new(),
+                ret_tys: Vec::new(),
+                args: vec![node],
+            });
+            let step_locs = vec![exit_loc.clone(); step_insts.len()];
+            func.blocks.push(Block {
+                name: step_name,
+                params: vec![],
+                insts: step_insts,
+                inst_locs: step_locs,
+                term: Term::Br(BranchTarget {
+                    block: loop_id,
+                    args: vec![prev],
+                }),
+                term_loc: exit_loc,
+                loop_hint: None,
+            });
+        }
+        Some(free_fn) => {
+            // Dynamic deallocator pointer: fall back to libc `free` if null at runtime.
+            let libc_id = BlockId(step_id.0 + 1);
+            let custom_id = BlockId(step_id.0 + 2);
+            let libc_name = fresh_block_name(used_names, format!("reg_exit{tag}_libc"));
+            let custom_name = fresh_block_name(used_names, format!("reg_exit{tag}_custom"));
+
+            let fn_is_null = func.alloc_value(Type::Bool, None);
+            step_insts.push(Inst::Icmp {
+                dst: fn_is_null,
+                op: IcmpOp::Eq,
+                lhs: free_fn,
+                rhs: null_p,
+            });
+            let step_locs = vec![exit_loc.clone(); step_insts.len()];
+            func.blocks.push(Block {
+                name: step_name,
+                params: vec![],
+                insts: step_insts,
+                inst_locs: step_locs,
+                term: Term::BrIf {
+                    cond: fn_is_null,
+                    then_target: BranchTarget {
+                        block: libc_id,
+                        args: vec![],
+                    },
+                    else_target: BranchTarget {
+                        block: custom_id,
+                        args: vec![],
+                    },
+                },
+                term_loc: exit_loc.clone(),
+                loop_hint: None,
+            });
+
+            let mut libc_insts = Vec::new();
+            emit_libc_call(
+                func,
+                free_target.unwrap(),
+                vec![node],
+                None,
+                &mut libc_insts,
+            );
+            let libc_locs = vec![exit_loc.clone(); libc_insts.len()];
+            func.blocks.push(Block {
+                name: libc_name,
+                params: vec![],
+                insts: libc_insts,
+                inst_locs: libc_locs,
+                term: Term::Br(BranchTarget {
+                    block: loop_id,
+                    args: vec![prev],
+                }),
+                term_loc: exit_loc.clone(),
+                loop_hint: None,
+            });
+
+            let custom_insts = vec![Inst::CallIndirect {
+                dsts: Vec::new(),
+                callee_ptr: free_fn,
+                param_tys: vec![Type::Ptr],
+                param_attrs: Vec::new(),
+                ret_tys: Vec::new(),
+                args: vec![node],
+            }];
+            let custom_locs = vec![exit_loc.clone()];
+            func.blocks.push(Block {
+                name: custom_name,
+                params: vec![],
+                insts: custom_insts,
+                inst_locs: custom_locs,
+                term: Term::Br(BranchTarget {
+                    block: loop_id,
+                    args: vec![prev],
+                }),
+                term_loc: exit_loc,
+                loop_hint: None,
+            });
+        }
+    }
 }

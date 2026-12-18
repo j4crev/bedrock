@@ -56,6 +56,18 @@ pub enum MemoryEffect {
     ArgMemReadWrite,
 }
 
+/// Inlining policy attribute for functions (`noinline` / `alwaysinline`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InlineHint {
+    /// Default optimizer/LLVM inlining heuristic.
+    #[default]
+    Default,
+    /// Prevent inlining in both `bedrock-opt` and LLVM (`noinline`).
+    NoInline,
+    /// Force LLVM to inline this function at call sites (`alwaysinline`).
+    AlwaysInline,
+}
+
 /// Function-level LLVM optimization attributes for `fn` and `extern fn` declarations.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FnAttrs {
@@ -67,6 +79,10 @@ pub struct FnAttrs {
     pub speculatable: bool,
     /// Return value is guaranteed not to be `undef` or `poison` (`noundef`).
     pub ret_noundef: bool,
+    /// Inlining policy (`noinline` or `alwaysinline`).
+    pub inline: InlineHint,
+    /// Marks the function as rarely executed (`cold`), keeping slow paths out of hot code.
+    pub cold: bool,
 }
 
 impl FnAttrs {
@@ -76,7 +92,49 @@ impl FnAttrs {
             willreturn: false,
             speculatable: false,
             ret_noundef: false,
+            inline: InlineHint::Default,
+            cold: false,
         }
+    }
+
+    pub const fn with_memory(mut self, memory: MemoryEffect) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    pub const fn with_willreturn(mut self) -> Self {
+        self.willreturn = true;
+        self
+    }
+
+    pub const fn with_speculatable(mut self) -> Self {
+        self.speculatable = true;
+        self
+    }
+
+    pub const fn with_ret_noundef(mut self) -> Self {
+        self.ret_noundef = true;
+        self
+    }
+
+    pub const fn with_inline(mut self, inline: InlineHint) -> Self {
+        self.inline = inline;
+        self
+    }
+
+    pub const fn with_noinline(mut self) -> Self {
+        self.inline = InlineHint::NoInline;
+        self
+    }
+
+    pub const fn with_alwaysinline(mut self) -> Self {
+        self.inline = InlineHint::AlwaysInline;
+        self
+    }
+
+    pub const fn with_cold(mut self) -> Self {
+        self.cold = true;
+        self
     }
 
     pub const fn is_default(self) -> bool {
@@ -84,6 +142,8 @@ impl FnAttrs {
             && !self.willreturn
             && !self.speculatable
             && !self.ret_noundef
+            && matches!(self.inline, InlineHint::Default)
+            && !self.cold
     }
 }
 
@@ -1623,8 +1683,14 @@ pub enum Inst {
         stream: ValueId,
         needle: ValueId,
     },
-    /// High-IR Scoped Region: `%r = region_enter` -> `region`
-    RegionEnter { dst: ValueId },
+    /// High-IR Scoped Region: `%r = region_enter[(%alloc_fn, %free_fn)]` -> `region`
+    /// Optional `allocator` is a C-ABI function pointer `(u64 /*align*/, u64 /*size*/) -> ptr`
+    /// and optional `deallocator` is `(ptr) -> void` (falling back to libc `malloc`/`free` if omitted or null).
+    RegionEnter {
+        dst: ValueId,
+        allocator: Option<ValueId>,
+        deallocator: Option<ValueId>,
+    },
     /// High-IR Scoped Region: `%p = region_alloc %r, %size, align <align>` -> `ptr`
     RegionAlloc {
         dst: ValueId,
@@ -1689,7 +1755,7 @@ impl Inst {
             | Inst::StreamReduce { dst, .. }
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
-            | Inst::RegionEnter { dst }
+            | Inst::RegionEnter { dst, .. }
             | Inst::RegionAlloc { dst, .. }
             | Inst::VScale { dst, .. } => std::slice::from_ref(dst),
             Inst::Store { .. }
@@ -1723,8 +1789,19 @@ impl Inst {
             | Inst::DataAddr { .. }
             | Inst::FuncAddr { .. }
             | Inst::TailFuncAddr { .. }
-            | Inst::RegionEnter { .. }
             | Inst::VScale { .. } => {}
+            Inst::RegionEnter {
+                allocator,
+                deallocator,
+                ..
+            } => {
+                if let Some(a) = allocator {
+                    f(*a);
+                }
+                if let Some(d) = deallocator {
+                    f(*d);
+                }
+            }
             Inst::IntBin { lhs, rhs, .. }
             | Inst::IntOverflow { lhs, rhs, .. }
             | Inst::FloatBin { lhs, rhs, .. }
@@ -1914,8 +1991,19 @@ impl Inst {
             | Inst::DataAddr { .. }
             | Inst::FuncAddr { .. }
             | Inst::TailFuncAddr { .. }
-            | Inst::RegionEnter { .. }
             | Inst::VScale { .. } => {}
+            Inst::RegionEnter {
+                allocator,
+                deallocator,
+                ..
+            } => {
+                if let Some(a) = allocator {
+                    f(a);
+                }
+                if let Some(d) = deallocator {
+                    f(d);
+                }
+            }
             Inst::IntBin { lhs, rhs, .. }
             | Inst::IntOverflow { lhs, rhs, .. }
             | Inst::FloatBin { lhs, rhs, .. }
@@ -2148,7 +2236,7 @@ impl Inst {
             | Inst::StreamReduce { dst, .. }
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
-            | Inst::RegionEnter { dst }
+            | Inst::RegionEnter { dst, .. }
             | Inst::RegionAlloc { dst, .. }
             | Inst::VScale { dst, .. } => f(dst),
             Inst::Store { .. }
@@ -2744,6 +2832,9 @@ pub struct Module {
     pub tbaa_types: Vec<TbaaTypeDecl>,
     pub externs: Vec<ExternFn>,
     pub functions: Vec<Function>,
+    /// Optional custom trap/panic handler invoked by `trap` and `trap_if`
+    /// with signature `(ptr /*msg*/, u64 /*msg_len*/, ptr /*file*/, u64 /*file_len*/, u32 /*line*/, u32 /*col*/) -> void`.
+    pub trap_handler: Option<Callee>,
 }
 
 impl Module {

@@ -5,8 +5,8 @@ use crate::cfg::CfgInfo;
 use crate::ir::{
     AtomicRmwOp, BlockId, BranchTarget, Callee, DataId, DataInit, DataLinkage, DataRelocTarget,
     DebugTypeKind, DebugTypeRef, ExternId, FnAttrs, FnLinkage, FuncId, Function, HalfConvertOp,
-    Inst, LoopHint, MemOrder, Module, ParamAttr, SoaId, StreamElem, Term, Type, UnrollHint,
-    ValueId,
+    InlineHint, Inst, LoopHint, MemOrder, Module, ParamAttr, SoaId, StreamElem, Term, Type,
+    UnrollHint, ValueId,
 };
 use crate::parser::{ParseSpans, TextLoc};
 
@@ -18,6 +18,7 @@ pub enum VerifySite {
     Soa(SoaId),
     Extern(ExternId),
     Func(FuncId),
+    TrapHandler,
     Block(FuncId, BlockId),
     Inst(FuncId, BlockId, usize),
     Term(FuncId, BlockId),
@@ -31,6 +32,7 @@ impl VerifySite {
             VerifySite::Soa(id) => spans.soas.get(id.0 as usize).copied(),
             VerifySite::Extern(id) => spans.externs.get(id.0 as usize).copied(),
             VerifySite::Func(fid) => spans.funcs.get(fid.0 as usize).copied(),
+            VerifySite::TrapHandler => spans.trap_handler,
             VerifySite::Block(fid, bid) => spans
                 .blocks
                 .get(&(fid, bid))
@@ -473,12 +475,20 @@ fn verify_fn_attrs(
     block_name: &str,
     attrs: FnAttrs,
     ret_tys: &[Type],
+    is_extern: bool,
 ) -> Result<(), VerifyError> {
     if attrs.ret_noundef && ret_tys.is_empty() {
         return Err(VerifyError::TypeMismatch {
             func: fn_name.to_string(),
             block: block_name.to_string(),
             detail: "function attribute `noundef` requires a non-void return type".into(),
+        });
+    }
+    if is_extern && attrs.inline == InlineHint::AlwaysInline {
+        return Err(VerifyError::TypeMismatch {
+            func: fn_name.to_string(),
+            block: block_name.to_string(),
+            detail: "function attribute `alwaysinline` is only valid on defined functions, not `extern fn`".into(),
         });
     }
     Ok(())
@@ -841,7 +851,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
         ) {
             errors.push(LocatedVerifyError { error, site });
         }
-        if let Err(error) = verify_fn_attrs(&ext.name, "<extern>", ext.attrs, &ext.rets) {
+        if let Err(error) = verify_fn_attrs(&ext.name, "<extern>", ext.attrs, &ext.rets, true) {
             errors.push(LocatedVerifyError { error, site });
         }
     }
@@ -924,6 +934,128 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 },
                 site,
             });
+        }
+    }
+
+    // Validate optional module-level custom `trap_handler` target and ABI signature.
+    if let Some(handler) = module.trap_handler {
+        const WANT_PARAMS: [Type; 6] = [
+            Type::Ptr,
+            Type::U64,
+            Type::Ptr,
+            Type::U64,
+            Type::U32,
+            Type::U32,
+        ];
+        let site = Some(VerifySite::TrapHandler);
+        match handler {
+            Callee::Func(fid) => {
+                match module.functions.get(fid.0 as usize) {
+                    None => {
+                        errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: "<trap_handler>".into(),
+                                block: "<module>".into(),
+                                detail: format!(
+                                    "`trap_handler` references unknown function #{}",
+                                    fid.0
+                                ),
+                            },
+                            site,
+                        });
+                    }
+                    Some(f) => {
+                        let param_tys: Vec<Type> = f
+                            .params
+                            .iter()
+                            .map(|v| f.value_type(*v).unwrap_or(Type::Void))
+                            .collect();
+                        if f.is_tail {
+                            errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: f.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail: "`trap_handler` cannot target a `tail fn` (must use standard C ABI)".into(),
+                            },
+                            site,
+                        });
+                        } else if f.param_attrs.iter().any(|a| {
+                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
+                        }) {
+                            errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: f.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail: "`trap_handler` cannot use `byval`/`sret` parameter attributes".into(),
+                            },
+                            site,
+                        });
+                        } else if param_tys.as_slice() != WANT_PARAMS || !f.rets.is_empty() {
+                            errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: f.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail: format!(
+                                    "`trap_handler` must have signature `(ptr, u64, ptr, u64, u32, u32) -> void`, got `({:?}) -> {:?}`",
+                                    param_tys, f.rets
+                                ),
+                            },
+                            site,
+                        });
+                        }
+                    }
+                }
+            }
+            Callee::Extern(eid) => match module.externs.get(eid.0 as usize) {
+                None => {
+                    errors.push(LocatedVerifyError {
+                        error: VerifyError::TypeMismatch {
+                            func: "<trap_handler>".into(),
+                            block: "<module>".into(),
+                            detail: format!("`trap_handler` references unknown extern #{}", eid.0),
+                        },
+                        site,
+                    });
+                }
+                Some(ext) => {
+                    if ext.variadic {
+                        errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: ext.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail: "`trap_handler` cannot target a variadic `extern fn`"
+                                    .into(),
+                            },
+                            site,
+                        });
+                    } else if ext.param_attrs.iter().any(|a| {
+                        matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
+                    }) {
+                        errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: ext.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail:
+                                    "`trap_handler` cannot use `byval`/`sret` parameter attributes"
+                                        .into(),
+                            },
+                            site,
+                        });
+                    } else if ext.params.as_slice() != WANT_PARAMS || !ext.rets.is_empty() {
+                        errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: ext.name.clone(),
+                                block: "<trap_handler>".into(),
+                                detail: format!(
+                                    "`trap_handler` must have signature `(ptr, u64, ptr, u64, u32, u32) -> void`, got `({:?}) -> {:?}`",
+                                    ext.params, ext.rets
+                                ),
+                            },
+                            site,
+                        });
+                    }
+                }
+            },
         }
     }
 
@@ -1597,7 +1729,7 @@ fn verify_function_all(
             }
         }
     }
-    if let Err(error) = verify_fn_attrs(&func.name, "<fn>", func.attrs, &func.rets) {
+    if let Err(error) = verify_fn_attrs(&func.name, "<fn>", func.attrs, &func.rets, false) {
         errors.push(LocatedVerifyError {
             error,
             site: fn_site,
@@ -3417,7 +3549,11 @@ where
                         });
             }
         }
-        Inst::RegionEnter { dst } => {
+        Inst::RegionEnter {
+            dst,
+            allocator,
+            deallocator,
+        } => {
             let dty = func.value_type(*dst).unwrap();
             if dty != Type::Region {
                 return Err(VerifyError::TypeMismatch {
@@ -3425,6 +3561,37 @@ where
                     block: bname.clone(),
                     detail: format!("`region_enter` must return `region`, got `{dty}`"),
                 });
+            }
+            if allocator.is_some() != deallocator.is_some() {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: "`region_enter` custom allocator and deallocator hooks must both be provided (pass `iconst ptr null` to use libc fallback for either)".into(),
+                });
+            }
+            if let Some(alloc_fn) = allocator {
+                let aty = check_use(*alloc_fn, bi, pos)?;
+                if aty != Type::Ptr {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`region_enter` optional allocator must be `ptr`, got `{aty}`"
+                        ),
+                    });
+                }
+            }
+            if let Some(dealloc_fn) = deallocator {
+                let fty = check_use(*dealloc_fn, bi, pos)?;
+                if fty != Type::Ptr {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`region_enter` optional deallocator must be `ptr`, got `{fty}`"
+                        ),
+                    });
+                }
             }
         }
         Inst::RegionAlloc {
@@ -4228,7 +4395,7 @@ fn verify_scoped_regions(
             });
 
             match inst {
-                Inst::RegionEnter { dst } => {
+                Inst::RegionEnter { dst, .. } => {
                     if active.contains(dst) {
                         errors.push(LocatedVerifyError {
                             error: VerifyError::RegionEscape {

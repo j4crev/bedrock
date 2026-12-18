@@ -320,6 +320,8 @@ let fp = b.load_with_attrs(
 let res = b.call_indirect(fp, vec![Type::Ptr], vec![Type::I64], vec![data_ptr])[0];
 
 // Scoped arena (escape-verified by `module.verify()`):
+// Use `b.region_enter()` for libc malloc/free overflow, or `b.region_enter_with_allocator(alloc_fp, free_fp)`
+// with custom `(u64 /*align*/, u64 /*size*/) -> ptr` and `(ptr) -> void` callbacks:
 let r = b.region_enter();
 let sz = b.iconst(Type::U64, 16);
 let tmp = b.region_alloc(r, sz, 8);
@@ -477,25 +479,27 @@ let mut mb = ModuleBuilder::new();
 let t_root = mb.declare_tbaa_type("root", None);
 let t_f64 = mb.declare_tbaa_type("f64", Some(t_root));
 
-// Extern purity metadata
+// Extern purity & cold/inlining metadata
 let c_sin = mb.declare_extern("sin", vec![Type::F64], Type::F64);
 mb.set_extern_attrs(
     c_sin,
-    FnAttrs {
-        memory: MemoryEffect::None,
-        willreturn: true,
-        speculatable: true,
-        ret_noundef: true,
-    },
+    FnAttrs::new()
+        .with_memory(MemoryEffect::None)
+        .with_willreturn()
+        .with_speculatable()
+        .with_ret_noundef(),
 );
 
+// Route `trap` / `trap_if` through a custom language panic handler `(ptr, u64, ptr, u64, u32, u32) -> void`:
+// mb.set_trap_handler(my_panic_fn);
+
 let mut b = mb.begin_ir_builder("scaled_sum", Type::F64);
-b.set_fn_attrs(FnAttrs {
-    memory: MemoryEffect::ArgMemRead,
-    willreturn: true,
-    speculatable: false,
-    ret_noundef: true,
-});
+b.set_fn_attrs(
+    FnAttrs::new()
+        .with_memory(MemoryEffect::ArgMemRead)
+        .with_willreturn()
+        .with_ret_noundef(),
+);
 let p = b.add_param_with_attr(
     "p",
     Type::Ptr,

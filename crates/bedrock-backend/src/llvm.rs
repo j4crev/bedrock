@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 use bedrock_ir::{
     AtomicRmwOp, BlockId, Callee, CfgInfo, DataDecl, DataInit, DataLinkage, DataRelocTarget,
     DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar, FastMathFlags, FcmpOp, FloatBinOp,
-    FloatUnaryOp, FnAttrs, FnLinkage, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, MemAttrs,
-    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SourceLoc, TbaaTypeId, Term, Type,
-    UnrollHint, ValueId,
+    FloatUnaryOp, FnAttrs, FnLinkage, Function, HalfConvertOp, IcmpOp, InlineHint, Inst, IntBinOp,
+    MemAttrs, MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SourceLoc, TbaaTypeId, Term,
+    Type, UnrollHint, ValueId,
 };
 
 use crate::{
@@ -822,14 +822,24 @@ pub fn emit_llvm_ir_with_options(
     // Scan used LLVM intrinsics, helpers, trap strings, and disjoint alias regions.
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
     let mut uses_trap = false;
+    let custom_trap_handler = module.trap_handler;
     let mut trap_strings: HashMap<String, (String, usize)> = HashMap::new();
-    let mut trap_string_order: Vec<(String, String)> = Vec::new();
-    let mut intern_trap = |msg: &str, loc: Option<&SourceLoc>| {
-        let formatted = format_trap_line(msg, loc);
-        if !trap_strings.contains_key(&formatted) {
+    let mut trap_string_order: Vec<(String, String, bool)> = Vec::new();
+    let mut intern_trap_raw = |raw: &str, nul_terminated: bool| {
+        if !trap_strings.contains_key(raw) {
             let sym = format!("@.br_trap_{}", trap_string_order.len());
-            trap_strings.insert(formatted.clone(), (sym.clone(), formatted.len()));
-            trap_string_order.push((sym, formatted));
+            trap_strings.insert(raw.to_string(), (sym.clone(), raw.len()));
+            trap_string_order.push((sym, raw.to_string(), nul_terminated));
+        }
+    };
+    let mut intern_trap = |msg: &str, loc: Option<&SourceLoc>| {
+        if custom_trap_handler.is_some() {
+            intern_trap_raw(msg, true);
+            let file = loc.map(|l| l.file.as_str()).unwrap_or("");
+            intern_trap_raw(file, true);
+        } else {
+            let formatted = format_trap_line(msg, loc);
+            intern_trap_raw(&formatted, false);
         }
     };
     let mut func_regions: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); module.functions.len()];
@@ -1074,15 +1084,18 @@ pub fn emit_llvm_ir_with_options(
         writeln!(out).unwrap();
     }
 
-    // Emit private formatted trap diagnostic strings.
-    for (sym, text) in &trap_string_order {
-        let len = text.len();
+    // Emit private formatted/raw trap diagnostic strings.
+    for (sym, text, nul_term) in &trap_string_order {
+        let len = text.len() + usize::from(*nul_term);
         write!(
             out,
             "{sym} = private unnamed_addr constant [{len} x i8] c\""
         )
         .unwrap();
         write_ll_cbytes(text.as_bytes(), &mut out);
+        if *nul_term {
+            out.push_str("\\00");
+        }
         writeln!(out, "\", align 1").unwrap();
     }
     if !trap_string_order.is_empty() {
@@ -1415,8 +1428,9 @@ pub fn emit_llvm_ir_with_options(
         };
     let exit_ok =
         !has_user_fn_or_data("_exit") && ext_matches("_exit", &[Type::I32], &[]).unwrap_or(true);
-    let use_posix_trap = uses_trap && target_is_posix64 && write_ok && exit_ok;
-    if uses_trap && !use_posix_trap {
+    let use_posix_trap =
+        uses_trap && custom_trap_handler.is_none() && target_is_posix64 && write_ok && exit_ok;
+    if uses_trap && (custom_trap_handler.is_some() || !use_posix_trap) {
         intrinsics.insert("declare void @llvm.trap()".to_string());
     }
 
@@ -1467,7 +1481,46 @@ pub fn emit_llvm_ir_with_options(
     }
 
     if uses_trap {
-        if use_posix_trap {
+        if let Some(handler_callee) = custom_trap_handler {
+            let info = ll_callee_info(module, handler_callee);
+            let h_sym = &info.sym;
+            let handler_param_tys = [
+                Type::Ptr,
+                Type::U64,
+                Type::Ptr,
+                Type::U64,
+                Type::U32,
+                Type::U32,
+            ];
+            let handler_arg_names = ["%msg", "%msg_len", "%file", "%file_len", "%line", "%col"];
+            let mut call_args = String::new();
+            for (i, (&ty, &aname)) in handler_param_tys
+                .iter()
+                .zip(handler_arg_names.iter())
+                .enumerate()
+            {
+                if i > 0 {
+                    call_args.push_str(", ");
+                }
+                call_args.push_str(ll_type(ty)?);
+                format_ll_param_attrs(
+                    ty,
+                    info.param_attrs.get(i).copied().flatten(),
+                    &mut call_args,
+                );
+                write!(call_args, " {aname}").unwrap();
+            }
+            writeln!(
+                out,
+                "define internal void @{trap_helper_sym}(ptr %msg, i64 %msg_len, ptr %file, i64 %file_len, i32 %line, i32 %col) noreturn cold nounwind {{\n\
+                 entry:\n\
+                   call void @{h_sym}({call_args})\n\
+                   call void @llvm.trap()\n\
+                   unreachable\n\
+                 }}\n"
+            )
+            .unwrap();
+        } else if use_posix_trap {
             writeln!(
                 out,
                 "define internal void @{trap_helper_sym}(ptr %msg, i64 %len) noreturn cold nounwind {{\n\
@@ -1676,6 +1729,14 @@ fn format_ll_fn_attrs(attrs: FnAttrs, out: &mut String) {
     }
     if attrs.speculatable {
         out.push_str(" speculatable");
+    }
+    match attrs.inline {
+        InlineHint::Default => {}
+        InlineHint::NoInline => out.push_str(" noinline"),
+        InlineHint::AlwaysInline => out.push_str(" alwaysinline"),
+    }
+    if attrs.cold {
+        out.push_str(" cold");
     }
 }
 
@@ -2043,14 +2104,30 @@ fn format_ll_mem_md(
 fn emit_ll_trap_call(
     message: &str,
     loc: Option<&SourceLoc>,
+    custom_trap_handler: bool,
     trap_strings: &HashMap<String, (String, usize)>,
     trap_helper_sym: &str,
     out: &mut String,
 ) {
-    let key = format_trap_line(message, loc);
-    let (sym, len) = &trap_strings[&key];
-    writeln!(out, "  call void @{trap_helper_sym}(ptr {sym}, i64 {len})").unwrap();
-    writeln!(out, "  unreachable").unwrap();
+    if custom_trap_handler {
+        let (msg_sym, msg_len) = &trap_strings[message];
+        let (file, line, col) = match loc {
+            Some(l) => (l.file.as_str(), l.line, l.col),
+            None => ("", 0, 0),
+        };
+        let (file_sym, file_len) = &trap_strings[file];
+        writeln!(
+            out,
+            "  call void @{trap_helper_sym}(ptr {msg_sym}, i64 {msg_len}, ptr {file_sym}, i64 {file_len}, i32 {line}, i32 {col})"
+        )
+        .unwrap();
+        writeln!(out, "  unreachable").unwrap();
+    } else {
+        let key = format_trap_line(message, loc);
+        let (sym, len) = &trap_strings[&key];
+        writeln!(out, "  call void @{trap_helper_sym}(ptr {sym}, i64 {len})").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2871,6 +2948,7 @@ fn emit_llvm_function(
                         loc.as_ref()
                             .or_else(|| func.inst_loc(BlockId(bi as u32), ii))
                             .or(func.source_loc.as_ref()),
+                        module.trap_handler.is_some(),
                         trap_strings,
                         trap_helper_sym,
                         out,
@@ -4003,6 +4081,7 @@ fn emit_llvm_function(
                     loc.as_ref()
                         .or(block.term_loc.as_ref())
                         .or(func.source_loc.as_ref()),
+                    module.trap_handler.is_some(),
                     trap_strings,
                     trap_helper_sym,
                     out,

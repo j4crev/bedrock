@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
-    Block, BlockId, BranchTarget, Callee, DataInit, DataRelocTarget, FnLinkage, Function, Inst,
-    Module, SourceLoc, Term, ValueId,
+    Block, BlockId, BranchTarget, Callee, DataInit, DataRelocTarget, FnLinkage, Function,
+    InlineHint, Inst, Module, SourceLoc, Term, ValueId,
 };
 
 const MAX_INLINE_INSTS: usize = 24;
@@ -21,6 +21,8 @@ pub fn inline_small_functions(module: &mut Module) {
         .filter(|(_, f)| {
             f.linkage == FnLinkage::Local
                 && !f.is_tail
+                && f.attrs.inline != InlineHint::NoInline
+                && !f.attrs.cold
                 && can_inline_single_block(f, MAX_INLINE_INSTS)
         })
         .map(|(idx, f)| (idx, f.clone()))
@@ -100,6 +102,8 @@ fn inline_tail_calls_and_eliminate_self_tail_calls(module: &mut Module) {
         .filter(|(idx, f)| {
             f.linkage == FnLinkage::Local
                 && f.is_tail
+                && f.attrs.inline != InlineHint::NoInline
+                && !f.attrs.cold
                 && can_inline_single_block_tail(f, *idx, MAX_INLINE_INSTS)
         })
         .map(|(idx, f)| (idx, f.clone()))
@@ -360,7 +364,9 @@ fn can_inline_single_block_tail(callee: &Function, callee_idx: usize, max_insts:
 }
 
 pub(crate) fn can_inline_single_block(callee: &Function, max_insts: usize) -> bool {
-    if callee.blocks.len() != 1
+    if callee.attrs.inline == InlineHint::NoInline
+        || callee.attrs.cold
+        || callee.blocks.len() != 1
         || !callee.blocks[0].params.is_empty()
         || callee.blocks[0].insts.len() > max_insts
         || callee.param_attrs.iter().any(Option::is_some)

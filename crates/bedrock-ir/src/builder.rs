@@ -182,11 +182,24 @@ impl ModuleBuilder {
         id
     }
 
-    /// Sets LLVM optimization attributes (`pure`, `readonly`, `willreturn`, `speculatable`, `noundef`) on an `extern fn`.
+    /// Sets LLVM optimization attributes (`pure`, `readonly`, `willreturn`, `speculatable`, `noundef`, `noinline`, `cold`) on an `extern fn`.
     pub fn set_extern_attrs(&mut self, id: ExternId, attrs: FnAttrs) {
         if let Some(ext) = self.module.externs.get_mut(id.0 as usize) {
             ext.attrs = attrs;
         }
+    }
+
+    /// Configures a module-level custom trap/panic handler (`trap_handler @sym`) invoked by `trap` and `trap_if`.
+    ///
+    /// The target function or `extern fn` must use the standard C ABI with signature
+    /// `(ptr /*msg*/, u64 /*msg_len*/, ptr /*file*/, u64 /*file_len*/, u32 /*line*/, u32 /*col*/) -> void`.
+    pub fn set_trap_handler(&mut self, handler: impl Into<Callee>) {
+        self.module.trap_handler = Some(handler.into());
+    }
+
+    /// Returns the configured module-level custom trap/panic handler, if any.
+    pub fn trap_handler(&self) -> Option<Callee> {
+        self.module.trap_handler
     }
 
     /// Declares a module-level composite/derived DWARF debug type (`struct`, `union`, `array`, or `pointer`).
@@ -1837,11 +1850,23 @@ impl FnBuilder {
     }
 
     pub fn region_enter(&self, mb: &mut ModuleBuilder, block: BlockId) -> ValueId {
+        self.region_enter_with(mb, block, None, None)
+    }
+
+    pub fn region_enter_with(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        allocator: Option<ValueId>,
+        deallocator: Option<ValueId>,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let dst = f.alloc_value(Type::Region, None);
-        f.blocks[block.0 as usize]
-            .insts
-            .push(Inst::RegionEnter { dst });
+        f.blocks[block.0 as usize].insts.push(Inst::RegionEnter {
+            dst,
+            allocator,
+            deallocator,
+        });
         dst
     }
 
@@ -3190,6 +3215,24 @@ impl<'m> IrBuilder<'m> {
     pub fn region_enter(&mut self) -> ValueId {
         let bb = self.bb();
         let v = self.fb.region_enter(self.mb, bb);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    /// Enters a lexical scoped region backed by custom overflow chunk allocator
+    /// `(u64 /*align*/, u64 /*size*/) -> ptr` and deallocator `(ptr) -> void` function pointers
+    /// (falling back to libc `malloc`/`free` if null at runtime).
+    pub fn region_enter_with_allocator(
+        &mut self,
+        allocator: ValueId,
+        deallocator: ValueId,
+    ) -> ValueId {
+        let bb = self.bb();
+        let allocator = self.ssa.resolve_val(allocator);
+        let deallocator = self.ssa.resolve_val(deallocator);
+        let v = self
+            .fb
+            .region_enter_with(self.mb, bb, Some(allocator), Some(deallocator));
         self.attach_last_loc(bb);
         v
     }

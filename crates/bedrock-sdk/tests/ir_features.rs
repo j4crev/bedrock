@@ -637,3 +637,236 @@ fn @main() -> i32 {{
         );
     }
 }
+
+#[test]
+fn custom_trap_handler_and_inline_cold_attrs_run_natively() {
+    // Module 1: exports a custom panic handler that validates NUL-termination, lengths,
+    // line/col, prints a custom format to stderr, and exits with status 77.
+    let runtime_src = r#"
+extern fn @write(i32, ptr, u64) -> i64
+extern fn @_exit(i32) -> void
+
+data @sep = ":"
+data @space = " "
+data @nl = "\n"
+
+export fn @lang_panic(%msg: ptr, %msg_len: u64, %file: ptr, %file_len: u64, %line: u32, %col: u32) -> void [noinline, cold] {
+  entry:
+    ; Verify both msg and file buffers are NUL-terminated at [len]
+    %m_end = ptr_add %msg, %msg_len
+    %m_nul = load u8 %m_end
+    %f_end = ptr_add %file, %file_len
+    %f_nul = load u8 %f_end
+    %z8 = iconst u8 0
+    %m_ok = icmp eq %m_nul, %z8
+    %f_ok = icmp eq %f_nul, %z8
+    %both_nul = and %m_ok, %f_ok
+    %c42 = iconst u32 42
+    %c7 = iconst u32 7
+    %l_ok = icmp eq %line, %c42
+    %c_ok = icmp eq %col, %c7
+    %loc_ok = and %l_ok, %c_ok
+    %all_ok = and %both_nul, %loc_ok
+    br_if %all_ok, report(), fail()
+
+  report:
+    %fd = iconst i32 2
+    %one = iconst u64 1
+    %sep_p = data_addr @sep
+    %sp_p = data_addr @space
+    %nl_p = data_addr @nl
+    _ = call @write(%fd, %file, %file_len)
+    _ = call @write(%fd, %sep_p, %one)
+    _ = call @write(%fd, %sp_p, %one)
+    _ = call @write(%fd, %msg, %msg_len)
+    _ = call @write(%fd, %nl_p, %one)
+    %code = iconst i32 77
+    call @_exit(%code)
+    unreachable
+
+  fail:
+    %bad_code = iconst i32 99
+    call @_exit(%bad_code)
+    unreachable
+}
+"#;
+
+    // Module 2: imports @lang_panic as trap_handler and exercises alwaysinline + noinline + cold + trap_if.
+    let app_src = r#"
+extern fn @lang_panic(ptr, u64, ptr, u64, u32, u32) -> void [noinline, cold]
+
+trap_handler @lang_panic
+
+fn @fast_double(%x: i64) -> i64 [pure, willreturn, alwaysinline] {
+  entry:
+    %r = add %x, %x
+    ret %r
+}
+
+fn @slow_check(%x: i64) -> i64 [noinline, cold] {
+  entry:
+    %limit = iconst i64 10
+    %bad = icmp sgt %x, %limit
+    trap_if %bad, "custom panic boom" @loc("app.lang":42:7)
+    ret %x
+}
+
+export fn @main() -> i32 {
+  entry:
+    %six = iconst i64 6
+    %twelve = call @fast_double(%six)
+    %res = call @slow_check(%twelve)
+    %out = trunc i32 %res
+    ret %out
+}
+"#;
+
+    let rt_mod = parse_module(runtime_src).unwrap();
+    let app_mod = parse_module(app_src).unwrap();
+    rt_mod.verify().unwrap();
+    app_mod.verify().unwrap();
+
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let cfg = BuildConfig {
+            opt_level: Some(opt),
+            optimize: opt.is_optimized(),
+            ..BuildConfig::default()
+        };
+        let out = bedrock_sdk::compile_modules_and_run_captured(
+            &[("runtime", &rt_mod), ("app", &app_mod)],
+            &cfg,
+            &[],
+        )
+        .expect("run custom trap handler multi-module binary");
+        assert_eq!(
+            out.status.code(),
+            Some(77),
+            "expected custom exit code 77 at {opt:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "app.lang: custom panic boom\n",
+            "unexpected stderr at {opt:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_region_allocator_hooks_static_and_dynamic_run_natively() {
+    let src = r#"
+extern fn @aligned_alloc(u64, u64) -> ptr
+extern fn @free(ptr) -> void
+
+data mut @alloc_calls align 8 = zero 8
+data mut @free_calls align 8 = zero 8
+data mut @last_align align 8 = zero 8
+
+fn @tracked_alloc(%align: u64, %size: u64) -> ptr {
+  entry:
+    %ac_p = data_addr @alloc_calls
+    %ac = load u64 %ac_p [align=8]
+    %one = iconst u64 1
+    %ac2 = add %ac, %one
+    store u64 %ac_p, %ac2 [align=8]
+    %la_p = data_addr @last_align
+    store u64 %la_p, %align [align=8]
+    %p = call @aligned_alloc(%align, %size)
+    ret %p
+}
+
+fn @tracked_free(%ptr: ptr) -> void {
+  entry:
+    %fc_p = data_addr @free_calls
+    %fc = load u64 %fc_p [align=8]
+    %one = iconst u64 1
+    %fc2 = add %fc, %one
+    store u64 %fc_p, %fc2 [align=8]
+    call @free(%ptr)
+    ret
+}
+
+; Statically non-null func_addr hooks: triggers >1024B overflow chunk & frees on exit.
+fn @run_static() -> u64 {
+  entry:
+    %af = func_addr @tracked_alloc
+    %ff = func_addr @tracked_free
+    %r = region_enter(%af, %ff)
+    %big = iconst u64 2048
+    %buf = region_alloc %r, %big, align 32
+    %v = iconst u64 123456789
+    store u64 %buf, %v [align=8]
+    %loaded = load u64 %buf [align=8]
+    region_exit %r
+    ret %loaded
+}
+
+; Dynamic runtime hooks: non-null invokes custom callbacks, null falls back to libc malloc/free.
+fn @run_dynamic(%af: ptr, %ff: ptr) -> u64 {
+  entry:
+    %r = region_enter(%af, %ff)
+    %big = iconst u64 2048
+    %buf = region_alloc %r, %big, align 16
+    %v = iconst u64 987654321
+    store u64 %buf, %v [align=8]
+    %loaded = load u64 %buf [align=8]
+    region_exit %r
+    ret %loaded
+}
+
+export fn @main() -> i32 {
+  entry:
+    %r1 = call @run_static()
+    %exp1 = iconst u64 123456789
+    %bad1 = icmp ne %r1, %exp1
+    trap_if %bad1, "static region value mismatch"
+
+    %af = func_addr @tracked_alloc
+    %ff = func_addr @tracked_free
+    %r2 = call @run_dynamic(%af, %ff)
+    %exp2 = iconst u64 987654321
+    %bad2 = icmp ne %r2, %exp2
+    trap_if %bad2, "dynamic custom region value mismatch"
+
+    %null_p = iconst ptr null
+    %r3 = call @run_dynamic(%null_p, %null_p)
+    %bad3 = icmp ne %r3, %exp2
+    trap_if %bad3, "dynamic null-fallback region value mismatch"
+
+    ; Exactly 2 custom allocs and 2 custom frees (static + dynamic non-null; NOT the null fallback)
+    %ac_p = data_addr @alloc_calls
+    %fc_p = data_addr @free_calls
+    %la_p = data_addr @last_align
+    %ac = load u64 %ac_p [align=8]
+    %fc = load u64 %fc_p [align=8]
+    %la = load u64 %la_p [align=8]
+    %two = iconst u64 2
+    %c16 = iconst u64 16
+    %bad_ac = icmp ne %ac, %two
+    trap_if %bad_ac, "expected 2 custom alloc calls"
+    %bad_fc = icmp ne %fc, %two
+    trap_if %bad_fc, "expected 2 custom free calls"
+    %bad_la = icmp ne %la, %c16
+    trap_if %bad_la, "expected align=16 passed to custom allocator"
+
+    %zero = iconst i32 0
+    ret %zero
+}
+"#;
+
+    let module = parse_module(src).unwrap();
+    module.verify().unwrap();
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let cfg = BuildConfig {
+            opt_level: Some(opt),
+            optimize: opt.is_optimized(),
+            ..BuildConfig::default()
+        };
+        let out = compile_and_run_captured(&module, &cfg, &[]).expect("run custom region binary");
+        assert!(
+            out.status.success(),
+            "custom region binary failed at {opt:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

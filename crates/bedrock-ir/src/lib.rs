@@ -16,9 +16,9 @@ pub use ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
     DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
     ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
-    FuncId, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs,
-    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc,
-    StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
+    FuncId, Function, HalfConvertOp, IcmpOp, InlineHint, Inst, IntBinOp, IntFlags, LoopHint,
+    MemAttrs, MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema,
+    SourceLoc, StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
 };
 pub use parser::{
     parse_module, parse_module_recovering, parse_module_with_spans, parse_module_with_spans_all,
@@ -1609,23 +1609,21 @@ export fn @scalable_demo(%x: f32, %y: f32, %k: i32) -> (f32, u64) [pure, willret
         let ext = mb.declare_extern("c_pure", vec![Type::I64], Type::I64);
         mb.set_extern_attrs(
             ext,
-            FnAttrs {
-                memory: MemoryEffect::None,
-                willreturn: true,
-                speculatable: false,
-                ret_noundef: true,
-            },
+            FnAttrs::new()
+                .with_memory(MemoryEffect::None)
+                .with_willreturn()
+                .with_ret_noundef(),
         );
 
         {
             let mut b = mb.begin_ir_builder("builder_opts", Type::F64);
             b.set_exported();
-            b.set_fn_attrs(FnAttrs {
-                memory: MemoryEffect::ArgMemReadWrite,
-                willreturn: true,
-                speculatable: false,
-                ret_noundef: true,
-            });
+            b.set_fn_attrs(
+                FnAttrs::new()
+                    .with_memory(MemoryEffect::ArgMemReadWrite)
+                    .with_willreturn()
+                    .with_ret_noundef(),
+            );
             let p = b.add_param_with_attr(
                 "p",
                 Type::Ptr,
@@ -1688,5 +1686,171 @@ export fn @scalable_demo(%x: f32, %y: f32, %k: i32) -> (f32, u64) [pure, willret
         assert_eq!(m.externs, rt.externs);
         assert_eq!(m.functions[0].attrs, rt.functions[0].attrs);
         assert_eq!(m.functions[0].blocks, rt.functions[0].blocks);
+    }
+
+    #[test]
+    fn fn_inline_cold_trap_handler_and_custom_region_roundtrip_and_verify() {
+        let src = r#"
+extern fn @ext_panic(ptr, u64, ptr, u64, u32, u32) -> void [noinline, cold]
+extern fn @custom_alloc(u64, u64) -> ptr
+extern fn @custom_free(ptr) -> void
+
+trap_handler @ext_panic
+
+fn @slow_path(%x: i64) -> i64 [noinline, cold] {
+  entry:
+    ret %x
+}
+
+fn @hot_helper(%x: i64) -> i64 [pure, willreturn, alwaysinline] {
+  entry:
+    %one = iconst i64 1
+    %r = add %x, %one
+    ret %r
+}
+
+export fn @work(%x: i64) -> i64 {
+  entry:
+    %afn = func_addr @custom_alloc
+    %ffn = func_addr @custom_free
+    %r = region_enter(%afn, %ffn)
+    %r2 = region_enter
+    %sum, %ovf = sadd_overflow %x, %x
+    trap_if %ovf, "overflow" @loc("test.lang":12:4)
+    %sz = iconst u64 32
+    %p = region_alloc %r, %sz, align 8
+    store i64 %p, %sum [align=8]
+    %v = load i64 %p [align=8]
+    region_exit %r2
+    region_exit %r
+    %h = call @hot_helper(%v)
+    %s = call @slow_path(%h)
+    ret %s
+}
+"#;
+        let m = parse_module(src).expect("should parse new attrs, trap_handler, and region hooks");
+        verify_module(&m).expect("should verify");
+        assert_eq!(m.externs[0].attrs.inline, InlineHint::NoInline);
+        assert!(m.externs[0].attrs.cold);
+        assert_eq!(m.functions[0].attrs.inline, InlineHint::NoInline);
+        assert!(m.functions[0].attrs.cold);
+        assert_eq!(m.functions[1].attrs.inline, InlineHint::AlwaysInline);
+        assert!(!m.functions[1].attrs.cold);
+        assert_eq!(m.trap_handler, Some(Callee::Extern(ExternId(0))));
+
+        let printed = format_module(&m);
+        assert!(printed.contains("[noinline, cold]"), "{printed}");
+        assert!(
+            printed.contains("[pure, willreturn, alwaysinline]"),
+            "{printed}"
+        );
+        assert!(printed.contains("trap_handler @ext_panic"), "{printed}");
+        assert!(printed.contains("region_enter(%afn, %ffn)"), "{printed}");
+        let rt = parse_module(&printed).unwrap();
+        verify_module(&rt).unwrap();
+        assert_eq!(format_module(&rt), printed);
+
+        // Builder API check for set_trap_handler, FnAttrs fluent helpers, and region_enter_with_allocator
+        let mut mb = ModuleBuilder::new();
+        let panic_fn = mb.declare_extern(
+            "panic_hook",
+            vec![
+                Type::Ptr,
+                Type::U64,
+                Type::Ptr,
+                Type::U64,
+                Type::U32,
+                Type::U32,
+            ],
+            Type::Void,
+        );
+        mb.set_extern_attrs(panic_fn, FnAttrs::new().with_noinline().with_cold());
+        mb.set_trap_handler(panic_fn);
+        assert_eq!(mb.trap_handler(), Some(Callee::Extern(panic_fn)));
+        let alloc_ext = mb.declare_extern("my_alloc", vec![Type::U64, Type::U64], Type::Ptr);
+        let free_ext = mb.declare_extern("my_free", vec![Type::Ptr], Type::Void);
+        {
+            let mut b = mb.begin_ir_builder("entry_fn", Type::I64);
+            b.set_fn_attrs(FnAttrs::new().with_alwaysinline());
+            let entry = b.create_and_switch("entry");
+            b.seal_block(entry).unwrap();
+            let a = b.func_addr(alloc_ext);
+            let f = b.func_addr(free_ext);
+            let r = b.region_enter_with_allocator(a, f);
+            let sz = b.iconst(Type::U64, 16);
+            let p = b.region_alloc(r, sz, 8);
+            let c42 = b.iconst(Type::I64, 42);
+            b.store_aligned(Type::I64, p, c42, 8);
+            let out = b.load_aligned(Type::I64, p, 8);
+            b.region_exit(r);
+            b.ret(out);
+            b.finish().unwrap();
+        }
+        let built = mb.finish();
+        built.verify().unwrap();
+        assert!(format_module(&built).contains("trap_handler @panic_hook"));
+    }
+
+    #[test]
+    fn rejects_invalid_inline_attrs_trap_handler_and_region_hooks() {
+        // Contradictory noinline + alwaysinline
+        let err = parse_module("fn @f() -> void [noinline, alwaysinline] {\n entry:\n ret\n}\n")
+            .unwrap_err();
+        assert!(err.message.contains("contradictory"), "{err}");
+
+        // alwaysinline on extern fn
+        let m = parse_module("extern fn @e() -> void [alwaysinline]\n").unwrap();
+        let verr = verify_module(&m).unwrap_err();
+        assert!(verr.to_string().contains("alwaysinline"), "{verr}");
+
+        // Duplicate trap_handler
+        let dup = r#"
+extern fn @p(ptr, u64, ptr, u64, u32, u32) -> void
+trap_handler @p
+trap_handler @p
+"#;
+        let derr = parse_module(dup).unwrap_err();
+        assert!(derr.message.contains("duplicate `trap_handler`"), "{derr}");
+
+        // Wrong trap_handler signature
+        let bad_sig = r#"
+fn @bad_panic(%msg: ptr, %len: u64) -> void {
+  entry:
+    ret
+}
+trap_handler @bad_panic
+"#;
+        let m_bad = parse_module(bad_sig).unwrap();
+        let serr = verify_module(&m_bad).unwrap_err();
+        assert!(
+            serr.to_string()
+                .contains("(ptr, u64, ptr, u64, u32, u32) -> void"),
+            "{serr}"
+        );
+
+        // tail fn as trap_handler
+        let bad_tail = r#"
+tail fn @tail_panic(%m: ptr, %ml: u64, %f: ptr, %fl: u64, %l: u32, %c: u32) -> void {
+  entry:
+    ret
+}
+trap_handler @tail_panic
+"#;
+        let m_tail = parse_module(bad_tail).unwrap();
+        let terr = verify_module(&m_tail).unwrap_err();
+        assert!(terr.to_string().contains("tail fn"), "{terr}");
+
+        // Non-ptr allocator on region_enter
+        let bad_reg = r#"
+fn @f(%n: u64) -> void {
+  entry:
+    %r = region_enter(%n, %n)
+    region_exit %r
+    ret
+}
+"#;
+        let m_reg = parse_module(bad_reg).unwrap();
+        let rerr = verify_module(&m_reg).unwrap_err();
+        assert!(rerr.to_string().contains("must be `ptr`"), "{rerr}");
     }
 }

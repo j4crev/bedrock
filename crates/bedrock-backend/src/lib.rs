@@ -1051,4 +1051,61 @@ export fn @sve_dot(%x: f32, %y: f32, %k: i32) -> (f32, i32, u64) [pure, willretu
             "Full LTO object should start with LLVM bitcode magic"
         );
     }
+
+    #[test]
+    fn llvm_emits_inline_cold_attrs_and_custom_trap_handler() {
+        let src = r#"
+extern fn @ext_panic(ptr, u64, ptr, u64, u32, u32) -> void [noinline, cold]
+
+trap_handler @ext_panic
+
+fn @hot_fn(%x: i64) -> i64 [pure, willreturn, alwaysinline] {
+  entry:
+    ret %x
+}
+
+fn @cold_fn(%x: i64) -> i64 [noinline, cold] {
+  entry:
+    %z = iconst i64 0
+    %bad = icmp slt %x, %z
+    trap_if %bad, "negative input" @loc("math.ml":19:3)
+    ret %x
+}
+
+export fn @run(%x: i64) -> i64 {
+  entry:
+    %a = call @hot_fn(%x)
+    %b = call @cold_fn(%a)
+    ret %b
+}
+"#;
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let ll = emit_llvm_ir(&m).unwrap();
+
+        assert!(
+            ll.contains("declare void @ext_panic(ptr, i64, ptr, i64, i32, i32) noinline cold"),
+            "{ll}"
+        );
+        assert!(ll.contains("alwaysinline"), "{ll}");
+        assert!(ll.contains("noinline cold"), "{ll}");
+        assert!(
+            ll.contains("define internal void @__bedrock_trap(ptr %msg, i64 %msg_len, ptr %file, i64 %file_len, i32 %line, i32 %col) noreturn cold nounwind"),
+            "{ll}"
+        );
+        assert!(
+            ll.contains("call void @ext_panic(ptr %msg, i64 %msg_len, ptr %file, i64 %file_len, i32 %line, i32 %col)"),
+            "{ll}"
+        );
+        assert!(ll.contains("call void @llvm.trap()"), "{ll}");
+        assert!(
+            !ll.contains("declare i64 @write(") && !ll.contains("declare void @_exit("),
+            "custom trap_handler must not emit default POSIX write/_exit:\n{ll}"
+        );
+        assert!(ll.contains("c\"negative input\\00\""), "{ll}");
+        assert!(ll.contains("c\"math.ml\\00\""), "{ll}");
+        assert!(ll.contains("i32 19, i32 3)"), "{ll}");
+
+        verify_llvm_ir(&ll).expect("inline/cold + custom trap_handler LLVM IR must verify");
+    }
 }
