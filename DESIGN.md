@@ -19,6 +19,7 @@
 - **No Multi-Backend Maintenance Tax:** One battle-tested backend (LLVM `.ll` → `clang`) avoids cross-backend ABI/tail-call drift and lets us avoid reinventing scalar optimizations LLVM already excels at. The `Backend` trait stays clean if a specialized backend is ever needed later.
 - **No Prescribed Syntax or Type System:** Frontends own syntax, macros, type inference, trait/interface resolution, borrow checking, and monomorphization.
 - **No Zero-Cost Exception Unwinding Runtime:** Error handling uses explicit multi-value returns (`(val, err)`) or trap-on-panic rather than DWARF unwinding tables.
+- **No Bare-Metal / Kernel-Mode Codegen:** Bedrock targets hosted 64-bit little-endian user-space executables and libraries on Linux and macOS. Kernel/driver-specific machinery—such as freestanding/red-zone/soft-float code models, custom linker sections, `naked`/interrupt calling conventions, `asm goto`, relative relocations, kernel hardening/sanitizers, and 32-bit embedded targets—is intentionally out of scope to keep the IR and spec compact.
 - **No C++ `libLLVM` Build Dependency:** LLVM integration stays pure-Rust `.ll` text emission paired with an external `clang` toolchain (LLVM 17+ opaque pointers), targeting **Linux and macOS** (`x86_64` and `aarch64`; Windows is out of scope).
 
 ---
