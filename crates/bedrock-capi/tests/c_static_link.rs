@@ -33,10 +33,6 @@ fn locate_profile_dir() -> PathBuf {
 fn locate_staticlib() -> PathBuf {
     let profile_dir = locate_profile_dir();
     let lib_path = profile_dir.join("libbedrock.a");
-    if lib_path.exists() {
-        return lib_path;
-    }
-
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let is_release = profile_dir
         .file_name()
@@ -44,6 +40,8 @@ fn locate_staticlib() -> PathBuf {
         .map(|s| s == "release")
         .unwrap_or(false);
 
+    // Always invoke Cargo so `libbedrock.a` stays in sync with current sources
+    // even when a stale archive exists in a cached `target/` directory.
     let mut cmd = Command::new(env!("CARGO"));
     cmd.args(["build", "-p", "bedrock-capi", "--lib"]);
     if is_release {

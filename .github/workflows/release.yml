@@ -47,11 +47,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install clang & lld (Linux)
+      - name: Install clang, lld & llvm (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          sudo apt-get install -y --no-install-recommends clang lld llvm
 
       - name: Run workspace tests (release)
         run: cargo test --workspace --release

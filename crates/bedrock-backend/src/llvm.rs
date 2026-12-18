@@ -181,6 +181,23 @@ pub fn find_llvm_profdata() -> Option<String> {
     }
     CACHED_LLVM_PROFDATA
         .get_or_init(|| {
+            // Prefer `llvm-profdata` from clang's own InstalledDir so its profile
+            // format version always matches the active clang toolchain.
+            if let Some(clang) = find_clang() {
+                if let Ok(out) = Command::new(&clang).arg("--version").output() {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        for line in text.lines() {
+                            if let Some(dir) = line.strip_prefix("InstalledDir:") {
+                                let p = Path::new(dir.trim()).join("llvm-profdata");
+                                if p.is_file() {
+                                    return Some(p.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for candidate in [
                 "llvm-profdata",
                 "llvm-profdata-20",
@@ -195,22 +212,6 @@ pub fn find_llvm_profdata() -> Option<String> {
                     .unwrap_or(false)
                 {
                     return Some(candidate.to_string());
-                }
-            }
-            // Fallback: check clang's InstalledDir (e.g. Debian `/usr/lib/llvm-19/bin/llvm-profdata`).
-            if let Some(clang) = find_clang() {
-                if let Ok(out) = Command::new(&clang).arg("--version").output() {
-                    if out.status.success() {
-                        let text = String::from_utf8_lossy(&out.stdout);
-                        for line in text.lines() {
-                            if let Some(dir) = line.strip_prefix("InstalledDir:") {
-                                let p = Path::new(dir.trim()).join("llvm-profdata");
-                                if p.is_file() {
-                                    return Some(p.to_string_lossy().into_owned());
-                                }
-                            }
-                        }
-                    }
                 }
             }
             if cfg!(target_os = "macos") {
