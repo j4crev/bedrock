@@ -2655,8 +2655,13 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {{
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
     }
 
-    // `bedrock build` with `-L <dir> -lctriple -Wl,--as-needed`
+    // `bedrock build` with `-L <dir> -lctriple -Wl,...` (host-appropriate linker flag)
     let app_bin = out_dir.join("dx_linked_app");
+    let wl_flag = if cfg!(target_os = "macos") {
+        "-Wl,-dead_strip"
+    } else {
+        "-Wl,--as-needed"
+    };
     let build = Command::new(bedrock_bin())
         .args([
             "build",
@@ -2665,7 +2670,7 @@ fn @main(%argc: i32, %argv: ptr) -> i32 {{
             "-L",
             out_dir.to_str().unwrap(),
             "-lctriple",
-            "-Wl,--as-needed",
+            wl_flag,
             "-o",
             app_bin.to_str().unwrap(),
         ])
