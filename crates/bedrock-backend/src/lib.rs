@@ -540,7 +540,10 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
         );
         assert!(ll.contains("!DISubprogram(name: \"compute\""), "{ll}");
         assert!(ll.contains("!DILocation(line: 12, column: 12"), "{ll}");
-        assert!(ll.contains("#dbg_value(i64 "), "{ll}");
+        assert!(
+            ll.contains("#dbg_value(i64 ") || ll.contains("@llvm.dbg.value(metadata i64 "),
+            "{ll}"
+        );
         verify_llvm_ir(&ll).expect("DWARF LLVM IR must pass clang -O0 and -O3 verifier");
 
         // 2. Cross-compile to aarch64-unknown-linux-gnu ELF object (EM_AARCH64 = 183)
