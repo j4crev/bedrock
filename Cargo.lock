@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bedrock-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bedrock-ir",
  "thiserror",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "bedrock-capi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bedrock-ir",
  "bedrock-sdk",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "bedrock-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bedrock-ir",
  "bedrock-sdk",
@@ -28,21 +28,21 @@ dependencies = [
 
 [[package]]
 name = "bedrock-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "bedrock-opt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bedrock-ir",
 ]
 
 [[package]]
 name = "bedrock-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bedrock-backend",
  "bedrock-ir",
