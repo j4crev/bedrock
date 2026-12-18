@@ -24,6 +24,19 @@ Head-to-head against algorithmically identical C baselines compiled with the **s
 
 See [examples/benchmarks/README.md](examples/benchmarks/README.md) for all baselines (`wc`, `grep`, `rg`, `awk`) and reproduce locally with `python3 examples/benchmarks/run.py`.
 
+### Third-Party Suite ([`bddicken/languages`](https://github.com/bddicken/languages))
+
+1:1 ports of the C reference benchmarks linked against the suite's shared `lib/c/benchmark.o` harness (portable `-O3`, same machine, `gcc 14.2.0` / `clang 19.1.7`, 2 s warmup + 10 s timed run; `hello-world`: 5 warmup + 25 runs):
+
+| Benchmark | Bedrock (`-O3`) | C (`clang -O3`) | C (`gcc -O3`, official) | vs Clang / GCC |
+| :--- | ---: | ---: | ---: | ---: |
+| **hello-world** *(startup, mean)* | 0.80 ms | 0.70 ms | 0.82 ms | 0.87× / 1.03× |
+| **loops** *(input `40`, mean)* | 161.11 ms | 161.48 ms | 160.81 ms | **1.00×** / **1.00×** |
+| **fibonacci** *(input `37`, mean)* | 75.51 ms | 74.46 ms | 44.16 ms | **0.99×** / 0.58× |
+| **levenshtein** *(71 words, mean)* | 64.44 ms | 62.77 ms | 63.06 ms | 0.97× / 0.98× |
+
+Across `loops`, `fibonacci`, and `levenshtein`, Bedrock tracks `clang -O3` within ~0–3% (`gcc` unrolls naive recursive `fib` more aggressively than LLVM).
+
 ## Installation
 
 Bedrock targets **Linux and macOS** (`x86_64` and `aarch64`) and requires `clang` on your `PATH`.
