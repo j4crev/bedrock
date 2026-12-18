@@ -39,7 +39,7 @@ Across `loops`, `fibonacci`, and `levenshtein`, Bedrock tracks `clang -O3` withi
 
 ## Installation
 
-Bedrock targets **Linux and macOS** (`x86_64` and `aarch64`) and requires `clang` on your `PATH`.
+Bedrock targets **Linux and macOS** (`x86_64` and `aarch64`) and requires `clang` 17+ on your `PATH`.
 
 ### CLI & `libbedrock` (C static/shared library + header)
 
@@ -47,7 +47,13 @@ Bedrock targets **Linux and macOS** (`x86_64` and `aarch64`) and requires `clang
 curl -fsSL https://raw.githubusercontent.com/j4crev/bedrock/main/install.sh | sh
 ```
 
-This downloads the prebuilt release archive for your platform (`bedrock` CLI, `libbedrock.a`/`.so`/`.dylib`, and `bedrock.h`). If you already have Cargo, you can also install just the CLI with `cargo install bedrock-cli`.
+This downloads the prebuilt release archive for your platform (`bedrock` CLI, `libbedrock.a`/`.so`/`.dylib`, and `bedrock.h`) into `~/.local` by default. If you already have Cargo, you can also install just the CLI with `cargo install bedrock-cli`.
+
+Verify your native toolchain (`clang`, linker, archiver, and optional `llvm-profdata`) with:
+
+```sh
+bedrock doctor
+```
 
 ### Rust library
 
@@ -63,7 +69,7 @@ Pick the integration that matches the language your compiler frontend is written
 
 ### 1. Rust frontend
 
-Walk your typed AST and build IR directly in Rust with `ModuleBuilder` / `IrBuilder` (plus `SsaBuilder`, `LayoutEngine`, and `c_abi` when you need locals, structs/enums, or C FFI), then compile and link in-process:
+Walk your typed AST and build IR directly in Rust with `ModuleBuilder` / `IrBuilder` (using `IrBuilder`'s integrated SSA for locals via `declare_named_var`/`def_var`/`use_var`, plus `LayoutEngine` and `c_abi` when you need structs/enums or C FFI), then compile and link in-process:
 
 ```rust
 use std::path::Path;
@@ -82,6 +88,7 @@ fn main() {
         b.call(puts, vec![p]);
         let zero = b.iconst(Type::I32, 0);
         b.ret(zero);
+        b.finish().unwrap();
     }
 
     let module = mb.finish();
@@ -125,6 +132,18 @@ Then compile it either **in-process via `libbedrock`** (linking `libbedrock.a`/`
 #include "bedrock.h"
 
 int main(void) {
+    /* In practice, your AST-lowering pass builds this .brir string buffer: */
+    const char *ir_string =
+        "data @msg = \"Hello from Bedrock!\\0\"\n"
+        "extern fn @puts(ptr) -> i32\n"
+        "fn @main() -> i32 {\n"
+        "  entry:\n"
+        "    %p = data_addr @msg\n"
+        "    _ = call @puts(%p)\n"
+        "    %zero = iconst i32 0\n"
+        "    ret %zero\n"
+        "}\n";
+
     BedrockModuleInput mod = { "hello.brir", ir_string, 0 };
     BedrockBuildOptions opts = bedrock_build_options_default();
     char *diag = NULL;
@@ -137,6 +156,16 @@ int main(void) {
     return 0;
 }
 ```
+
+Compile and link `host.c` against `libbedrock.a` (or link dynamically with `-L"$HOME/.local/lib" -lbedrock`):
+
+```sh
+# Linux (omit -ldl on macOS)
+clang -std=c99 host.c -I"$HOME/.local/include" "$HOME/.local/lib/libbedrock.a" -lpthread -ldl -lm -o my_compiler
+./my_compiler && ./hello
+```
+
+> `bedrock.h` also exposes `bedrock_c_layout`, `bedrock_c_lower_sig`, `bedrock_c_emit_extern_wrapper`, and `bedrock_c_emit_export_wrapper` so non-Rust frontends get target-accurate struct/enum layouts and zero-shim C FFI wrappers without hand-coding SysV64/AAPCS64 ABI rules.
 
 Or invoke the **`bedrock` CLI** directly (from a file or stdin `-`):
 
@@ -151,6 +180,7 @@ bedrock build hello.brir -o hello       # build a standalone native executable
 Useful for any frontend when developing or debugging lowering:
 
 ```sh
+bedrock doctor                                # verify clang, linker, archiver, and llvm-profdata
 bedrock check hello.brir --diagnostics=json   # verify IR with structured diagnostics
 bedrock opt hello.brir --dump-passes          # inspect IR after every optimization pass
 bedrock emit-llvm hello.brir                  # inspect generated LLVM IR
