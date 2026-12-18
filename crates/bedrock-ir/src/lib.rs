@@ -1590,6 +1590,13 @@ export fn @scalable_demo(%x: f32, %y: f32, %k: i32) -> (f32, u64) [pure, willret
             b.ret_void();
         }
         assert!(verify_module(&mb.finish()).is_err());
+
+        // 11. `tail fn` allows `noalias`/`noundef` param attrs, while still rejecting `byval`/`sret`
+        let ok_tail = "tail fn @tf(%p: ptr noalias(readonly, nonnull), %x: u64 noundef) -> u64 [argmem_read, willreturn, noundef] {\n entry:\n ret %x\n}\n";
+        verify_module(&parse_module(ok_tail).unwrap())
+            .expect("tail fn should accept noalias/noundef param attrs");
+        let bad_tail_byval = "tail fn @tf(%p: ptr byval(16, 8)) -> void {\n entry:\n ret\n}\n";
+        assert!(verify_module(&parse_module(bad_tail_byval).unwrap()).is_err());
     }
 
     #[test]

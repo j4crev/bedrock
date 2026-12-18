@@ -909,7 +909,12 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
         ) {
             errors.push(LocatedVerifyError { error, site });
         }
-        if func.is_tail && func.param_attrs.iter().any(Option::is_some) {
+        if func.is_tail
+            && func
+                .param_attrs
+                .iter()
+                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
+        {
             errors.push(LocatedVerifyError {
                 error: VerifyError::TypeMismatch {
                     func: func.name.clone(),
