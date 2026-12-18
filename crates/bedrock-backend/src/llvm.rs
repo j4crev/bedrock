@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fmt::{self, Write};
 use std::fs;
 use std::path::Path;
@@ -8,14 +9,15 @@ use std::sync::OnceLock;
 
 use bedrock_ir::{
     AtomicRmwOp, BlockId, Callee, CfgInfo, DataDecl, DataInit, DataLinkage, DataRelocTarget,
-    DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar, FcmpOp, FloatBinOp, FloatUnaryOp,
-    FnLinkage, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, MemAttrs, MemOrder, Module,
-    OverflowOp, ParamAttr, SourceLoc, Term, Type, ValueId,
+    DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar, FastMathFlags, FcmpOp, FloatBinOp,
+    FloatUnaryOp, FnAttrs, FnLinkage, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, MemAttrs,
+    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SourceLoc, TbaaTypeId, Term, Type,
+    UnrollHint, ValueId,
 };
 
 use crate::{
     sanitize_filename_component, validate_c_symbol, validate_target_spec, Backend, BackendError,
-    CompileOptions, CompiledObject, LtoMode, TempDir,
+    CompileOptions, CompiledObject, LtoMode, PgoMode, TempDir,
 };
 
 /// Release AOT backend that emits modern opaque-pointer LLVM IR (`.ll`) with
@@ -75,8 +77,39 @@ impl LlvmBackend {
         if opts.debug_info {
             cmd.arg("-g");
         }
-        if opts.lto == LtoMode::Thin {
-            cmd.arg("-flto=thin");
+        match opts.lto {
+            LtoMode::None => {}
+            LtoMode::Thin => {
+                cmd.arg("-flto=thin");
+            }
+            LtoMode::Full => {
+                cmd.arg("-flto=full");
+            }
+        }
+        match &opts.pgo {
+            PgoMode::None => {}
+            PgoMode::Generate(None) => {
+                cmd.arg("-fprofile-generate");
+            }
+            PgoMode::Generate(Some(dir)) => {
+                let mut arg = OsString::from("-fprofile-generate=");
+                arg.push(dir.as_os_str());
+                cmd.arg(arg);
+            }
+            PgoMode::Use(path) => {
+                if path.as_os_str().is_empty() {
+                    return Err(BackendError::Config(
+                        "PGO profile path for `PgoMode::Use` must not be empty".into(),
+                    ));
+                }
+                let mut arg = OsString::from("-fprofile-use=");
+                arg.push(path.as_os_str());
+                cmd.arg(arg);
+                cmd.args([
+                    "-Wno-profile-instr-unprofiled",
+                    "-Wno-profile-instr-out-of-date",
+                ]);
+            }
         }
         cmd.arg(&ll_path).arg("-o").arg(&obj_path);
 
@@ -114,6 +147,7 @@ impl Backend for LlvmBackend {
 
 static CACHED_CLANG: OnceLock<Option<String>> = OnceLock::new();
 static CACHED_CLANG_VERSION: OnceLock<Option<String>> = OnceLock::new();
+static CACHED_LLVM_PROFDATA: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn find_clang() -> Option<String> {
     if let Ok(explicit) = env::var("BEDROCK_CLANG") {
@@ -131,6 +165,65 @@ pub fn find_clang() -> Option<String> {
                     .unwrap_or(false)
                 {
                     return Some(candidate.to_string());
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+/// Locates `llvm-profdata` for merging PGO `.profraw` profiles into `.profdata`.
+pub fn find_llvm_profdata() -> Option<String> {
+    if let Ok(explicit) = env::var("BEDROCK_LLVM_PROFDATA") {
+        if !explicit.is_empty() {
+            return Some(explicit);
+        }
+    }
+    CACHED_LLVM_PROFDATA
+        .get_or_init(|| {
+            for candidate in [
+                "llvm-profdata",
+                "llvm-profdata-20",
+                "llvm-profdata-19",
+                "llvm-profdata-18",
+                "llvm-profdata-17",
+            ] {
+                if Command::new(candidate)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+            // Fallback: check clang's InstalledDir (e.g. Debian `/usr/lib/llvm-19/bin/llvm-profdata`).
+            if let Some(clang) = find_clang() {
+                if let Ok(out) = Command::new(&clang).arg("--version").output() {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        for line in text.lines() {
+                            if let Some(dir) = line.strip_prefix("InstalledDir:") {
+                                let p = Path::new(dir.trim()).join("llvm-profdata");
+                                if p.is_file() {
+                                    return Some(p.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cfg!(target_os = "macos") {
+                if let Ok(out) = Command::new("xcrun")
+                    .args(["--find", "llvm-profdata"])
+                    .output()
+                {
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
+                    }
                 }
             }
             None
@@ -404,7 +497,7 @@ impl DwarfBuilder {
             Type::Ptr => {
                 "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)".to_string()
             }
-            other if other.is_vec() => {
+            other if other.is_fixed_vec() => {
                 let elem = other.vec_elem()?;
                 let lanes = other.vec_lanes()?;
                 let bits = other.byte_size()? * 8;
@@ -878,6 +971,13 @@ pub fn emit_llvm_ir_with_options(
                                 .to_string(),
                         );
                     }
+                    Inst::Assume { .. } => {
+                        intrinsics.insert("declare void @llvm.assume(i1 noundef)".to_string());
+                    }
+                    Inst::VScale { ty, .. } => {
+                        let lt = ll_type(*ty)?;
+                        intrinsics.insert(format!("declare {lt} @llvm.vscale.{lt}()"));
+                    }
                     Inst::TrapIf { message, loc, .. } => {
                         uses_trap = true;
                         let eff_loc = loc
@@ -988,8 +1088,8 @@ pub fn emit_llvm_ir_with_options(
         writeln!(out).unwrap();
     }
 
-    // Build per-function LLVM metadata IDs for disjoint alias regions so intra-module inlining
-    // never conflates user-emitted `region=N` IDs from distinct functions.
+    // Build per-function LLVM metadata IDs for disjoint alias regions, TBAA, load `!range`,
+    // and `!llvm.loop` / `!llvm.access.group` hints.
     let mut func_scope_list_md: Vec<HashMap<u32, usize>> =
         Vec::with_capacity(module.functions.len());
     let mut func_noalias_list_md: Vec<HashMap<u32, usize>> =
@@ -1005,6 +1105,197 @@ pub fn emit_llvm_ir_with_options(
     } else {
         None
     };
+
+    // Module-level TBAA hierarchy and per-type access tags.
+    let mut tbaa_access_md: HashMap<TbaaTypeId, usize> = HashMap::new();
+    let mut tbaa_const_access_md: HashMap<TbaaTypeId, usize> = HashMap::new();
+    if !module.tbaa_types.is_empty() {
+        let root_id = next_md;
+        next_md += 1;
+        md_lines.push(format!("!{root_id} = !{{!\"bedrock TBAA\"}}"));
+        let type_ids: Vec<usize> = (0..module.tbaa_types.len())
+            .map(|_| {
+                let id = next_md;
+                next_md += 1;
+                id
+            })
+            .collect();
+        for (ti, tb) in module.tbaa_types.iter().enumerate() {
+            let tid = type_ids[ti];
+            let parent_md = tb
+                .parent
+                .and_then(|p| type_ids.get(p.0 as usize).copied())
+                .unwrap_or(root_id);
+            let esc = escape_md_str(&tb.name);
+            md_lines.push(format!("!{tid} = !{{!\"{esc}\", !{parent_md}, i64 0}}"));
+        }
+        for (ti, &tid) in type_ids.iter().enumerate() {
+            let acc_id = next_md;
+            next_md += 1;
+            md_lines.push(format!("!{acc_id} = !{{!{tid}, !{tid}, i64 0}}"));
+            tbaa_access_md.insert(TbaaTypeId(ti as u32), acc_id);
+
+            let cacc_id = next_md;
+            next_md += 1;
+            md_lines.push(format!("!{cacc_id} = !{{!{tid}, !{tid}, i64 0, i64 1}}"));
+            tbaa_const_access_md.insert(TbaaTypeId(ti as u32), cacc_id);
+        }
+    }
+
+    // Intern `!range` metadata nodes for loads carrying explicit integer ranges.
+    let mut range_md: HashMap<(Type, i128, i128), usize> = HashMap::new();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let Inst::Load { ty, attrs, .. } = inst {
+                    if let Some((lo, hi)) = attrs.range {
+                        let key = (*ty, lo, hi);
+                        if !range_md.contains_key(&key) {
+                            let lt = ll_type(*ty)?;
+                            let id = next_md;
+                            next_md += 1;
+                            let (lo_s, hi_s) = if *ty == Type::U128 {
+                                (format!("{}", lo as u128), format!("{}", hi as u128))
+                            } else {
+                                (format!("{lo}"), format!("{hi}"))
+                            };
+                            md_lines.push(format!("!{id} = !{{{lt} {lo_s}, {lt} {hi_s}}}"));
+                            range_md.insert(key, id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build per-function `!llvm.loop` and `!llvm.access.group` metadata for loop hints.
+    let mut func_loop_md: Vec<HashMap<usize, usize>> = Vec::with_capacity(module.functions.len());
+    let mut func_block_access_groups: Vec<HashMap<usize, usize>> =
+        Vec::with_capacity(module.functions.len());
+    for func in &module.functions {
+        let mut loop_md_map: HashMap<usize, usize> = HashMap::new();
+        let mut block_groups_list: HashMap<usize, Vec<usize>> = HashMap::new();
+        let has_any_hint = func
+            .blocks
+            .iter()
+            .any(|b| b.loop_hint.is_some_and(|h| !h.is_empty()));
+        if has_any_hint {
+            let cfg = CfgInfo::compute(func);
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if !cfg.reachable[bi] {
+                    continue;
+                }
+                let Some(hint) = block.loop_hint.filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                let loop_id = next_md;
+                next_md += 1;
+                let mut entries: Vec<String> = vec![format!("!{loop_id}")];
+                if let Some(vec_en) = hint.vectorize {
+                    let nid = next_md;
+                    next_md += 1;
+                    let b = if vec_en { "true" } else { "false" };
+                    md_lines.push(format!(
+                        "!{nid} = !{{!\"llvm.loop.vectorize.enable\", i1 {b}}}"
+                    ));
+                    entries.push(format!("!{nid}"));
+                }
+                if let Some(w) = hint.vectorize_width {
+                    let nid = next_md;
+                    next_md += 1;
+                    md_lines.push(format!(
+                        "!{nid} = !{{!\"llvm.loop.vectorize.width\", i32 {w}}}"
+                    ));
+                    entries.push(format!("!{nid}"));
+                }
+                if let Some(ic) = hint.interleave_count {
+                    let nid = next_md;
+                    next_md += 1;
+                    md_lines.push(format!(
+                        "!{nid} = !{{!\"llvm.loop.interleave.count\", i32 {ic}}}"
+                    ));
+                    entries.push(format!("!{nid}"));
+                }
+                if let Some(u) = hint.unroll {
+                    let nid = next_md;
+                    next_md += 1;
+                    match u {
+                        UnrollHint::Disable => {
+                            md_lines.push(format!("!{nid} = !{{!\"llvm.loop.unroll.disable\"}}"));
+                        }
+                        UnrollHint::Full => {
+                            md_lines.push(format!("!{nid} = !{{!\"llvm.loop.unroll.full\"}}"));
+                        }
+                        UnrollHint::Count(n) => {
+                            md_lines.push(format!(
+                                "!{nid} = !{{!\"llvm.loop.unroll.count\", i32 {n}}}"
+                            ));
+                        }
+                    }
+                    entries.push(format!("!{nid}"));
+                }
+                if hint.parallel {
+                    let gid = next_md;
+                    next_md += 1;
+                    md_lines.push(format!("!{gid} = distinct !{{}}"));
+                    let pid = next_md;
+                    next_md += 1;
+                    md_lines.push(format!(
+                        "!{pid} = !{{!\"llvm.loop.parallel_accesses\", !{gid}}}"
+                    ));
+                    entries.push(format!("!{pid}"));
+
+                    // Collect natural loop blocks for any back-edge target dominated by header.
+                    let mut loop_blocks: HashSet<usize> = HashSet::new();
+                    let mut found_backedge = false;
+                    block.term.visit_successors(|succ| {
+                        let hdr = succ.0 as usize;
+                        if cfg.dominates(hdr, bi) {
+                            found_backedge = true;
+                            loop_blocks.insert(hdr);
+                            if loop_blocks.insert(bi) {
+                                let mut work = vec![bi];
+                                while let Some(cur) = work.pop() {
+                                    if cur == hdr {
+                                        continue;
+                                    }
+                                    for &p in &cfg.preds[cur] {
+                                        if cfg.reachable[p] && loop_blocks.insert(p) {
+                                            work.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if !found_backedge {
+                        loop_blocks.insert(bi);
+                    }
+                    for lb in loop_blocks {
+                        block_groups_list.entry(lb).or_default().push(gid);
+                    }
+                }
+                md_lines.push(format!("!{loop_id} = distinct !{{{}}}", entries.join(", ")));
+                loop_md_map.insert(bi, loop_id);
+            }
+        }
+        let mut block_access_group_md: HashMap<usize, usize> = HashMap::new();
+        for (bi, mut groups) in block_groups_list {
+            groups.sort_unstable();
+            groups.dedup();
+            if groups.len() == 1 {
+                block_access_group_md.insert(bi, groups[0]);
+            } else if groups.len() > 1 {
+                let list_id = next_md;
+                next_md += 1;
+                let items: Vec<String> = groups.iter().map(|g| format!("!{g}")).collect();
+                md_lines.push(format!("!{list_id} = !{{{}}}", items.join(", ")));
+                block_access_group_md.insert(bi, list_id);
+            }
+        }
+        func_loop_md.push(loop_md_map);
+        func_block_access_groups.push(block_access_group_md);
+    }
 
     for (fi, regions) in func_regions.iter().enumerate() {
         let mut scope_list_md = HashMap::new();
@@ -1148,7 +1439,7 @@ pub fn emit_llvm_ir_with_options(
         write!(
             out,
             "declare {}{} @{}(",
-            ll_ret_attr(&ext.rets),
+            ll_ret_attr(&ext.rets, ext.attrs.ret_noundef),
             ll_ret_type(&ext.rets)?,
             ext.symbol
         )
@@ -1166,7 +1457,9 @@ pub fn emit_llvm_ir_with_options(
             }
             out.push_str("...");
         }
-        writeln!(out, ")").unwrap();
+        out.push(')');
+        format_ll_fn_attrs(ext.attrs, &mut out);
+        out.push('\n');
     }
     if !module.externs.is_empty() || !intrinsics.is_empty() || uses_trap {
         writeln!(out).unwrap();
@@ -1231,6 +1524,11 @@ pub fn emit_llvm_ir_with_options(
             func,
             &func_scope_list_md[fi],
             &func_noalias_list_md[fi],
+            &tbaa_access_md,
+            &tbaa_const_access_md,
+            &range_md,
+            &func_loop_md[fi],
+            &func_block_access_groups[fi],
             &trap_strings,
             &trap_helper_sym,
             trap_prof_md,
@@ -1278,6 +1576,8 @@ fn ll_float_intrinsic_suffix(ty: Type) -> &'static str {
         Type::V16F32 => "v16f32",
         Type::V2F64 => "v2f64",
         Type::V4F64 => "v4f64",
+        Type::NxV4F32 => "nxv4f32",
+        Type::NxV2F64 => "nxv2f64",
         _ => unreachable!(),
     }
 }
@@ -1293,6 +1593,10 @@ fn ll_int_vec_intrinsic_suffix(ty: Type) -> &'static str {
         Type::V16I32 => "v16i32",
         Type::V2I64 => "v2i64",
         Type::V4I64 => "v4i64",
+        Type::NxV16U8 => "nxv16i8",
+        Type::NxV8I16 | Type::NxV8U16 => "nxv8i16",
+        Type::NxV4I32 => "nxv4i32",
+        Type::NxV2I64 => "nxv2i64",
         _ => unreachable!(),
     }
 }
@@ -1352,19 +1656,57 @@ fn format_ll_param_attrs(ty: Type, attr: Option<ParamAttr>, out: &mut String) {
                 write!(out, " dereferenceable({dereferenceable})").unwrap();
             }
         }
+        Some(ParamAttr::NoUndef) => {
+            out.push_str(" noundef");
+        }
     }
 }
 
-fn ll_ret_attr(rets: &[Type]) -> &'static str {
+fn format_ll_fn_attrs(attrs: FnAttrs, out: &mut String) {
+    match attrs.memory {
+        MemoryEffect::Default => {}
+        MemoryEffect::None => out.push_str(" memory(none)"),
+        MemoryEffect::Read => out.push_str(" memory(read)"),
+        MemoryEffect::ArgMemRead => out.push_str(" memory(argmem: read)"),
+        MemoryEffect::ArgMemReadWrite => out.push_str(" memory(argmem: readwrite)"),
+    }
+    if attrs.willreturn {
+        out.push_str(" willreturn");
+    }
+    if attrs.speculatable {
+        out.push_str(" speculatable");
+    }
+}
+
+fn ll_fmf_prefix(fmf: FastMathFlags) -> String {
+    if fmf.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", fmf.format_tokens())
+    }
+}
+
+fn ll_fmf_infix(fmf: FastMathFlags) -> String {
+    if fmf.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", fmf.format_tokens())
+    }
+}
+
+fn ll_ret_attr(rets: &[Type], ret_noundef: bool) -> String {
+    let mut s = String::new();
+    if ret_noundef && !rets.is_empty() {
+        s.push_str("noundef ");
+    }
     if rets.len() == 1 {
         match rets[0] {
-            Type::Bool | Type::U8 | Type::U16 => "zeroext ",
-            Type::I8 | Type::I16 => "signext ",
-            _ => "",
+            Type::Bool | Type::U8 | Type::U16 => s.push_str("zeroext "),
+            Type::I8 | Type::I16 => s.push_str("signext "),
+            _ => {}
         }
-    } else {
-        ""
     }
+    s
 }
 
 fn emit_ll_dbg_value(
@@ -1565,6 +1907,12 @@ fn ll_type(ty: Type) -> Result<&'static str, BackendError> {
         Type::V16F32 => Ok("<16 x float>"),
         Type::V2F64 => Ok("<2 x double>"),
         Type::V4F64 => Ok("<4 x double>"),
+        Type::NxV16U8 => Ok("<vscale x 16 x i8>"),
+        Type::NxV8I16 | Type::NxV8U16 => Ok("<vscale x 8 x i16>"),
+        Type::NxV4I32 => Ok("<vscale x 4 x i32>"),
+        Type::NxV2I64 => Ok("<vscale x 2 x i64>"),
+        Type::NxV4F32 => Ok("<vscale x 4 x float>"),
+        Type::NxV2F64 => Ok("<vscale x 2 x double>"),
         Type::Soa(_) | Type::Stream(_) | Type::Region => Err(BackendError::Config(
             "unlowered high-level `soa`/`stream`/`region` type reached LLVM backend".into(),
         )),
@@ -1606,6 +1954,7 @@ struct LlCalleeInfo<'a> {
     sym: String,
     is_tail: bool,
     rets: &'a [Type],
+    ret_noundef: bool,
     fixed_params: Option<&'a [Type]>,
     param_attrs: &'a [Option<ParamAttr>],
     variadic: bool,
@@ -1619,6 +1968,7 @@ fn ll_callee_info(module: &Module, callee: Callee) -> LlCalleeInfo<'_> {
                 sym: e.symbol.clone(),
                 is_tail: false,
                 rets: e.rets.as_slice(),
+                ret_noundef: e.attrs.ret_noundef,
                 fixed_params: Some(e.params.as_slice()),
                 param_attrs: e.param_attrs.as_slice(),
                 variadic: e.variadic,
@@ -1630,6 +1980,7 @@ fn ll_callee_info(module: &Module, callee: Callee) -> LlCalleeInfo<'_> {
                 sym: f.linker_symbol(),
                 is_tail: f.is_tail,
                 rets: f.rets.as_slice(),
+                ret_noundef: f.attrs.ret_noundef,
                 fixed_params: None,
                 param_attrs: f.param_attrs.as_slice(),
                 variadic: false,
@@ -1638,11 +1989,17 @@ fn ll_callee_info(module: &Module, callee: Callee) -> LlCalleeInfo<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_ll_mem_md(
+    ty: Type,
     attrs: MemAttrs,
     is_load: bool,
     scope_list_md: &HashMap<u32, usize>,
     noalias_list_md: &HashMap<u32, usize>,
+    tbaa_access_md: &HashMap<TbaaTypeId, usize>,
+    tbaa_const_access_md: &HashMap<TbaaTypeId, usize>,
+    range_md: &HashMap<(Type, i128, i128), usize>,
+    access_group_md: Option<usize>,
 ) -> String {
     let mut s = String::new();
     if let Some(r) = attrs.alias_region {
@@ -1653,8 +2010,31 @@ fn format_ll_mem_md(
             write!(s, ", !noalias !{nid}").unwrap();
         }
     }
+    if let Some(tid) = attrs.tbaa {
+        let map = if is_load && attrs.readonly {
+            tbaa_const_access_md
+        } else {
+            tbaa_access_md
+        };
+        if let Some(&md) = map.get(&tid) {
+            write!(s, ", !tbaa !{md}").unwrap();
+        }
+    }
     if is_load && attrs.readonly && !attrs.volatile {
         s.push_str(", !invariant.load !0");
+    }
+    if is_load && attrs.nonnull {
+        s.push_str(", !nonnull !0");
+    }
+    if is_load {
+        if let Some((lo, hi)) = attrs.range {
+            if let Some(&rmd) = range_md.get(&(ty, lo, hi)) {
+                write!(s, ", !range !{rmd}").unwrap();
+            }
+        }
+    }
+    if let Some(gid) = access_group_md {
+        write!(s, ", !llvm.access.group !{gid}").unwrap();
     }
     s
 }
@@ -1764,6 +2144,11 @@ fn emit_llvm_function(
     func: &Function,
     scope_list_md: &HashMap<u32, usize>,
     noalias_list_md: &HashMap<u32, usize>,
+    tbaa_access_md: &HashMap<TbaaTypeId, usize>,
+    tbaa_const_access_md: &HashMap<TbaaTypeId, usize>,
+    range_md: &HashMap<(Type, i128, i128), usize>,
+    loop_md_map: &HashMap<usize, usize>,
+    block_access_group_md: &HashMap<usize, usize>,
     trap_strings: &HashMap<String, (String, usize)>,
     trap_helper_sym: &str,
     trap_prof_md: Option<usize>,
@@ -1784,7 +2169,7 @@ fn emit_llvm_function(
     };
     let cc = if func.is_tail { "tailcc " } else { "" };
     let fn_ret_lt = ll_ret_type(&func.rets)?;
-    let fn_ret_attr = ll_ret_attr(&func.rets);
+    let fn_ret_attr = ll_ret_attr(&func.rets, func.attrs.ret_noundef);
     let fn_sym = func.linker_symbol();
 
     let fn_dbg = dwarf
@@ -1805,15 +2190,15 @@ fn emit_llvm_function(
         format_ll_param_attrs(ty, func.param_attr(i), out);
         write!(out, " {}", ll_val(p)).unwrap();
     }
-    let attr_ref = if has_target_attr_group {
-        " nounwind #0"
-    } else {
-        " nounwind"
-    };
+    let mut fn_attrs_str = String::from(" nounwind");
+    format_ll_fn_attrs(func.attrs, &mut fn_attrs_str);
+    if has_target_attr_group {
+        fn_attrs_str.push_str(" #0");
+    }
     if let Some((sp_id, _, _)) = fn_dbg {
-        writeln!(out, "){attr_ref} !dbg !{sp_id} {{").unwrap();
+        writeln!(out, "){fn_attrs_str} !dbg !{sp_id} {{").unwrap();
     } else {
-        writeln!(out, "){attr_ref} {{").unwrap();
+        writeln!(out, "){fn_attrs_str} {{").unwrap();
     }
 
     // Prepare per-value DWARF variable bindings (explicit `debug_vars` or auto-derived from named params/locals).
@@ -2246,29 +2631,32 @@ fn emit_llvm_function(
                     )
                     .unwrap();
                 }
-                Inst::FloatUnary { dst, op, val } => {
+                Inst::FloatUnary { dst, op, val, fmf } => {
                     let ty = func.value_type(*dst).unwrap();
                     let lt = ll_type(ty)?;
                     match op {
                         FloatUnaryOp::Fneg => {
-                            writeln!(out, "  {} = fneg {lt} {}", ll_val(*dst), ll_val(*val))
+                            let fm = ll_fmf_infix(*fmf);
+                            writeln!(out, "  {} = fneg{fm} {lt} {}", ll_val(*dst), ll_val(*val))
                                 .unwrap();
                         }
                         FloatUnaryOp::Fabs => {
+                            let fm = ll_fmf_prefix(*fmf);
                             let sfx = ll_float_intrinsic_suffix(ty);
                             writeln!(
                                 out,
-                                "  {} = call {lt} @llvm.fabs.{sfx}({lt} {})",
+                                "  {} = call {fm}{lt} @llvm.fabs.{sfx}({lt} {})",
                                 ll_val(*dst),
                                 ll_val(*val)
                             )
                             .unwrap();
                         }
                         FloatUnaryOp::Fsqrt => {
+                            let fm = ll_fmf_prefix(*fmf);
                             let sfx = ll_float_intrinsic_suffix(ty);
                             writeln!(
                                 out,
-                                "  {} = call {lt} @llvm.sqrt.{sfx}({lt} {})",
+                                "  {} = call {fm}{lt} @llvm.sqrt.{sfx}({lt} {})",
                                 ll_val(*dst),
                                 ll_val(*val)
                             )
@@ -2281,13 +2669,13 @@ fn emit_llvm_function(
                     op,
                     lhs,
                     rhs,
-                    fast,
+                    fmf,
                 } => {
                     let ty = func.value_type(*dst).unwrap();
                     let lt = ll_type(ty)?;
                     match op {
                         FloatBinOp::Fmin | FloatBinOp::Fmax => {
-                            let fm = if *fast { "fast " } else { "" };
+                            let fm = ll_fmf_prefix(*fmf);
                             let sfx = ll_float_intrinsic_suffix(ty);
                             let name = if *op == FloatBinOp::Fmin {
                                 "minnum"
@@ -2304,7 +2692,7 @@ fn emit_llvm_function(
                             .unwrap();
                         }
                         _ => {
-                            let fm = if *fast { " fast" } else { "" };
+                            let fm = ll_fmf_infix(*fmf);
                             writeln!(
                                 out,
                                 "  {} = {op}{fm} {lt} {}, {}",
@@ -2316,11 +2704,11 @@ fn emit_llvm_function(
                         }
                     }
                 }
-                Inst::Fma { dst, a, b, c, fast } => {
+                Inst::Fma { dst, a, b, c, fmf } => {
                     let ty = func.value_type(*dst).unwrap();
                     let lt = ll_type(ty)?;
                     let suffix = ll_float_intrinsic_suffix(ty);
-                    let fm = if *fast { "fast " } else { "" };
+                    let fm = ll_fmf_prefix(*fmf);
                     writeln!(
                         out,
                         "  {} = call {fm}{lt} @llvm.fma.{suffix}({lt} {}, {lt} {}, {lt} {})",
@@ -2331,12 +2719,12 @@ fn emit_llvm_function(
                     )
                     .unwrap();
                 }
-                Inst::VReduceAdd { dst, val, fast } => {
+                Inst::VReduceAdd { dst, val, fmf } => {
                     let vty = func.value_type(*val).unwrap();
                     let vlt = ll_type(vty)?;
                     let elt = ll_type(vty.vec_elem().unwrap())?;
                     if vty.is_float_vec() {
-                        let fm = if *fast { "fast " } else { "" };
+                        let fm = ll_fmf_prefix(*fmf);
                         let suffix = ll_float_intrinsic_suffix(vty);
                         writeln!(
                             out,
@@ -2488,6 +2876,76 @@ fn emit_llvm_function(
                     );
                     writeln!(out, "{cont_lbl}:").unwrap();
                 }
+                Inst::Assume { cond } => {
+                    writeln!(out, "  call void @llvm.assume(i1 {})", ll_val(*cond)).unwrap();
+                }
+                Inst::VScale { dst, ty } => {
+                    let lt = ll_type(*ty)?;
+                    writeln!(out, "  {} = call {lt} @llvm.vscale.{lt}()", ll_val(*dst)).unwrap();
+                }
+                Inst::InlineAsm {
+                    dsts,
+                    template,
+                    constraints,
+                    args,
+                    ret_tys,
+                    side_effects,
+                    align_stack,
+                    intel_dialect,
+                } => {
+                    let ret_lt = ll_ret_type(ret_tys)?;
+                    let mut flags = String::new();
+                    if *side_effects {
+                        flags.push_str(" sideeffect");
+                    }
+                    if *align_stack {
+                        flags.push_str(" alignstack");
+                    }
+                    if *intel_dialect {
+                        flags.push_str(" inteldialect");
+                    }
+                    let mut tpl_esc = String::new();
+                    write_ll_cbytes(template.as_bytes(), &mut tpl_esc);
+                    let mut cons_esc = String::new();
+                    write_ll_cbytes(constraints.as_bytes(), &mut cons_esc);
+                    let mut arg_str = String::new();
+                    for (i, &a) in args.iter().enumerate() {
+                        if i > 0 {
+                            arg_str.push_str(", ");
+                        }
+                        let aty = func.value_type(a).unwrap();
+                        write!(arg_str, "{} {}", ll_type(aty)?, ll_val(a)).unwrap();
+                    }
+                    match dsts.len() {
+                        0 => writeln!(
+                            out,
+                            "  call void asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})"
+                        )
+                        .unwrap(),
+                        1 => writeln!(
+                            out,
+                            "  {} = call {ret_lt} asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})",
+                            ll_val(dsts[0])
+                        )
+                        .unwrap(),
+                        _ => {
+                            let agg = next_tmp();
+                            writeln!(
+                                out,
+                                "  {agg} = call {ret_lt} asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})"
+                            )
+                            .unwrap();
+                            for (idx, &d) in dsts.iter().enumerate() {
+                                writeln!(
+                                    out,
+                                    "  {} = extractvalue {ret_lt} {agg}, {idx}",
+                                    ll_val(d)
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
                 Inst::Icmp { dst, op, lhs, rhs } => {
                     let lty = func.value_type(*lhs).unwrap();
                     let pred = match op {
@@ -2505,8 +2963,12 @@ fn emit_llvm_function(
                     let lt = ll_type(lty)?;
                     if lty.is_vec() {
                         let cmp_tmp = next_tmp();
-                        let lanes = lty.vec_lanes().unwrap();
-                        let mask_i1_ty = format!("<{lanes} x i1>");
+                        let lanes = lty.vec_min_lanes().unwrap();
+                        let mask_i1_ty = if lty.is_scalable_vec() {
+                            format!("<vscale x {lanes} x i1>")
+                        } else {
+                            format!("<{lanes} x i1>")
+                        };
                         writeln!(
                             out,
                             "  {cmp_tmp} = icmp {pred} {lt} {}, {}",
@@ -2531,7 +2993,13 @@ fn emit_llvm_function(
                         .unwrap();
                     }
                 }
-                Inst::Fcmp { dst, op, lhs, rhs } => {
+                Inst::Fcmp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    fmf,
+                } => {
                     let lty = func.value_type(*lhs).unwrap();
                     let pred = match op {
                         FcmpOp::Eq => "oeq",
@@ -2541,15 +3009,20 @@ fn emit_llvm_function(
                         FcmpOp::Gt => "ogt",
                         FcmpOp::Ge => "oge",
                     };
+                    let fm = ll_fmf_infix(*fmf);
                     let lt = ll_type(lty)?;
                     if let Some(mask_ty) = lty.float_vec_mask() {
                         let cmp_tmp = next_tmp();
-                        let lanes = lty.vec_lanes().unwrap();
-                        let mask_i1_ty = format!("<{lanes} x i1>");
+                        let lanes = lty.vec_min_lanes().unwrap();
+                        let mask_i1_ty = if lty.is_scalable_vec() {
+                            format!("<vscale x {lanes} x i1>")
+                        } else {
+                            format!("<{lanes} x i1>")
+                        };
                         let mlt = ll_type(mask_ty)?;
                         writeln!(
                             out,
-                            "  {cmp_tmp} = fcmp {pred} {lt} {}, {}",
+                            "  {cmp_tmp} = fcmp{fm} {pred} {lt} {}, {}",
                             ll_val(*lhs),
                             ll_val(*rhs)
                         )
@@ -2563,7 +3036,7 @@ fn emit_llvm_function(
                     } else {
                         writeln!(
                             out,
-                            "  {} = fcmp {pred} {lt} {}, {}",
+                            "  {} = fcmp{fm} {pred} {lt} {}, {}",
                             ll_val(*dst),
                             ll_val(*lhs),
                             ll_val(*rhs)
@@ -2733,7 +3206,12 @@ fn emit_llvm_function(
                 Inst::VSplat { dst, ty, val } => {
                     let vty = ll_type(*ty)?;
                     let ety = ll_type(ty.vec_elem().unwrap())?;
-                    let lanes = ty.vec_lanes().unwrap();
+                    let lanes = ty.vec_min_lanes().unwrap();
+                    let mask_ty = if ty.is_scalable_vec() {
+                        format!("<vscale x {lanes} x i32>")
+                    } else {
+                        format!("<{lanes} x i32>")
+                    };
                     let ins = next_tmp();
                     writeln!(
                         out,
@@ -2743,7 +3221,7 @@ fn emit_llvm_function(
                     .unwrap();
                     writeln!(
                         out,
-                        "  {} = shufflevector {vty} {ins}, {vty} poison, <{lanes} x i32> zeroinitializer",
+                        "  {} = shufflevector {vty} {ins}, {vty} poison, {mask_ty} zeroinitializer",
                         ll_val(*dst)
                     )
                     .unwrap();
@@ -2840,7 +3318,12 @@ fn emit_llvm_function(
                     let mty = func.value_type(*mask).unwrap();
                     let mlt = ll_type(mty)?;
                     let vlt = ll_type(func.value_type(*then_val).unwrap())?;
-                    let lanes = mty.vec_lanes().unwrap();
+                    let lanes = mty.vec_min_lanes().unwrap();
+                    let mask_i1_ty = if mty.is_scalable_vec() {
+                        format!("<vscale x {lanes} x i1>")
+                    } else {
+                        format!("<{lanes} x i1>")
+                    };
                     let m1 = next_tmp();
                     writeln!(
                         out,
@@ -2850,7 +3333,7 @@ fn emit_llvm_function(
                     .unwrap();
                     writeln!(
                         out,
-                        "  {} = select <{lanes} x i1> {m1}, {vlt} {}, {vlt} {}",
+                        "  {} = select {mask_i1_ty} {m1}, {vlt} {}, {vlt} {}",
                         ll_val(*dst),
                         ll_val(*then_val),
                         ll_val(*else_val)
@@ -2942,7 +3425,17 @@ fn emit_llvm_function(
                     let lt = ll_type(*ty)?;
                     let vol = if attrs.volatile { "volatile " } else { "" };
                     let align = attrs.align.unwrap_or(1);
-                    let md = format_ll_mem_md(*attrs, true, scope_list_md, noalias_list_md);
+                    let md = format_ll_mem_md(
+                        *ty,
+                        *attrs,
+                        true,
+                        scope_list_md,
+                        noalias_list_md,
+                        tbaa_access_md,
+                        tbaa_const_access_md,
+                        range_md,
+                        block_access_group_md.get(&bi).copied(),
+                    );
                     writeln!(
                         out,
                         "  {} = load {vol}{lt}, ptr {}, align {align}{md}",
@@ -2960,7 +3453,17 @@ fn emit_llvm_function(
                     let lt = ll_type(*ty)?;
                     let vol = if attrs.volatile { "volatile " } else { "" };
                     let align = attrs.align.unwrap_or(1);
-                    let md = format_ll_mem_md(*attrs, false, scope_list_md, noalias_list_md);
+                    let md = format_ll_mem_md(
+                        *ty,
+                        *attrs,
+                        false,
+                        scope_list_md,
+                        noalias_list_md,
+                        tbaa_access_md,
+                        tbaa_const_access_md,
+                        range_md,
+                        block_access_group_md.get(&bi).copied(),
+                    );
                     writeln!(
                         out,
                         "  store {vol}{lt} {}, ptr {}, align {align}{md}",
@@ -3101,7 +3604,7 @@ fn emit_llvm_function(
                     let info = ll_callee_info(module, *callee);
                     let cc_str = if info.is_tail { "tailcc " } else { "" };
                     let ret_lt = ll_ret_type(info.rets)?;
-                    let ret_attr = ll_ret_attr(info.rets);
+                    let ret_attr = ll_ret_attr(info.rets, info.ret_noundef);
                     let mut arg_str = String::new();
                     for (i, &a) in args.iter().enumerate() {
                         if i > 0 {
@@ -3172,7 +3675,7 @@ fn emit_llvm_function(
                     args,
                 } => {
                     let ret_lt = ll_ret_type(ret_tys)?;
-                    let ret_attr = ll_ret_attr(ret_tys);
+                    let ret_attr = ll_ret_attr(ret_tys, false);
                     let mut arg_str = String::new();
                     for (i, &a) in args.iter().enumerate() {
                         if i > 0 {
@@ -3260,10 +3763,17 @@ fn emit_llvm_function(
         } else {
             None
         };
+        let loop_suffix = match loop_md_map.get(&bi) {
+            Some(&lid) => format!(", !llvm.loop !{lid}"),
+            None => String::new(),
+        };
         match &block.term {
-            Term::Br(t) => {
-                writeln!(out, "  br label %{}", ll_block(func, t.block.0 as usize)).unwrap()
-            }
+            Term::Br(t) => writeln!(
+                out,
+                "  br label %{}{loop_suffix}",
+                ll_block(func, t.block.0 as usize)
+            )
+            .unwrap(),
             Term::BrIf {
                 cond,
                 then_target,
@@ -3273,12 +3783,12 @@ fn emit_llvm_function(
                 let else_lbl = ll_block(func, else_target.block.0 as usize);
                 if then_target.block == else_target.block {
                     if then_target.args == else_target.args {
-                        writeln!(out, "  br label %{then_lbl}").unwrap();
+                        writeln!(out, "  br label %{then_lbl}{loop_suffix}").unwrap();
                     } else {
                         let tramp = format!("{}_else_edge", final_block_labels[bi]);
                         writeln!(
                             out,
-                            "  br i1 {}, label %{then_lbl}, label %{tramp}",
+                            "  br i1 {}, label %{then_lbl}, label %{tramp}{loop_suffix}",
                             ll_val(*cond)
                         )
                         .unwrap();
@@ -3288,7 +3798,7 @@ fn emit_llvm_function(
                 } else {
                     writeln!(
                         out,
-                        "  br i1 {}, label %{then_lbl}, label %{else_lbl}",
+                        "  br i1 {}, label %{then_lbl}, label %{else_lbl}{loop_suffix}",
                         ll_val(*cond)
                     )
                     .unwrap();
@@ -3375,7 +3885,7 @@ fn emit_llvm_function(
                 };
                 let cc_str = if info.is_tail { "tailcc " } else { "" };
                 let ret_lt = ll_ret_type(info.rets)?;
-                let ret_attr = ll_ret_attr(info.rets);
+                let ret_attr = ll_ret_attr(info.rets, info.ret_noundef);
                 let mut arg_str = String::new();
                 for (i, &a) in args.iter().enumerate() {
                     if i > 0 {
@@ -3441,7 +3951,7 @@ fn emit_llvm_function(
                     ""
                 };
                 let ret_lt = ll_ret_type(ret_tys)?;
-                let ret_attr = ll_ret_attr(ret_tys);
+                let ret_attr = ll_ret_attr(ret_tys, false);
                 let mut arg_str = String::new();
                 for (i, &a) in args.iter().enumerate() {
                     if i > 0 {

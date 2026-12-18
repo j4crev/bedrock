@@ -4,8 +4,9 @@ use thiserror::Error;
 use crate::cfg::CfgInfo;
 use crate::ir::{
     AtomicRmwOp, BlockId, BranchTarget, Callee, DataId, DataInit, DataLinkage, DataRelocTarget,
-    DebugTypeKind, DebugTypeRef, ExternId, FnLinkage, FuncId, Function, HalfConvertOp, Inst,
-    MemOrder, Module, ParamAttr, SoaId, StreamElem, Term, Type, ValueId,
+    DebugTypeKind, DebugTypeRef, ExternId, FnAttrs, FnLinkage, FuncId, Function, HalfConvertOp,
+    Inst, LoopHint, MemOrder, Module, ParamAttr, SoaId, StreamElem, Term, Type, UnrollHint,
+    ValueId,
 };
 use crate::parser::{ParseSpans, TextLoc};
 
@@ -421,6 +422,9 @@ fn verify_param_attrs(
     }
     for (idx, (&ty, &opt_attr)) in param_tys.iter().zip(param_attrs.iter()).enumerate() {
         let Some(attr) = opt_attr else { continue };
+        if matches!(attr, ParamAttr::NoUndef) {
+            continue;
+        }
         if ty != Type::Ptr {
             return Err(VerifyError::TypeMismatch {
                 func: fn_name.to_string(),
@@ -449,7 +453,7 @@ fn verify_param_attrs(
                 }
                 (size, align)
             }
-            ParamAttr::NoAlias { .. } => continue,
+            ParamAttr::NoAlias { .. } | ParamAttr::NoUndef => continue,
         };
         if size == 0 || align == 0 || !align.is_power_of_two() {
             return Err(VerifyError::TypeMismatch {
@@ -458,6 +462,68 @@ fn verify_param_attrs(
                 detail: format!(
                     "invalid `{attr}` (size must be > 0 and align must be power of two)"
                 ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_fn_attrs(
+    fn_name: &str,
+    block_name: &str,
+    attrs: FnAttrs,
+    ret_tys: &[Type],
+) -> Result<(), VerifyError> {
+    if attrs.ret_noundef && ret_tys.is_empty() {
+        return Err(VerifyError::TypeMismatch {
+            func: fn_name.to_string(),
+            block: block_name.to_string(),
+            detail: "function attribute `noundef` requires a non-void return type".into(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_loop_hint(
+    fn_name: &str,
+    block_name: &str,
+    term: &Term,
+    hint: LoopHint,
+) -> Result<(), VerifyError> {
+    if hint.is_empty() {
+        return Ok(());
+    }
+    if !matches!(term, Term::Br(_) | Term::BrIf { .. }) {
+        return Err(VerifyError::TypeMismatch {
+            func: fn_name.to_string(),
+            block: block_name.to_string(),
+            detail: "`[loop(...)]` hints are only valid on `br` or `br_if` terminators".into(),
+        });
+    }
+    if let Some(w) = hint.vectorize_width {
+        if w == 0 || !w.is_power_of_two() {
+            return Err(VerifyError::TypeMismatch {
+                func: fn_name.to_string(),
+                block: block_name.to_string(),
+                detail: format!("`vectorize_width={w}` must be a positive power of two"),
+            });
+        }
+    }
+    if let Some(ic) = hint.interleave_count {
+        if ic == 0 {
+            return Err(VerifyError::TypeMismatch {
+                func: fn_name.to_string(),
+                block: block_name.to_string(),
+                detail: "`interleave` count must be greater than 0".into(),
+            });
+        }
+    }
+    if let Some(UnrollHint::Count(n)) = hint.unroll {
+        if n == 0 {
+            return Err(VerifyError::TypeMismatch {
+                func: fn_name.to_string(),
+                block: block_name.to_string(),
+                detail: "`unroll` count must be greater than 0".into(),
             });
         }
     }
@@ -551,6 +617,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
             if !is_valid_c_ident(&f.name)
                 || !fnames.insert(f.name.clone())
                 || !f.ty.is_value_type()
+                || f.ty.is_scalable_vec()
                 || matches!(f.ty, Type::Soa(_) | Type::Stream(_) | Type::Region)
             {
                 errors.push(LocatedVerifyError {
@@ -670,6 +737,53 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
         }
     }
 
+    // Validate module-level TBAA type declarations (unique names, valid parents, acyclic hierarchy).
+    let mut seen_tbaa_types: HashSet<String> = HashSet::new();
+    for (ti, tb) in module.tbaa_types.iter().enumerate() {
+        if !is_valid_ir_symbol(&tb.name) {
+            errors.push(LocatedVerifyError {
+                error: VerifyError::InvalidSymbol(tb.name.clone()),
+                site: None,
+            });
+        }
+        if !seen_tbaa_types.insert(tb.name.clone()) {
+            errors.push(LocatedVerifyError {
+                error: VerifyError::DuplicateSymbol(tb.name.clone()),
+                site: None,
+            });
+        }
+        if let Some(pid) = tb.parent {
+            if (pid.0 as usize) >= module.tbaa_types.len() {
+                errors.push(LocatedVerifyError {
+                    error: VerifyError::TypeMismatch {
+                        func: format!("tbaa @{}", tb.name),
+                        block: "<tbaa>".into(),
+                        detail: format!("parent tbaa #{} out of bounds", pid.0),
+                    },
+                    site: None,
+                });
+            } else {
+                let mut cur = Some(pid);
+                let mut steps = 0usize;
+                while let Some(id) = cur {
+                    if id.0 as usize == ti || steps > module.tbaa_types.len() {
+                        errors.push(LocatedVerifyError {
+                            error: VerifyError::TypeMismatch {
+                                func: format!("tbaa @{}", tb.name),
+                                block: "<tbaa>".into(),
+                                detail: format!("cyclic parent chain on tbaa `@{}`", tb.name),
+                            },
+                            site: None,
+                        });
+                        break;
+                    }
+                    cur = module.tbaa_types.get(id.0 as usize).and_then(|p| p.parent);
+                    steps += 1;
+                }
+            }
+        }
+    }
+
     for (ei, ext) in module.externs.iter().enumerate() {
         let site = Some(VerifySite::Extern(ExternId(ei as u32)));
         if !is_valid_ir_symbol(&ext.name) {
@@ -725,6 +839,9 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
             &ext.param_attrs,
             &ext.rets,
         ) {
+            errors.push(LocatedVerifyError { error, site });
+        }
+        if let Err(error) = verify_fn_attrs(&ext.name, "<extern>", ext.attrs, &ext.rets) {
             errors.push(LocatedVerifyError { error, site });
         }
     }
@@ -1466,6 +1583,20 @@ fn verify_function_all(
                 site: Some(VerifySite::Term(fid, bid)),
             });
         }
+        if let Some(hint) = block.loop_hint {
+            if let Err(error) = verify_loop_hint(&func.name, &block.name, &block.term, hint) {
+                errors.push(LocatedVerifyError {
+                    error,
+                    site: Some(VerifySite::Term(fid, bid)),
+                });
+            }
+        }
+    }
+    if let Err(error) = verify_fn_attrs(&func.name, "<fn>", func.attrs, &func.rets) {
+        errors.push(LocatedVerifyError {
+            error,
+            site: fn_site,
+        });
     }
 
     // Validate `debug_vars` metadata (`dbg_var` bindings).
@@ -1697,7 +1828,7 @@ where
                         });
             }
         }
-        Inst::FloatUnary { dst, op, val } => {
+        Inst::FloatUnary { dst, op, val, .. } => {
             let vty = check_use(*val, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if !vty.is_float_or_float_vec() || dty != vty {
@@ -1741,7 +1872,7 @@ where
                         });
             }
         }
-        Inst::VReduceAdd { dst, val, fast } => {
+        Inst::VReduceAdd { dst, val, fmf } => {
             let vty = check_use(*val, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if !vty.is_vec() || vty.vec_elem() != Some(dty) {
@@ -1753,12 +1884,12 @@ where
                             ),
                         });
             }
-            if *fast && !vty.is_float_vec() {
+            if !fmf.is_empty() && !vty.is_float_vec() {
                 return Err(VerifyError::TypeMismatch {
                     func: func.name.clone(),
                     block: bname.clone(),
                     detail: format!(
-                        "`vreduce_add fast` is only valid on float SIMD vectors, got `{vty}`"
+                        "`vreduce_add` fast-math flags are only valid on float SIMD vectors, got `{vty}`"
                     ),
                 });
             }
@@ -1801,6 +1932,77 @@ where
                 });
             }
         }
+        Inst::Assume { cond } => {
+            let cty = check_use(*cond, bi, pos)?;
+            if cty != Type::Bool {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!("`assume` condition must be `bool`, got `{cty}`"),
+                });
+            }
+        }
+        Inst::VScale { dst, ty } => {
+            let dty = func.value_type(*dst).unwrap();
+            if !matches!(ty, Type::I32 | Type::U32 | Type::I64 | Type::U64) || dty != *ty {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`vscale` requires `i32`/`u32`/`i64`/`u64` with matching dst, got `{ty}` -> `{dty}`"
+                    ),
+                });
+            }
+        }
+        Inst::InlineAsm {
+            dsts,
+            template,
+            constraints,
+            args,
+            ret_tys,
+            ..
+        } => {
+            if template.as_bytes().contains(&0) || constraints.as_bytes().contains(&0) {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: "`asm` template and constraints cannot contain NUL bytes".into(),
+                });
+            }
+            if dsts.len() != ret_tys.len() {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`asm` dst count ({}) does not match return type count ({})",
+                        dsts.len(),
+                        ret_tys.len()
+                    ),
+                });
+            }
+            for (idx, (&d, &rt)) in dsts.iter().zip(ret_tys.iter()).enumerate() {
+                let dty = func.value_type(d).unwrap();
+                if !is_valid_extern_type(rt) || dty != rt {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`asm` result #{idx} invalid type (expected `{rt}`, dst `{dty}`)"
+                        ),
+                    });
+                }
+            }
+            for (idx, &arg) in args.iter().enumerate() {
+                let aty = check_use(arg, bi, pos)?;
+                if !is_valid_extern_type(aty) {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!("`asm` operand #{idx} has unsupported type `{aty}`"),
+                    });
+                }
+            }
+        }
         Inst::Icmp { dst, op, lhs, rhs } => {
             let lty = check_use(*lhs, bi, pos)?;
             let rty = check_use(*rhs, bi, pos)?;
@@ -1826,7 +2028,9 @@ where
                         });
             }
         }
-        Inst::Fcmp { dst, op, lhs, rhs } => {
+        Inst::Fcmp {
+            dst, op, lhs, rhs, ..
+        } => {
             let lty = check_use(*lhs, bi, pos)?;
             let rty = check_use(*rhs, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
@@ -1960,15 +2164,22 @@ where
             let disallowed = |t: Type| {
                 matches!(
                     t,
-                    Type::Void | Type::Bool | Type::Ptr | Type::Soa(_) | Type::Stream(_)
+                    Type::Void
+                        | Type::Bool
+                        | Type::Ptr
+                        | Type::Soa(_)
+                        | Type::Stream(_)
+                        | Type::Region
                 )
             };
-            if disallowed(vty)
-                || disallowed(*ty)
-                || vty.byte_size().is_none()
-                || vty.byte_size() != ty.byte_size()
-                || dty != *ty
-            {
+            let same_scalable = vty.is_scalable_vec()
+                && ty.is_scalable_vec()
+                && vty.min_byte_size() == ty.min_byte_size();
+            let same_fixed = !vty.is_scalable_vec()
+                && !ty.is_scalable_vec()
+                && vty.byte_size().is_some()
+                && vty.byte_size() == ty.byte_size();
+            if disallowed(vty) || disallowed(*ty) || !(same_fixed || same_scalable) || dty != *ty {
                 return Err(VerifyError::TypeMismatch {
                             func: func.name.clone(),
                             block: bname.clone(),
@@ -2055,7 +2266,7 @@ where
         Inst::VExtract { dst, vec, lane } => {
             let vty = check_use(*vec, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
-            let ok = vty.vec_elem() == Some(dty) && vty.vec_lanes().is_some_and(|n| *lane < n);
+            let ok = vty.vec_elem() == Some(dty) && vty.vec_min_lanes().is_some_and(|n| *lane < n);
             if !ok {
                 return Err(VerifyError::TypeMismatch {
                     func: func.name.clone(),
@@ -2075,7 +2286,7 @@ where
             let dty = func.value_type(*dst).unwrap();
             let ok = vty.vec_elem() == Some(ety)
                 && dty == vty
-                && vty.vec_lanes().is_some_and(|n| *lane < n);
+                && vty.vec_min_lanes().is_some_and(|n| *lane < n);
             if !ok {
                 return Err(VerifyError::TypeMismatch {
                     func: func.name.clone(),
@@ -2090,7 +2301,7 @@ where
             let aty = check_use(*a, bi, pos)?;
             let bty = check_use(*b, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
-            let ok = aty.is_vec()
+            let ok = aty.is_fixed_vec()
                 && bty == aty
                 && dty == aty
                 && aty
@@ -2121,7 +2332,8 @@ where
                 && tty.is_vec()
                 && ety == tty
                 && dty == tty
-                && mty.vec_lanes() == tty.vec_lanes();
+                && mty.is_scalable_vec() == tty.is_scalable_vec()
+                && mty.vec_min_lanes() == tty.vec_min_lanes();
             if !ok {
                 return Err(VerifyError::TypeMismatch {
                             func: func.name.clone(),
@@ -2291,6 +2503,42 @@ where
                     });
                 }
             }
+            if attrs.nonnull && *ty != Type::Ptr {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!("`load` `nonnull` attribute requires `ptr` type, got `{ty}`"),
+                });
+            }
+            if let Some((lo, hi)) = attrs.range {
+                if !ty.is_int() {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`load` `range` attribute requires scalar integer type, got `{ty}`"
+                        ),
+                    });
+                }
+                if lo == hi || !int_lit_fits_type(*ty, lo) || !int_lit_fits_type(*ty, hi) {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`load` `range={lo}..{hi}` invalid for `{ty}` (bounds must differ and fit in `{ty}`)"
+                        ),
+                    });
+                }
+            }
+            if let Some(tid) = attrs.tbaa {
+                if module.tbaa_type(tid).is_none() {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!("`load` references unknown tbaa type #{}", tid.0),
+                    });
+                }
+            }
         }
         Inst::Store {
             ty,
@@ -2314,12 +2562,35 @@ where
                     detail: "`store` cannot carry the `readonly` memory attribute".into(),
                 });
             }
+            if attrs.nonnull {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: "`store` cannot carry the `nonnull` memory attribute".into(),
+                });
+            }
+            if attrs.range.is_some() {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: "`store` cannot carry the `range` memory attribute".into(),
+                });
+            }
             if let Some(a) = attrs.align {
                 if a == 0 || !a.is_power_of_two() {
                     return Err(VerifyError::TypeMismatch {
                         func: func.name.clone(),
                         block: bname.clone(),
                         detail: format!("`store` align must be a positive power of two, got `{a}`"),
+                    });
+                }
+            }
+            if let Some(tid) = attrs.tbaa {
+                if module.tbaa_type(tid).is_none() {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!("`store` references unknown tbaa type #{}", tid.0),
                     });
                 }
             }
@@ -3845,6 +4116,8 @@ fn verify_scoped_regions(
                     | Inst::Memset { .. }
                     | Inst::Fence { .. }
                     | Inst::TrapIf { .. }
+                    | Inst::Assume { .. }
+                    | Inst::VScale { .. }
                     | Inst::SoaAlloc { .. }
                     | Inst::SoaFree { .. }
                     | Inst::SoaStore { .. }

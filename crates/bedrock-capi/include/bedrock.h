@@ -45,8 +45,16 @@ typedef enum BedrockOutputKind {
 /** Link-Time Optimization mode for native builds. */
 typedef enum BedrockLtoMode {
     BEDROCK_LTO_NONE = 0,
-    BEDROCK_LTO_THIN = 1
+    BEDROCK_LTO_THIN = 1,
+    BEDROCK_LTO_FULL = 2
 } BedrockLtoMode;
+
+/** Profile-Guided Optimization (PGO) mode for native builds. */
+typedef enum BedrockPgoMode {
+    BEDROCK_PGO_NONE     = 0,
+    BEDROCK_PGO_GENERATE = 1,
+    BEDROCK_PGO_USE      = 2
+} BedrockPgoMode;
 
 /** Optimization level override for `BedrockBuildOptions.opt_level`. */
 typedef enum BedrockOptLevel {
@@ -123,6 +131,10 @@ typedef struct BedrockBuildOptions {
     size_t             extra_link_args_count;
     /** Optional optimization level (`BedrockOptLevel`, default: `BEDROCK_OPT_DEFAULT`). */
     uint32_t           opt_level;
+    /** Profile-Guided Optimization mode (`BedrockPgoMode`, default: `BEDROCK_PGO_NONE`). */
+    uint32_t           pgo_mode;
+    /** Optional PGO path (output dir for `BEDROCK_PGO_GENERATE`, or `.profdata` file for `BEDROCK_PGO_USE`). */
+    const char        *pgo_path;
 } BedrockBuildOptions;
 
 /** Incremental compilation statistics returned by `bedrock_build()`. */

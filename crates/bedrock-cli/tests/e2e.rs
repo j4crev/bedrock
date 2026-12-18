@@ -2843,3 +2843,123 @@ fn @bad(%x: i32) -> i64 {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn cli_full_lto_pgo_and_doctor_profdata() {
+    // 1. `bedrock doctor --diagnostics=json` reports `profdata`
+    let doc_json = Command::new(bedrock_bin())
+        .args(["doctor", "--diagnostics=json"])
+        .output()
+        .unwrap();
+    assert!(doc_json.status.success());
+    let dj = String::from_utf8_lossy(&doc_json.stdout);
+    assert!(dj.contains("\"profdata\":"), "{dj}");
+
+    let out_dir = std::env::temp_dir().join(format!("bedrock-cli-ltopgo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let src_file = out_dir.join("app.brir");
+    fs::write(
+        &src_file,
+        r#"
+export fn @tri(%n: i64 noundef) -> i64 [pure, willreturn, noundef] {
+  entry:
+    %z = iconst i64 0
+    %one = iconst i64 1
+    br loop(%z, %z)
+  loop(%i: i64, %acc: i64):
+    %c = icmp slt %i, %n
+    br_if %c, body(), done(%acc)
+  body:
+    %acc2 = add nsw %acc, %i
+    %i2 = add nsw %i, %one
+    br loop(%i2, %acc2) [loop(vectorize)]
+  done(%res: i64):
+    ret %res
+}
+
+fn @main() -> i32 {
+  entry:
+    %n = iconst i64 10
+    %s = call @tri(%n)
+    %r = trunc i32 %s
+    ret %r
+}
+"#,
+    )
+    .unwrap();
+
+    // 2. `bedrock build --lto=full`
+    let bin_lto = out_dir.join("app_lto");
+    let build_lto = Command::new(bedrock_bin())
+        .args([
+            "build",
+            "--lto=full",
+            src_file.to_str().unwrap(),
+            "-o",
+            bin_lto.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_lto.status.success(),
+        "build --lto=full failed: {}",
+        String::from_utf8_lossy(&build_lto.stderr)
+    );
+    let run_lto = Command::new(&bin_lto).output().unwrap();
+    assert_eq!(run_lto.status.code(), Some(45));
+
+    // 3. `bedrock build --pgo-generate=<dir>` -> run -> merge -> `bedrock build --pgo-use=<profdata>`
+    let prof_dir = out_dir.join("profraw");
+    fs::create_dir_all(&prof_dir).unwrap();
+    let bin_gen = out_dir.join("app_pgo_gen");
+    let build_gen = Command::new(bedrock_bin())
+        .args([
+            "build",
+            &format!("--pgo-generate={}", prof_dir.display()),
+            src_file.to_str().unwrap(),
+            "-o",
+            bin_gen.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_gen.status.success(),
+        "build --pgo-generate failed: {}",
+        String::from_utf8_lossy(&build_gen.stderr)
+    );
+    let run_gen = Command::new(&bin_gen).output().unwrap();
+    assert_eq!(run_gen.status.code(), Some(45));
+
+    let profraws: Vec<_> = fs::read_dir(&prof_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("profraw"))
+        .collect();
+    assert!(!profraws.is_empty(), "expected .profraw output");
+
+    let profdata = out_dir.join("app.profdata");
+    bedrock_sdk::merge_pgo_profiles(&profraws, &profdata).expect("merge_pgo_profiles");
+
+    let bin_use = out_dir.join("app_pgo_use");
+    let build_use = Command::new(bedrock_bin())
+        .args([
+            "build",
+            &format!("--pgo-use={}", profdata.display()),
+            src_file.to_str().unwrap(),
+            "-o",
+            bin_use.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_use.status.success(),
+        "build --pgo-use failed: {}",
+        String::from_utf8_lossy(&build_use.stderr)
+    );
+    let run_use = Command::new(&bin_use).output().unwrap();
+    assert_eq!(run_use.status.code(), Some(45));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

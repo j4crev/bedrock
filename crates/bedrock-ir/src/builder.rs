@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use crate::ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
     DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar, ExternFn,
-    ExternId, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, FuncId, Function, HalfConvertOp, IcmpOp,
-    Inst, IntBinOp, IntFlags, MemAttrs, MemOrder, Module, OverflowOp, ParamAttr, SoaField, SoaId,
-    SoaSchema, SourceLoc, StreamElem, Term, Type, ValueId,
+    ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage, FuncId,
+    Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs, MemOrder,
+    Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem, TbaaTypeDecl,
+    TbaaTypeId, Term, Type, ValueId,
 };
 use crate::ssa::{SsaBuilder, SsaError, VarId};
 
@@ -163,6 +164,31 @@ impl ModuleBuilder {
         self.module.find_debug_type(name)
     }
 
+    pub fn find_tbaa_type(&self, name: &str) -> Option<TbaaTypeId> {
+        self.module.find_tbaa_type(name)
+    }
+
+    /// Declares a module-level TBAA type node (`tbaa @name` or `tbaa @name : @parent`).
+    pub fn declare_tbaa_type(
+        &mut self,
+        name: impl Into<String>,
+        parent: Option<TbaaTypeId>,
+    ) -> TbaaTypeId {
+        let id = TbaaTypeId(self.module.tbaa_types.len() as u32);
+        self.module.tbaa_types.push(TbaaTypeDecl {
+            name: name.into(),
+            parent,
+        });
+        id
+    }
+
+    /// Sets LLVM optimization attributes (`pure`, `readonly`, `willreturn`, `speculatable`, `noundef`) on an `extern fn`.
+    pub fn set_extern_attrs(&mut self, id: ExternId, attrs: FnAttrs) {
+        if let Some(ext) = self.module.externs.get_mut(id.0 as usize) {
+            ext.attrs = attrs;
+        }
+    }
+
     /// Declares a module-level composite/derived DWARF debug type (`struct`, `union`, `array`, or `pointer`).
     pub fn declare_debug_type(
         &mut self,
@@ -271,6 +297,7 @@ impl ModuleBuilder {
             param_attrs: Vec::new(),
             variadic: false,
             rets,
+            attrs: FnAttrs::default(),
         });
         id
     }
@@ -290,6 +317,7 @@ impl ModuleBuilder {
             param_attrs: Vec::new(),
             variadic: false,
             rets,
+            attrs: FnAttrs::default(),
         });
         id
     }
@@ -311,6 +339,7 @@ impl ModuleBuilder {
             param_attrs,
             variadic,
             rets,
+            attrs: FnAttrs::default(),
         });
         id
     }
@@ -614,6 +643,18 @@ impl FnBuilder {
         rhs: ValueId,
         fast: bool,
     ) -> ValueId {
+        self.float_bin_fmf(mb, block, op, lhs, rhs, FastMathFlags::from_fast(fast))
+    }
+
+    pub fn float_bin_fmf(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        op: FloatBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let ty = f.value_type(lhs).expect("lhs value must exist");
         let dst = f.alloc_value(ty, None);
@@ -622,7 +663,7 @@ impl FnBuilder {
             op,
             lhs,
             rhs,
-            fast,
+            fmf,
         });
         dst
     }
@@ -636,12 +677,24 @@ impl FnBuilder {
         c: ValueId,
         fast: bool,
     ) -> ValueId {
+        self.fma_fmf(mb, block, a, b, c, FastMathFlags::from_fast(fast))
+    }
+
+    pub fn fma_fmf(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        a: ValueId,
+        b: ValueId,
+        c: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let ty = f.value_type(a).expect("a value must exist");
         let dst = f.alloc_value(ty, None);
         f.blocks[block.0 as usize]
             .insts
-            .push(Inst::Fma { dst, a, b, c, fast });
+            .push(Inst::Fma { dst, a, b, c, fmf });
         dst
     }
 
@@ -652,6 +705,16 @@ impl FnBuilder {
         val: ValueId,
         fast: bool,
     ) -> ValueId {
+        self.vreduce_add_fmf(mb, block, val, FastMathFlags::from_fast(fast))
+    }
+
+    pub fn vreduce_add_fmf(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        val: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let elem = f
             .value_type(val)
@@ -660,7 +723,7 @@ impl FnBuilder {
         let dst = f.alloc_value(elem, None);
         f.blocks[block.0 as usize]
             .insts
-            .push(Inst::VReduceAdd { dst, val, fast });
+            .push(Inst::VReduceAdd { dst, val, fmf });
         dst
     }
 
@@ -706,6 +769,57 @@ impl FnBuilder {
         );
     }
 
+    pub fn assume(&self, mb: &mut ModuleBuilder, block: BlockId, cond: ValueId) {
+        mb.func_mut(self.func_id).blocks[block.0 as usize]
+            .insts
+            .push(Inst::Assume { cond });
+    }
+
+    pub fn vscale(&self, mb: &mut ModuleBuilder, block: BlockId, ty: Type) -> ValueId {
+        let f = mb.func_mut(self.func_id);
+        let dst = f.alloc_value(ty, None);
+        f.blocks[block.0 as usize]
+            .insts
+            .push(Inst::VScale { dst, ty });
+        dst
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inline_asm(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        template: impl Into<String>,
+        constraints: impl Into<String>,
+        args: Vec<ValueId>,
+        ret_tys: Vec<Type>,
+        side_effects: bool,
+        align_stack: bool,
+        intel_dialect: bool,
+    ) -> Vec<ValueId> {
+        let f = mb.func_mut(self.func_id);
+        let dsts: Vec<ValueId> = ret_tys.iter().map(|&ty| f.alloc_value(ty, None)).collect();
+        f.blocks[block.0 as usize].insts.push(Inst::InlineAsm {
+            dsts: dsts.clone(),
+            template: template.into(),
+            constraints: constraints.into(),
+            args,
+            ret_tys,
+            side_effects,
+            align_stack,
+            intel_dialect,
+        });
+        dsts
+    }
+
+    pub fn set_attrs(&self, mb: &mut ModuleBuilder, attrs: FnAttrs) {
+        mb.func_mut(self.func_id).attrs = attrs;
+    }
+
+    pub fn set_loop_hint(&self, mb: &mut ModuleBuilder, block: BlockId, hint: Option<LoopHint>) {
+        mb.func_mut(self.func_id).blocks[block.0 as usize].loop_hint = hint;
+    }
+
     pub fn icmp(
         &self,
         mb: &mut ModuleBuilder,
@@ -732,13 +846,29 @@ impl FnBuilder {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
+        self.fcmp_fmf(mb, block, op, lhs, rhs, FastMathFlags::NONE)
+    }
+
+    pub fn fcmp_fmf(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        op: FcmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let lty = f.value_type(lhs).expect("lhs value must exist");
         let res_ty = lty.float_vec_mask().unwrap_or(Type::Bool);
         let dst = f.alloc_value(res_ty, None);
-        f.blocks[block.0 as usize]
-            .insts
-            .push(Inst::Fcmp { dst, op, lhs, rhs });
+        f.blocks[block.0 as usize].insts.push(Inst::Fcmp {
+            dst,
+            op,
+            lhs,
+            rhs,
+            fmf,
+        });
         dst
     }
 
@@ -878,12 +1008,23 @@ impl FnBuilder {
         op: FloatUnaryOp,
         val: ValueId,
     ) -> ValueId {
+        self.float_unary_fmf(mb, block, op, val, FastMathFlags::NONE)
+    }
+
+    pub fn float_unary_fmf(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        op: FloatUnaryOp,
+        val: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let ty = f.value_type(val).expect("val must exist");
         let dst = f.alloc_value(ty, None);
         f.blocks[block.0 as usize]
             .insts
-            .push(Inst::FloatUnary { dst, op, val });
+            .push(Inst::FloatUnary { dst, op, val, fmf });
         dst
     }
 
@@ -1996,6 +2137,11 @@ impl<'m> IrBuilder<'m> {
         self.set_linkage(FnLinkage::LinkOnce);
     }
 
+    /// Sets LLVM optimization attributes (`pure`, `readonly`, `willreturn`, `speculatable`, `noundef`) on this function.
+    pub fn set_fn_attrs(&mut self, attrs: FnAttrs) {
+        self.fb.set_attrs(self.mb, attrs);
+    }
+
     /// Interns an immutable byte blob in the owning [`ModuleBuilder`], deduplicating identical bytes.
     pub fn intern_bytes(&mut self, prefix: &str, bytes: &[u8]) -> DataId {
         self.mb.intern_bytes(prefix, bytes)
@@ -2327,6 +2473,18 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
+    pub fn float_unary_fmf(
+        &mut self,
+        op: FloatUnaryOp,
+        val: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.float_unary_fmf(self.mb, bb, op, val, fmf);
+        self.attach_last_loc(bb);
+        v
+    }
+
     pub fn fneg(&mut self, val: ValueId) -> ValueId {
         self.float_unary(FloatUnaryOp::Fneg, val)
     }
@@ -2383,6 +2541,19 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
+    pub fn float_bin_fmf(
+        &mut self,
+        op: FloatBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.float_bin_fmf(self.mb, bb, op, lhs, rhs, fmf);
+        self.attach_last_loc(bb);
+        v
+    }
+
     pub fn fma(&mut self, a: ValueId, b: ValueId, c: ValueId, fast: bool) -> ValueId {
         let bb = self.bb();
         let v = self.fb.fma(self.mb, bb, a, b, c, fast);
@@ -2390,9 +2561,23 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
+    pub fn fma_fmf(&mut self, a: ValueId, b: ValueId, c: ValueId, fmf: FastMathFlags) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.fma_fmf(self.mb, bb, a, b, c, fmf);
+        self.attach_last_loc(bb);
+        v
+    }
+
     pub fn vreduce_add(&mut self, val: ValueId, fast: bool) -> ValueId {
         let bb = self.bb();
         let v = self.fb.vreduce_add(self.mb, bb, val, fast);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    pub fn vreduce_add_fmf(&mut self, val: ValueId, fmf: FastMathFlags) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.vreduce_add_fmf(self.mb, bb, val, fmf);
         self.attach_last_loc(bb);
         v
     }
@@ -2411,6 +2596,49 @@ impl<'m> IrBuilder<'m> {
         self.fb.trap_if(self.mb, bb, cond, message, loc);
     }
 
+    /// Emits an LLVM `@llvm.assume` hint asserting `%cond` is `true` at this program point.
+    pub fn assume(&mut self, cond: ValueId) {
+        let bb = self.bb();
+        self.fb.assume(self.mb, bb, cond);
+        self.attach_last_loc(bb);
+    }
+
+    /// Queries the runtime scalable-vector multiplier (`@llvm.vscale`) as `i32`/`u32`/`i64`/`u64`.
+    pub fn vscale(&mut self, ty: Type) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.vscale(self.mb, bb, ty);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    /// Emits an LLVM inline assembly instruction (`asm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inline_asm(
+        &mut self,
+        template: impl Into<String>,
+        constraints: impl Into<String>,
+        args: Vec<ValueId>,
+        ret_tys: Vec<Type>,
+        side_effects: bool,
+        align_stack: bool,
+        intel_dialect: bool,
+    ) -> Vec<ValueId> {
+        let bb = self.bb();
+        let v = self.fb.inline_asm(
+            self.mb,
+            bb,
+            template,
+            constraints,
+            args,
+            ret_tys,
+            side_effects,
+            align_stack,
+            intel_dialect,
+        );
+        self.attach_last_loc(bb);
+        v
+    }
+
     pub fn icmp(&mut self, op: IcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
         let bb = self.bb();
         let v = self.fb.icmp(self.mb, bb, op, lhs, rhs);
@@ -2421,6 +2649,19 @@ impl<'m> IrBuilder<'m> {
     pub fn fcmp(&mut self, op: FcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
         let bb = self.bb();
         let v = self.fb.fcmp(self.mb, bb, op, lhs, rhs);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    pub fn fcmp_fmf(
+        &mut self,
+        op: FcmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        fmf: FastMathFlags,
+    ) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.fcmp_fmf(self.mb, bb, op, lhs, rhs, fmf);
         self.attach_last_loc(bb);
         v
     }
@@ -2656,6 +2897,10 @@ impl<'m> IrBuilder<'m> {
         self.load_with_attrs(ty, addr, MemAttrs::default())
     }
 
+    pub fn load_aligned(&mut self, ty: Type, addr: ValueId, align: u32) -> ValueId {
+        self.load_with_attrs(ty, addr, MemAttrs::new().with_align(align))
+    }
+
     pub fn load_with_attrs(&mut self, ty: Type, addr: ValueId, attrs: MemAttrs) -> ValueId {
         let bb = self.bb();
         let v = self.fb.load(self.mb, bb, ty, addr, attrs);
@@ -2665,6 +2910,10 @@ impl<'m> IrBuilder<'m> {
 
     pub fn store(&mut self, ty: Type, addr: ValueId, val: ValueId) {
         self.store_with_attrs(ty, addr, val, MemAttrs::default());
+    }
+
+    pub fn store_aligned(&mut self, ty: Type, addr: ValueId, val: ValueId, align: u32) {
+        self.store_with_attrs(ty, addr, val, MemAttrs::new().with_align(align));
     }
 
     pub fn store_with_attrs(&mut self, ty: Type, addr: ValueId, val: ValueId, attrs: MemAttrs) {
@@ -2972,6 +3221,12 @@ impl<'m> IrBuilder<'m> {
             block: target,
             args,
         }));
+    }
+
+    /// Attaches LLVM `!llvm.loop.*` optimization hints to the current block's `br` / `br_if` terminator.
+    pub fn set_loop_hint(&mut self, hint: LoopHint) {
+        let bb = self.bb();
+        self.fb.set_loop_hint(self.mb, bb, Some(hint));
     }
 
     pub fn br_if(

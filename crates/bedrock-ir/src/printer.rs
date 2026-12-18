@@ -2,8 +2,8 @@ use std::fmt::Write;
 
 use crate::ir::{
     BlockId, BranchTarget, Callee, DataDecl, DataInit, DataLinkage, DataRelocTarget, DebugTypeDecl,
-    DebugTypeKind, DebugTypeRef, FnLinkage, Function, Inst, MemAttrs, Module, SourceLoc, Term,
-    Type, ValueId,
+    DebugTypeKind, DebugTypeRef, FastMathFlags, FnAttrs, FnLinkage, Function, Inst, LoopHint,
+    MemAttrs, MemoryEffect, Module, SourceLoc, TbaaTypeDecl, Term, Type, UnrollHint, ValueId,
 };
 
 fn format_escaped_bytes(bytes: &[u8], out: &mut String) {
@@ -45,6 +45,7 @@ pub fn format_module(module: &Module) -> String {
     if !module.data.is_empty()
         && (!module.soas.is_empty()
             || !module.debug_types.is_empty()
+            || !module.tbaa_types.is_empty()
             || !module.externs.is_empty()
             || !module.functions.is_empty())
     {
@@ -65,6 +66,7 @@ pub fn format_module(module: &Module) -> String {
 
     if !module.soas.is_empty()
         && (!module.debug_types.is_empty()
+            || !module.tbaa_types.is_empty()
             || !module.externs.is_empty()
             || !module.functions.is_empty())
     {
@@ -76,7 +78,18 @@ pub fn format_module(module: &Module) -> String {
     }
 
     if !module.debug_types.is_empty()
-        && (!module.externs.is_empty() || !module.functions.is_empty())
+        && (!module.tbaa_types.is_empty()
+            || !module.externs.is_empty()
+            || !module.functions.is_empty())
+    {
+        out.push('\n');
+    }
+
+    for tb in &module.tbaa_types {
+        format_tbaa_decl(module, tb, &mut out);
+    }
+
+    if !module.tbaa_types.is_empty() && (!module.externs.is_empty() || !module.functions.is_empty())
     {
         out.push('\n');
     }
@@ -106,6 +119,7 @@ pub fn format_module(module: &Module) -> String {
         }
         out.push_str(") -> ");
         format_ret_types(module, &ext.rets, &mut out);
+        format_fn_attrs(ext.attrs, &mut out);
         out.push('\n');
     }
 
@@ -236,35 +250,146 @@ fn format_ret_types(module: &Module, rets: &[Type], out: &mut String) {
     }
 }
 
-fn format_mem_attrs(attrs: MemAttrs, out: &mut String) {
+fn format_tbaa_decl(module: &Module, tb: &TbaaTypeDecl, out: &mut String) {
+    write!(out, "tbaa @{}", tb.name).unwrap();
+    if let Some(pid) = tb.parent {
+        if let Some(parent) = module.tbaa_type(pid) {
+            write!(out, " : @{}", parent.name).unwrap();
+        } else {
+            write!(out, " : @tbaa#{}", pid.0).unwrap();
+        }
+    }
+    out.push('\n');
+}
+
+fn format_fn_attrs(attrs: FnAttrs, out: &mut String) {
     if attrs.is_default() {
         return;
     }
     out.push_str(" [");
     let mut first = true;
-    if let Some(r) = attrs.alias_region {
-        write!(out, "region={r}").unwrap();
+    let mut push = |tok: &str, out: &mut String| {
+        if !first {
+            out.push_str(", ");
+        }
+        out.push_str(tok);
         first = false;
+    };
+    match attrs.memory {
+        MemoryEffect::Default => {}
+        MemoryEffect::None => push("pure", out),
+        MemoryEffect::Read => push("readonly", out),
+        MemoryEffect::ArgMemRead => push("argmem_read", out),
+        MemoryEffect::ArgMemReadWrite => push("argmem_readwrite", out),
+    }
+    if attrs.willreturn {
+        push("willreturn", out);
+    }
+    if attrs.speculatable {
+        push("speculatable", out);
+    }
+    if attrs.ret_noundef {
+        push("noundef", out);
+    }
+    out.push(']');
+}
+
+fn format_fmf_suffix(fmf: FastMathFlags, out: &mut String) {
+    if !fmf.is_empty() {
+        out.push(' ');
+        out.push_str(&fmf.format_tokens());
+    }
+}
+
+fn format_loop_hint(hint: Option<LoopHint>, out: &mut String) {
+    let Some(h) = hint else {
+        return;
+    };
+    if h.is_empty() {
+        return;
+    }
+    out.push_str(" [loop(");
+    let mut first = true;
+    let mut sep = |out: &mut String| {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+    };
+    if let Some(v) = h.vectorize {
+        sep(out);
+        if v {
+            out.push_str("vectorize");
+        } else {
+            out.push_str("vectorize=false");
+        }
+    }
+    if let Some(w) = h.vectorize_width {
+        sep(out);
+        write!(out, "vectorize_width={w}").unwrap();
+    }
+    if let Some(ic) = h.interleave_count {
+        sep(out);
+        write!(out, "interleave={ic}").unwrap();
+    }
+    if let Some(u) = h.unroll {
+        sep(out);
+        match u {
+            UnrollHint::Disable => out.push_str("unroll=disable"),
+            UnrollHint::Full => out.push_str("unroll=full"),
+            UnrollHint::Count(n) => write!(out, "unroll={n}").unwrap(),
+        }
+    }
+    if h.parallel {
+        sep(out);
+        out.push_str("parallel");
+    }
+    out.push_str(")]");
+}
+
+fn format_mem_attrs(module: &Module, attrs: MemAttrs, out: &mut String) {
+    if attrs.is_default() {
+        return;
+    }
+    out.push_str(" [");
+    let mut first = true;
+    let mut sep = |out: &mut String| {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+    };
+    if let Some(r) = attrs.alias_region {
+        sep(out);
+        write!(out, "region={r}").unwrap();
     }
     if attrs.readonly {
-        if !first {
-            out.push_str(", ");
-        }
+        sep(out);
         out.push_str("readonly");
-        first = false;
     }
     if attrs.volatile {
-        if !first {
-            out.push_str(", ");
-        }
+        sep(out);
         out.push_str("volatile");
-        first = false;
     }
     if let Some(a) = attrs.align {
-        if !first {
-            out.push_str(", ");
-        }
+        sep(out);
         write!(out, "align={a}").unwrap();
+    }
+    if attrs.nonnull {
+        sep(out);
+        out.push_str("nonnull");
+    }
+    if let Some((lo, hi)) = attrs.range {
+        sep(out);
+        write!(out, "range={lo}..{hi}").unwrap();
+    }
+    if let Some(tid) = attrs.tbaa {
+        sep(out);
+        if let Some(tb) = module.tbaa_type(tid) {
+            write!(out, "tbaa=@{}", tb.name).unwrap();
+        } else {
+            write!(out, "tbaa=@tbaa#{}", tid.0).unwrap();
+        }
     }
     out.push(']');
 }
@@ -428,6 +553,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
     }
     out.push_str(") -> ");
     format_ret_types(module, &func.rets, out);
+    format_fn_attrs(func.attrs, out);
     format_opt_loc(func.source_loc.as_ref(), out);
     writeln!(out, " {{").unwrap();
 
@@ -552,53 +678,44 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
-                Inst::FloatUnary { dst, op, val } => {
-                    writeln!(
-                        out,
-                        "{} = {op} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
+                Inst::FloatUnary { dst, op, val, fmf } => {
+                    write!(out, "{} = {op}", val_name(&names, *dst)).unwrap();
+                    format_fmf_suffix(*fmf, out);
+                    writeln!(out, " {}", val_name(&names, *val)).unwrap();
                 }
                 Inst::FloatBin {
                     dst,
                     op,
                     lhs,
                     rhs,
-                    fast,
+                    fmf,
                 } => {
-                    let fast_kw = if *fast { " fast" } else { "" };
+                    write!(out, "{} = {op}", val_name(&names, *dst)).unwrap();
+                    format_fmf_suffix(*fmf, out);
                     writeln!(
                         out,
-                        "{} = {op}{fast_kw} {}, {}",
-                        val_name(&names, *dst),
+                        " {}, {}",
                         val_name(&names, *lhs),
                         val_name(&names, *rhs)
                     )
                     .unwrap();
                 }
-                Inst::Fma { dst, a, b, c, fast } => {
-                    let fast_kw = if *fast { " fast" } else { "" };
+                Inst::Fma { dst, a, b, c, fmf } => {
+                    write!(out, "{} = fma", val_name(&names, *dst)).unwrap();
+                    format_fmf_suffix(*fmf, out);
                     writeln!(
                         out,
-                        "{} = fma{fast_kw} {}, {}, {}",
-                        val_name(&names, *dst),
+                        " {}, {}, {}",
                         val_name(&names, *a),
                         val_name(&names, *b),
                         val_name(&names, *c)
                     )
                     .unwrap();
                 }
-                Inst::VReduceAdd { dst, val, fast } => {
-                    let fast_kw = if *fast { " fast" } else { "" };
-                    writeln!(
-                        out,
-                        "{} = vreduce_add{fast_kw} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
+                Inst::VReduceAdd { dst, val, fmf } => {
+                    write!(out, "{} = vreduce_add", val_name(&names, *dst)).unwrap();
+                    format_fmf_suffix(*fmf, out);
+                    writeln!(out, " {}", val_name(&names, *val)).unwrap();
                 }
                 Inst::HalfConvert { dst, op, val } => {
                     writeln!(
@@ -618,6 +735,51 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     format_opt_loc(eff_loc, out);
                     out.push('\n');
                 }
+                Inst::Assume { cond } => {
+                    writeln!(out, "assume {}", val_name(&names, *cond)).unwrap();
+                }
+                Inst::VScale { dst, ty } => {
+                    writeln!(out, "{} = vscale {ty}", val_name(&names, *dst)).unwrap();
+                }
+                Inst::InlineAsm {
+                    dsts,
+                    template,
+                    constraints,
+                    args,
+                    ret_tys,
+                    side_effects,
+                    align_stack,
+                    intel_dialect,
+                } => {
+                    format_dsts(&names, dsts, out);
+                    out.push_str("asm");
+                    if *side_effects {
+                        out.push_str(" sideeffect");
+                    }
+                    if *align_stack {
+                        out.push_str(" alignstack");
+                    }
+                    if *intel_dialect {
+                        out.push_str(" inteldialect");
+                    }
+                    out.push(' ');
+                    format_escaped_str(template, out);
+                    out.push_str(", ");
+                    format_escaped_str(constraints, out);
+                    out.push_str(" (");
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(val_name(&names, arg));
+                    }
+                    out.push(')');
+                    if !ret_tys.is_empty() {
+                        out.push_str(" -> ");
+                        format_ret_types(module, ret_tys, out);
+                    }
+                    out.push('\n');
+                }
                 Inst::Icmp { dst, op, lhs, rhs } => {
                     writeln!(
                         out,
@@ -628,11 +790,18 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
-                Inst::Fcmp { dst, op, lhs, rhs } => {
+                Inst::Fcmp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    fmf,
+                } => {
+                    write!(out, "{} = fcmp", val_name(&names, *dst)).unwrap();
+                    format_fmf_suffix(*fmf, out);
                     writeln!(
                         out,
-                        "{} = fcmp {op} {}, {}",
-                        val_name(&names, *dst),
+                        " {op} {}, {}",
                         val_name(&names, *lhs),
                         val_name(&names, *rhs)
                     )
@@ -920,7 +1089,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     write!(out, "{} = load ", val_name(&names, *dst)).unwrap();
                     format_type(module, *ty, out);
                     write!(out, " {}", val_name(&names, *addr)).unwrap();
-                    format_mem_attrs(*attrs, out);
+                    format_mem_attrs(module, *attrs, out);
                     out.push('\n');
                 }
                 Inst::Store {
@@ -938,7 +1107,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *val)
                     )
                     .unwrap();
-                    format_mem_attrs(*attrs, out);
+                    format_mem_attrs(module, *attrs, out);
                     out.push('\n');
                 }
                 Inst::Memcpy { dst, src, len } => {
@@ -1390,6 +1559,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
             Term::Br(target) => {
                 out.push_str("br ");
                 format_target(func, &names, target, out);
+                format_loop_hint(block.loop_hint, out);
                 out.push('\n');
             }
             Term::BrIf {
@@ -1401,6 +1571,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                 format_target(func, &names, then_target, out);
                 out.push_str(", ");
                 format_target(func, &names, else_target, out);
+                format_loop_hint(block.loop_hint, out);
                 out.push('\n');
             }
             Term::Switch {

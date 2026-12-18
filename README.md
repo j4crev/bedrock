@@ -3,7 +3,7 @@
 A toolkit for building and maintaining compiled native languages. Bedrock provides the compiler infrastructure you'd otherwise have to write yourself—whether you're starting a new language, taking an existing one native, or offloading backend plumbing so you can focus on your frontend.
 
 - **Focus only on your frontend:** Bedrock handles SSA construction, struct/enum layout, DWARF debug info, and incremental builds in one Rust crate so you can ship your language much faster.
-- **Get LLVM performance without the LLVM headache:** Compile to fast, standalone native binaries on Linux and macOS with zero C++ `libLLVM` build dependencies and zero hidden runtime overhead.
+- **Get LLVM performance without the LLVM headache:** Compile to fast, standalone native binaries on Linux and macOS (with Thin/Full LTO, PGO, TBAA, loop hints, scalable SIMD, and inline asm) with zero C++ `libLLVM` build dependencies and zero hidden runtime overhead.
 - **Go beyond what LLVM can infer:** Built-in IR primitives give your language high-level speed and safety without writing custom optimization passes yourself.
 - **Interop with C out of the box:** Call and export real C libraries—including structs, unions, and variadics—without writing C wrapper shims.
 - **Debug and iterate faster:** A compact, readable IR with strict verification and actionable JSON diagnostics catches lowering mistakes immediately instead of failing deep in native codegen.
@@ -134,6 +134,6 @@ bedrock spec                                  # print the full .brir specificati
   ```sh
   cargo run --manifest-path examples/minilang/Cargo.toml -- run examples/minilang/programs/geometry.ml
   ```
-- Follow the lowering recipes in [docs/lowering-guide.md](docs/lowering-guide.md) (loops, structs, tagged enums, closures/vtables, slices, and multi-module builds).
+- Follow the lowering recipes in [docs/lowering-guide.md](docs/lowering-guide.md) (loops, structs, tagged enums, closures/vtables, slices, multi-module builds, optimization hints, Full LTO/PGO, scalable SIMD, and inline assembly).
 - Read the full IR reference in [docs/brir-spec.md](docs/brir-spec.md) (or run `bedrock spec`).
 - Explore the `.brir` programs in [examples/](examples/) for Struct-of-Arrays, fused streams, and SIMD pipelines.

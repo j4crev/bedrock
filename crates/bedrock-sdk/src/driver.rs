@@ -1,13 +1,14 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bedrock_backend::{
-    emit_llvm_ir_with_options, find_clang, sanitize_filename_component, validate_target_spec,
-    Backend, BackendError, CompileOptions, CompiledObject, LlvmBackend, LtoMode, OptLevel,
-    TargetSpec, TempDir,
+    emit_llvm_ir_with_options, find_clang, find_llvm_profdata, sanitize_filename_component,
+    validate_target_spec, Backend, BackendError, CompileOptions, CompiledObject, LlvmBackend,
+    LtoMode, OptLevel, PgoMode, TargetSpec, TempDir,
 };
 use bedrock_ir::{
     format_module, verify_module_all, verify_modules_link, LocatedVerifyError, Module, ParseError,
@@ -66,6 +67,8 @@ pub struct BuildConfig {
     pub target: TargetSpec,
     pub debug_info: bool,
     pub lto: LtoMode,
+    /// Profile-Guided Optimization mode (`None`, `Generate`, or `Use`).
+    pub pgo: PgoMode,
     pub output_kind: OutputKind,
     pub linker: LinkerKind,
     /// Optional directory for content-hashed incremental `.o` caching.
@@ -83,6 +86,7 @@ impl Default for BuildConfig {
             target: TargetSpec::portable_host(),
             debug_info: false,
             lto: LtoMode::None,
+            pgo: PgoMode::None,
             output_kind: OutputKind::Executable,
             linker: LinkerKind::Default,
             cache_dir: None,
@@ -138,6 +142,7 @@ impl BuildConfig {
             target: self.target.clone(),
             debug_info: self.debug_info,
             lto: self.lto,
+            pgo: self.pgo.clone(),
         }
     }
 }
@@ -618,12 +623,29 @@ pub fn compile_modules_with_stats(
             }
             if let Some(ld_flag) = validate_linker_flag(&cfg.linker)? {
                 cmd.arg(ld_flag);
-            } else if cfg.lto == LtoMode::Thin && !target_is_macos && has_lld_on_path() {
-                // On Linux, GNU ld requires LLVMgold.so for ThinLTO; auto-select lld when present.
+            } else if cfg.lto != LtoMode::None && !target_is_macos && has_lld_on_path() {
+                // On Linux, GNU ld requires LLVMgold.so for LTO; auto-select lld when present.
                 cmd.arg("-fuse-ld=lld");
             }
-            if cfg.lto == LtoMode::Thin {
-                cmd.arg("-flto=thin");
+            match cfg.lto {
+                LtoMode::None => {}
+                LtoMode::Thin => {
+                    cmd.arg("-flto=thin");
+                }
+                LtoMode::Full => {
+                    cmd.arg("-flto=full");
+                }
+            }
+            match &cfg.pgo {
+                PgoMode::Generate(None) => {
+                    cmd.arg("-fprofile-generate");
+                }
+                PgoMode::Generate(Some(dir)) => {
+                    let mut arg = OsString::from("-fprofile-generate=");
+                    arg.push(dir.as_os_str());
+                    cmd.arg(arg);
+                }
+                PgoMode::None | PgoMode::Use(_) => {}
             }
             for p in &obj_paths {
                 cmd.arg(p);
@@ -766,20 +788,72 @@ pub fn compile_modules_and_run_inherit(
     compile_modules_and_run_with(modules, cfg, args, Command::status)
 }
 
+/// Merges one or more raw PGO `.profraw` profile files into an indexed `.profdata` file
+/// using `llvm-profdata merge`, ready to pass to `PgoMode::Use`.
+pub fn merge_pgo_profiles<P: AsRef<Path>>(inputs: &[P], output: &Path) -> Result<(), DriverError> {
+    if inputs.is_empty() {
+        return Err(DriverError::Config(
+            "at least one `.profraw` input file is required for PGO profile merging".into(),
+        ));
+    }
+    let profdata = find_llvm_profdata().ok_or_else(|| {
+        DriverError::Backend(BackendError::ToolMissing(
+            "merging PGO profiles requires `llvm-profdata` on PATH (or set BEDROCK_LLVM_PROFDATA)"
+                .into(),
+        ))
+    })?;
+    let mut out_arg = OsString::from("-output=");
+    out_arg.push(output.as_os_str());
+    let mut cmd = Command::new(&profdata);
+    cmd.arg("merge").arg(out_arg);
+    for p in inputs {
+        cmd.arg(p.as_ref());
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| DriverError::Io(format!("invoking `{profdata}`: {e}")))?;
+    if !out.status.success() {
+        return Err(DriverError::Backend(BackendError::Emit(format!(
+            "`{profdata} merge` failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ))));
+    }
+    Ok(())
+}
+
 // --- Pure-Rust SHA-256 for zero-dependency incremental `.o` cache keying ---
 
 fn compute_cache_key(ll_text: &str, opts: &CompileOptions) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"bedrock-obj-cache-v3\0");
+    hasher.update(b"bedrock-obj-cache-v4\0");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\0");
     hasher.update(opts.opt_level.cache_tag());
     hasher.update(if opts.debug_info { b"g1\0" } else { b"g0\0" });
-    hasher.update(if opts.lto == LtoMode::Thin {
-        b"ltothin\0"
-    } else {
-        b"ltonone\0"
+    hasher.update(match opts.lto {
+        LtoMode::None => b"ltonone\0",
+        LtoMode::Thin => b"ltothin\0",
+        LtoMode::Full => b"ltofull\0",
     });
+    match &opts.pgo {
+        PgoMode::None => hasher.update(b"pgonone\0"),
+        PgoMode::Generate(dir) => {
+            hasher.update(b"pgogen:");
+            if let Some(d) = dir {
+                hasher.update(d.to_string_lossy().as_bytes());
+            }
+            hasher.update(b"\0");
+        }
+        PgoMode::Use(path) => {
+            hasher.update(b"pgouse:");
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(b":");
+            if let Ok(bytes) = fs::read(path) {
+                hasher.update(&bytes);
+            }
+            hasher.update(b"\0");
+        }
+    }
     match opts.target.triple.as_deref() {
         Some(t) => hasher.update(t.as_bytes()),
         None => {

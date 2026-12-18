@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use llvm::{
     clang_major_version, clang_version_string, emit_llvm_ir, emit_llvm_ir_with_options, find_clang,
-    verify_llvm_ir, LlvmBackend,
+    find_llvm_profdata, verify_llvm_ir, LlvmBackend,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -153,6 +153,18 @@ pub enum LtoMode {
     #[default]
     None,
     Thin,
+    Full,
+}
+
+/// Profile-Guided Optimization (PGO) mode forwarded to `clang`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PgoMode {
+    #[default]
+    None,
+    /// Emit instrumented binaries (`-fprofile-generate[=<dir>]`) that write `.profraw` profiles.
+    Generate(Option<PathBuf>),
+    /// Optimize using a merged indexed profile file (`-fprofile-use=<file.profdata>`).
+    Use(PathBuf),
 }
 
 /// Target architecture, CPU microarchitecture, and feature flags for AOT codegen.
@@ -302,6 +314,7 @@ pub struct CompileOptions {
     pub target: TargetSpec,
     pub debug_info: bool,
     pub lto: LtoMode,
+    pub pgo: PgoMode,
 }
 
 impl Default for CompileOptions {
@@ -312,6 +325,7 @@ impl Default for CompileOptions {
             target: TargetSpec::portable_host(),
             debug_info: false,
             lto: LtoMode::None,
+            pgo: PgoMode::None,
         }
     }
 }
@@ -515,6 +529,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             target: TargetSpec::portable_host(),
             debug_info: true,
             lto: LtoMode::None,
+            pgo: PgoMode::None,
         };
         let ll = emit_llvm_ir_with_options(&m, &dbg_opts).unwrap();
         assert!(ll.contains("!llvm.dbg.cu = !{"), "{ll}");
@@ -535,6 +550,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             target: TargetSpec::cross("aarch64-unknown-linux-gnu"),
             debug_info: true,
             lto: LtoMode::None,
+            pgo: PgoMode::None,
         };
         let arm_obj = LlvmBackend::new().compile(&m, &cross_opts).unwrap();
         assert!(arm_obj.bytes.len() > 64);
@@ -550,6 +566,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             target: TargetSpec::portable_host(),
             debug_info: false,
             lto: LtoMode::Thin,
+            pgo: PgoMode::None,
         };
         let lto_obj = LlvmBackend::new().compile(&m, &lto_opts).unwrap();
         assert!(
@@ -640,6 +657,7 @@ export fn @dx_backend(%x: f32, %v: v4f32, %ok: bool) -> (f64, ptr) @loc("dx.src"
             target: TargetSpec::portable_host(),
             debug_info: true,
             lto: LtoMode::None,
+            pgo: PgoMode::None,
         };
         let ll = emit_llvm_ir_with_options(&m, &opts).unwrap();
         assert!(ll.contains("fpext float"), "{ll}");
@@ -703,6 +721,7 @@ export fn @dbg_fn(%x: i64, %v: v4f32) -> i64 @loc("mod.lang":1:1) {
             target,
             debug_info: true,
             lto: LtoMode::Thin,
+            pgo: PgoMode::None,
         };
         let ll = emit_llvm_ir_with_options(&m, &opts).unwrap();
         assert!(ll.contains("target datalayout = \"e-m:e-"), "{ll}");
@@ -881,5 +900,155 @@ export fn @bf16_all(%p: ptr, %x: f32) -> f32 {
             "{ll}"
         );
         verify_llvm_ir(&ll).expect("bf16 LLVM IR must pass clang -O0 and -O3 verifier");
+    }
+
+    #[test]
+    fn llvm_emits_purity_range_nonnull_assume_tbaa_loop_fmf_and_inline_asm() {
+        let src = r#"
+tbaa @root
+tbaa @int : @root
+tbaa @f64 : @root
+
+extern fn @ext_pure(i64 noundef) -> i64 [pure, willreturn, speculatable, noundef]
+extern fn @ext_argmem(ptr noalias(readonly, nonnull)) -> i32 [argmem_read, willreturn]
+
+export fn @full_opt_ir(%p: ptr noalias(nonnull), %q: ptr noalias(nonnull), %n: u64 noundef) -> f64 [argmem_readwrite, willreturn, noundef] {
+  entry:
+    %z = iconst u64 0
+    %pos = icmp ugt %n, %z
+    assume %pos
+    %pp = load ptr %p [align=8, nonnull, tbaa=@root]
+    %tag = load u8 %pp [align=1, range=0..3, tbaa=@int]
+    asm sideeffect "", "~{memory}" ()
+    %init = fconst f64 0.0
+    %one = iconst u64 1
+    br hdr(%z, %init)
+
+  hdr(%i: u64, %acc: f64):
+    %cond = icmp ult %i, %n
+    br_if %cond, body(), done(%acc)
+
+  body:
+    %c8 = iconst u64 8
+    %off = mul nuw %i, %c8
+    %ep = ptr_add inbounds %q, %off
+    %v = load f64 %ep [align=8, tbaa=@f64]
+    %sq = fsqrt nnan ninf %v
+    %acc2 = fadd reassoc contract %acc, %sq
+    store f64 %ep, %acc2 [align=8, tbaa=@f64]
+    %i2 = add nuw %i, %one
+    br hdr(%i2, %acc2) [loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]
+
+  done(%res: f64):
+    ret %res
+}
+"#;
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let ll = emit_llvm_ir(&m).unwrap();
+
+        assert!(
+            ll.contains(
+                "declare noundef i64 @ext_pure(i64 noundef) memory(none) willreturn speculatable"
+            ),
+            "{ll}"
+        );
+        assert!(
+            ll.contains(
+                "declare i32 @ext_argmem(ptr noalias readonly nonnull) memory(argmem: read) willreturn"
+            ),
+            "{ll}"
+        );
+        assert!(
+            ll.contains("define noundef double @full_opt_ir(")
+                && ll.contains("nounwind memory(argmem: readwrite) willreturn"),
+            "{ll}"
+        );
+        assert!(ll.contains("call void @llvm.assume(i1 "), "{ll}");
+        assert!(ll.contains(", !nonnull !0"), "{ll}");
+        assert!(ll.contains(", !range !"), "{ll}");
+        assert!(ll.contains("!{i8 0, i8 3}"), "{ll}");
+        assert!(ll.contains(", !tbaa !"), "{ll}");
+        assert!(ll.contains("!\"bedrock TBAA\""), "{ll}");
+        assert!(ll.contains(", !llvm.access.group !"), "{ll}");
+        assert!(
+            ll.contains("!\"llvm.loop.vectorize.enable\", i1 true"),
+            "{ll}"
+        );
+        assert!(ll.contains("!\"llvm.loop.vectorize.width\", i32 4"), "{ll}");
+        assert!(
+            ll.contains("!\"llvm.loop.interleave.count\", i32 2"),
+            "{ll}"
+        );
+        assert!(ll.contains("!\"llvm.loop.unroll.count\", i32 4"), "{ll}");
+        assert!(ll.contains("!\"llvm.loop.parallel_accesses\""), "{ll}");
+        assert!(ll.contains("call nnan ninf double @llvm.sqrt.f64"), "{ll}");
+        assert!(ll.contains("fadd contract reassoc double"), "{ll}");
+        assert!(
+            ll.contains("call void asm sideeffect \"\", \"~{memory}\"()"),
+            "{ll}"
+        );
+
+        verify_llvm_ir(&ll).expect("all new optimization LLVM IR must pass clang -O0 and -O3");
+    }
+
+    #[test]
+    fn llvm_emits_scalable_vectors_for_aarch64_sve_and_full_lto_bitcode() {
+        let src = r#"
+export fn @sve_dot(%x: f32, %y: f32, %k: i32) -> (f32, i32, u64) [pure, willreturn] {
+  entry:
+    %vs = vscale u64
+    %va = vsplat nxv4f32 %x
+    %vb = vsplat nxv4f32 %y
+    %vc = fma reassoc contract %va, %vb, %va
+    %mask = fcmp nnan gt %vc, %vb
+    %sel = vselect %mask, %vc, %vb
+    %fsum = vreduce_add reassoc %sel
+    %vi = vsplat nxv4i32 %k
+    %isum = vreduce_add %vi
+    ret %fsum, %isum, %vs
+}
+"#;
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+
+        let mut sve_target = TargetSpec::cross("aarch64-unknown-linux-gnu");
+        sve_target.features.push("sve".into());
+        let sve_opts = CompileOptions {
+            module_name: "sve_mod".into(),
+            opt_level: OptLevel::Speed,
+            target: sve_target,
+            debug_info: false,
+            lto: LtoMode::None,
+            pgo: PgoMode::None,
+        };
+        let ll = emit_llvm_ir_with_options(&m, &sve_opts).unwrap();
+        assert!(ll.contains("call i64 @llvm.vscale.i64()"), "{ll}");
+        assert!(ll.contains("<vscale x 4 x float>"), "{ll}");
+        assert!(ll.contains("@llvm.fma.nxv4f32"), "{ll}");
+        assert!(ll.contains("@llvm.vector.reduce.fadd.nxv4f32"), "{ll}");
+        assert!(ll.contains("@llvm.vector.reduce.add.nxv4i32"), "{ll}");
+
+        let arm_obj = LlvmBackend::new().compile(&m, &sve_opts).unwrap();
+        assert_eq!(&arm_obj.bytes[0..4], b"\x7fELF", "must be ELF object");
+        let e_machine = u16::from_le_bytes([arm_obj.bytes[18], arm_obj.bytes[19]]);
+        assert_eq!(e_machine, 183, "expected EM_AARCH64 (183), got {e_machine}");
+
+        // Full LTO bitcode emission
+        let simple =
+            parse_module("export fn @id(%x: i64) -> i64 {\n entry:\n ret %x\n}\n").unwrap();
+        let full_lto_opts = CompileOptions {
+            module_name: "full_lto_mod".into(),
+            opt_level: OptLevel::Speed,
+            target: TargetSpec::portable_host(),
+            debug_info: false,
+            lto: LtoMode::Full,
+            pgo: PgoMode::None,
+        };
+        let lto_obj = LlvmBackend::new().compile(&simple, &full_lto_opts).unwrap();
+        assert!(
+            is_llvm_bitcode(&lto_obj.bytes),
+            "Full LTO object should start with LLVM bitcode magic"
+        );
     }
 }

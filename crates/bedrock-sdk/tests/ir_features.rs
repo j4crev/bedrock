@@ -10,8 +10,8 @@ use bedrock_sdk::ir::{
 };
 use bedrock_sdk::{
     compile_and_run_captured, compile_modules_with_stats, compile_to_object,
-    emit_llvm_text_with_config, BuildConfig, LayoutEngine, LayoutType, LtoMode, OptLevel,
-    OutputKind,
+    emit_llvm_text_with_config, merge_pgo_profiles, BuildConfig, LayoutEngine, LayoutType, LtoMode,
+    OptLevel, OutputKind, PgoMode,
 };
 
 #[test]
@@ -384,6 +384,255 @@ fn @main() -> i32 {
         assert!(
             out.status.success(),
             "checked_div failed at {opt:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn full_lto_and_pgo_generate_merge_use_end_to_end() {
+    let mod_a_src = r#"
+export fn @accumulate(%n: i64 noundef) -> i64 [pure, willreturn, noundef] {
+  entry:
+    %z = iconst i64 0
+    %one = iconst i64 1
+    %pos = icmp sge %n, %z
+    assume %pos
+    br loop(%z, %z)
+
+  loop(%i: i64, %acc: i64):
+    %cond = icmp slt %i, %n
+    br_if %cond, body(), done(%acc)
+
+  body:
+    %acc2 = add nsw %acc, %i
+    %i2 = add nsw %i, %one
+    br loop(%i2, %acc2) [loop(vectorize, unroll=4)]
+
+  done(%res: i64):
+    ret %res
+}
+"#;
+
+    let mod_b_src = r#"
+extern fn @accumulate(i64 noundef) -> i64 [pure, willreturn, noundef]
+
+fn @main() -> i32 {
+  entry:
+    %n = iconst i64 100
+    %sum = call @accumulate(%n)
+    %expect = iconst i64 4950
+    %bad = icmp ne %sum, %expect
+    trap_if %bad, "sum mismatch"
+    %zero = iconst i32 0
+    ret %zero
+}
+"#;
+
+    let mod_a = parse_module(mod_a_src).unwrap();
+    let mod_b = parse_module(mod_b_src).unwrap();
+    mod_a.verify().unwrap();
+    mod_b.verify().unwrap();
+
+    let temp = TempDir::new("full_lto_pgo").unwrap();
+
+    // 1. Full LTO across two modules
+    let bin_lto = temp.path().join("app_full_lto");
+    let lto_cfg = BuildConfig {
+        opt_level: Some(OptLevel::Speed),
+        optimize: true,
+        lto: LtoMode::Full,
+        output_kind: OutputKind::Executable,
+        ..BuildConfig::default()
+    };
+    compile_modules_with_stats(&[("a", &mod_a), ("b", &mod_b)], &bin_lto, &lto_cfg)
+        .expect("Full LTO build must succeed");
+    let run_lto = Command::new(&bin_lto).output().unwrap();
+    assert!(
+        run_lto.status.success(),
+        "Full LTO binary failed: {}",
+        String::from_utf8_lossy(&run_lto.stderr)
+    );
+
+    // 2. Full PGO cycle: Generate -> Run -> Merge (`llvm-profdata`) -> Use (with obj cache)
+    let prof_dir = temp.path().join("profraw");
+    let cache_dir = temp.path().join("cache");
+    std::fs::create_dir_all(&prof_dir).unwrap();
+
+    let bin_gen = temp.path().join("app_pgo_gen");
+    let gen_cfg = BuildConfig {
+        opt_level: Some(OptLevel::Speed),
+        optimize: true,
+        pgo: PgoMode::Generate(Some(prof_dir.clone())),
+        cache_dir: Some(cache_dir.clone()),
+        output_kind: OutputKind::Executable,
+        ..BuildConfig::default()
+    };
+    compile_modules_with_stats(&[("a", &mod_a), ("b", &mod_b)], &bin_gen, &gen_cfg)
+        .expect("PGO generate build must succeed");
+
+    let run_gen = Command::new(&bin_gen).output().unwrap();
+    assert!(
+        run_gen.status.success(),
+        "PGO instrumented binary failed: {}",
+        String::from_utf8_lossy(&run_gen.stderr)
+    );
+
+    let profraws: Vec<_> = std::fs::read_dir(&prof_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("profraw"))
+        .collect();
+    assert!(
+        !profraws.is_empty(),
+        "instrumented binary should emit at least one .profraw file in {}",
+        prof_dir.display()
+    );
+
+    let profdata = temp.path().join("merged.profdata");
+    merge_pgo_profiles(&profraws, &profdata).expect("llvm-profdata merge must succeed");
+    assert!(profdata.is_file());
+
+    let bin_use = temp.path().join("app_pgo_use");
+    let use_cfg = BuildConfig {
+        opt_level: Some(OptLevel::Speed),
+        optimize: true,
+        pgo: PgoMode::Use(profdata),
+        cache_dir: Some(cache_dir),
+        output_kind: OutputKind::Executable,
+        ..BuildConfig::default()
+    };
+    let stats_first =
+        compile_modules_with_stats(&[("a", &mod_a), ("b", &mod_b)], &bin_use, &use_cfg)
+            .expect("PGO use build must succeed");
+    assert_eq!(
+        stats_first.cached, 0,
+        "PGO use must not reuse PGO generate cached objects"
+    );
+    let stats_second =
+        compile_modules_with_stats(&[("a", &mod_a), ("b", &mod_b)], &bin_use, &use_cfg)
+            .expect("PGO use cached rebuild must succeed");
+    assert_eq!(
+        stats_second.cached, 2,
+        "identical PGO use rebuild should hit object cache"
+    );
+
+    let run_use = Command::new(&bin_use).output().unwrap();
+    assert!(
+        run_use.status.success(),
+        "PGO optimized binary failed: {}",
+        String::from_utf8_lossy(&run_use.stderr)
+    );
+}
+
+#[test]
+fn native_execution_of_tbaa_range_assume_fmf_loop_hints_and_inline_asm() {
+    #[cfg(target_arch = "x86_64")]
+    let arch_asm = r#"%asm_sum = asm "lea ($1, $2, 1), $0", "=r,r,r" (%c10, %c32) -> i64"#;
+    #[cfg(target_arch = "aarch64")]
+    let arch_asm = r#"%asm_sum = asm "add $0, $1, $2", "=r,r,r" (%c10, %c32) -> i64"#;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let arch_asm = r#"%asm_sum = add %c10, %c32"#;
+
+    let src = format!(
+        r#"
+tbaa @root
+tbaa @int : @root
+tbaa @f64 : @root
+
+fn @dot_f64(%a: ptr noalias(readonly, nonnull), %b: ptr noalias(readonly, nonnull), %n: u64 noundef) -> f64 [argmem_read, willreturn, noundef] {{
+  entry:
+    %z = iconst u64 0
+    %one = iconst u64 1
+    %init = fconst f64 0.0
+    %pos = icmp ugt %n, %z
+    assume %pos
+    br hdr(%z, %init)
+
+  hdr(%i: u64, %acc: f64):
+    %cond = icmp ult %i, %n
+    br_if %cond, body(), done(%acc)
+
+  body:
+    %c8 = iconst u64 8
+    %off = mul nuw %i, %c8
+    %pa = ptr_add inbounds %a, %off
+    %pb = ptr_add inbounds %b, %off
+    %va = load f64 %pa [align=8, tbaa=@f64]
+    %vb = load f64 %pb [align=8, tbaa=@f64]
+    %acc2 = fma reassoc contract %va, %vb, %acc
+    %i2 = add nuw %i, %one
+    br hdr(%i2, %acc2) [loop(vectorize, vectorize_width=4, interleave=2, parallel)]
+
+  done(%res: f64):
+    ret %res
+}}
+
+fn @main() -> i32 {{
+  entry:
+    %a = stack_alloc 32, align 8
+    %b = stack_alloc 32, align 8
+    %tag_slot = stack_alloc 8, align 8
+    %tag_v = iconst u8 2
+    store u8 %tag_slot, %tag_v [align=1, tbaa=@int]
+    %tag_loaded = load u8 %tag_slot [align=1, range=0..4, tbaa=@int]
+    %tag_bad = icmp ne %tag_loaded, %tag_v
+    trap_if %tag_bad, "tag mismatch"
+
+    %f1 = fconst f64 1.5
+    %f2 = fconst f64 2.0
+    %c0 = iconst u64 0
+    %c8 = iconst u64 8
+    %c16 = iconst u64 16
+    %c24 = iconst u64 24
+    store f64 %a, %f1 [align=8, tbaa=@f64]
+    store f64 %b, %f2 [align=8, tbaa=@f64]
+    %a1 = ptr_add inbounds %a, %c8
+    %b1 = ptr_add inbounds %b, %c8
+    store f64 %a1, %f1 [align=8, tbaa=@f64]
+    store f64 %b1, %f2 [align=8, tbaa=@f64]
+    %a2 = ptr_add inbounds %a, %c16
+    %b2 = ptr_add inbounds %b, %c16
+    store f64 %a2, %f1 [align=8, tbaa=@f64]
+    store f64 %b2, %f2 [align=8, tbaa=@f64]
+    %a3 = ptr_add inbounds %a, %c24
+    %b3 = ptr_add inbounds %b, %c24
+    store f64 %a3, %f1 [align=8, tbaa=@f64]
+    store f64 %b3, %f2 [align=8, tbaa=@f64]
+
+    asm sideeffect "", "~{{memory}}" ()
+
+    %n = iconst u64 4
+    %dot = call @dot_f64(%a, %b, %n)
+    %expect = fconst f64 12.0
+    %dot_bad = fcmp nnan ne %dot, %expect
+    trap_if %dot_bad, "dot mismatch"
+
+    %c10 = iconst i64 10
+    %c32 = iconst i64 32
+    {arch_asm}
+    %c42 = iconst i64 42
+    %asm_bad = icmp ne %asm_sum, %c42
+    trap_if %asm_bad, "inline asm mismatch"
+
+    %zero = iconst i32 0
+    ret %zero
+}}
+"#
+    );
+
+    let module = parse_module(&src).unwrap();
+    module.verify().unwrap();
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let cfg = BuildConfig {
+            opt_level: Some(opt),
+            optimize: opt.is_optimized(),
+            ..BuildConfig::default()
+        };
+        let out = compile_and_run_captured(&module, &cfg, &[]).expect("run opt features binary");
+        assert!(
+            out.status.success(),
+            "opt features binary failed at {opt:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

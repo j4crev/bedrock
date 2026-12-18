@@ -158,6 +158,7 @@ fn inline_tail_calls_and_eliminate_self_tail_calls(module: &mut Module) {
                     func.blocks[bi].term = new_term;
                     func.blocks[bi].term_loc =
                         callee.blocks[0].term_loc.clone().or(caller_term_loc);
+                    func.blocks[bi].loop_hint = callee.blocks[0].loop_hint;
                 }
             }
         }

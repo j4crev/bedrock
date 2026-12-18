@@ -86,7 +86,7 @@ pub use bedrock_backend as backend;
 pub use bedrock_ir as ir;
 pub use bedrock_opt as opt;
 
-pub use bedrock_backend::{LtoMode, OptLevel, TargetSpec};
+pub use bedrock_backend::{LtoMode, OptLevel, PgoMode, TargetSpec};
 pub use c_abi::{
     classify_param, classify_return, declare_c_extern, declare_c_variadic_extern, define_c_fn,
     emit_c_call, emit_c_call_indirect, emit_c_call_variadic, emit_c_ret, lower_c_signature,
@@ -100,9 +100,9 @@ pub use driver::{
     compile_and_link, compile_and_run_captured, compile_and_run_inherit, compile_modules_and_link,
     compile_modules_and_run_captured, compile_modules_and_run_inherit, compile_modules_with_stats,
     compile_to_object, emit_ir_text, emit_llvm_text, emit_llvm_text_with_config,
-    emit_opt_pass_dump, parse_error_to_diagnostic, prepare_module, verify_error_to_diagnostic,
-    verify_error_to_diagnostic_with_spans, BuildConfig, BuildStats, DriverError, LinkerKind,
-    OutputKind,
+    emit_opt_pass_dump, merge_pgo_profiles, parse_error_to_diagnostic, prepare_module,
+    verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans, BuildConfig, BuildStats,
+    DriverError, LinkerKind, OutputKind,
 };
 pub use layout::{
     ArrayLayout, EnumLayout, FieldLayout, LayoutEngine, LayoutError, LayoutInfo, LayoutType,

@@ -4,9 +4,10 @@ use thiserror::Error;
 use crate::ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
     DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
-    ExternFn, ExternId, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, FuncId, Function,
-    HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, MemAttrs, MemOrder, Module, OverflowOp,
-    ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem, Term, Type, ValueId,
+    ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
+    FuncId, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs,
+    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc,
+    StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -114,9 +115,10 @@ fn suggest_closest<'a>(
 }
 
 const KNOWN_TYPES: &[&str] = &[
-    "void", "bool", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "ptr",
-    "v16u8", "v32u8", "v64u8", "v8i16", "v8u16", "v4i32", "v8i32", "v16i32", "v2i64", "v4f32",
-    "v8f32", "v16f32", "v2f64", "v4f64", "soa", "stream", "region",
+    "void", "bool", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "f32",
+    "f64", "ptr", "v16u8", "v32u8", "v64u8", "v8i16", "v8u16", "v4i32", "v8i32", "v16i32", "v2i64",
+    "v4i64", "v4f32", "v8f32", "v16f32", "v2f64", "v4f64", "nxv16u8", "nxv8i16", "nxv8u16",
+    "nxv4i32", "nxv2i64", "nxv4f32", "nxv2f64", "soa", "stream", "region",
 ];
 
 const KNOWN_OPCODES: &[&str] = &[
@@ -253,6 +255,7 @@ enum TokKind {
     FatArrow,
     Plus,
     Minus,
+    DotDot,
     Ellipsis,
     Eof,
 }
@@ -282,6 +285,7 @@ impl TokKind {
             TokKind::FatArrow => "`=>`".to_string(),
             TokKind::Plus => "`+`".to_string(),
             TokKind::Minus => "`-`".to_string(),
+            TokKind::DotDot => "`..`".to_string(),
             TokKind::Ellipsis => "`...`".to_string(),
             TokKind::Eof => "end of file".to_string(),
         }
@@ -464,6 +468,16 @@ fn lex_recovering(src: &str) -> (Vec<Token>, Vec<ParseError>) {
                 });
                 i += 3;
                 col += 3;
+            }
+            b'.' if i + 1 < bytes.len() && bytes[i + 1] == b'.' => {
+                tokens.push(Token {
+                    kind: TokKind::DotDot,
+                    line,
+                    col,
+                    len: 2,
+                });
+                i += 2;
+                col += 2;
             }
             b'+' => {
                 tokens.push(Token {
@@ -783,7 +797,7 @@ fn lex_recovering(src: &str) -> (Vec<Token>, Vec<ParseError>) {
                     col += 1;
                 }
                 let mut is_float = false;
-                if i < bytes.len() && bytes[i] == b'.' {
+                if i < bytes.len() && bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'.') {
                     is_float = true;
                     i += 1;
                     col += 1;
@@ -975,6 +989,7 @@ pub fn parse_module_recovering(src: &str) -> (Module, ParseSpans, Vec<ParseError
         soa_names: HashMap::new(),
         data_names: HashMap::new(),
         debug_type_names: HashMap::new(),
+        tbaa_type_names: HashMap::new(),
         errors: Vec::new(),
     };
     let (module, spans) = parser.parse_module_recovering(&src_lines);
@@ -1030,6 +1045,7 @@ struct ParsedFuncRaw {
     params: Vec<(String, Type)>,
     param_attrs: Vec<Option<ParamAttr>>,
     rets: Vec<Type>,
+    attrs: FnAttrs,
     debug_vars: Vec<RawDebugVar>,
     blocks: Vec<RawBlock>,
     loc: TextLoc,
@@ -1043,6 +1059,7 @@ struct RawBlock {
     insts: Vec<(RawInst, Option<SourceLoc>, TextLoc)>,
     term: RawTerm,
     term_loc: Option<SourceLoc>,
+    loop_hint: Option<LoopHint>,
     term_span: TextLoc,
 }
 
@@ -1082,6 +1099,7 @@ enum RawInst {
         dst: String,
         op: FloatUnaryOp,
         val: String,
+        fmf: FastMathFlags,
         line: usize,
         col: usize,
     },
@@ -1090,7 +1108,7 @@ enum RawInst {
         op: FloatBinOp,
         lhs: String,
         rhs: String,
-        fast: bool,
+        fmf: FastMathFlags,
         line: usize,
         col: usize,
     },
@@ -1099,14 +1117,14 @@ enum RawInst {
         a: String,
         b: String,
         c: String,
-        fast: bool,
+        fmf: FastMathFlags,
         line: usize,
         col: usize,
     },
     VReduceAdd {
         dst: String,
         val: String,
-        fast: bool,
+        fmf: FastMathFlags,
         line: usize,
         col: usize,
     },
@@ -1124,6 +1142,29 @@ enum RawInst {
         line: usize,
         col: usize,
     },
+    Assume {
+        cond: String,
+        line: usize,
+        col: usize,
+    },
+    VScale {
+        dst: String,
+        ty: Type,
+        line: usize,
+        col: usize,
+    },
+    InlineAsm {
+        dsts: Vec<String>,
+        template: String,
+        constraints: String,
+        args: Vec<String>,
+        ret_tys: Vec<Type>,
+        side_effects: bool,
+        align_stack: bool,
+        intel_dialect: bool,
+        line: usize,
+        col: usize,
+    },
     Icmp {
         dst: String,
         op: IcmpOp,
@@ -1137,6 +1178,7 @@ enum RawInst {
         op: FcmpOp,
         lhs: String,
         rhs: String,
+        fmf: FastMathFlags,
         line: usize,
         col: usize,
     },
@@ -1631,14 +1673,16 @@ impl RawInst {
             | RawInst::StreamCountEq { dst, .. }
             | RawInst::StreamFindEq { dst, .. }
             | RawInst::RegionEnter { dst, .. }
-            | RawInst::RegionAlloc { dst, .. } => vec![dst.as_str()],
+            | RawInst::RegionAlloc { dst, .. }
+            | RawInst::VScale { dst, .. } => vec![dst.as_str()],
             RawInst::IntOverflow { dsts, .. } | RawInst::AtomicCmpxchg { dsts, .. } => {
                 vec![dsts[0].as_str(), dsts[1].as_str()]
             }
-            RawInst::Call { dsts, .. } | RawInst::CallIndirect { dsts, .. } => {
-                dsts.iter().map(String::as_str).collect()
-            }
+            RawInst::Call { dsts, .. }
+            | RawInst::CallIndirect { dsts, .. }
+            | RawInst::InlineAsm { dsts, .. } => dsts.iter().map(String::as_str).collect(),
             RawInst::TrapIf { .. }
+            | RawInst::Assume { .. }
             | RawInst::Store { .. }
             | RawInst::Memcpy { .. }
             | RawInst::Memmove { .. }
@@ -1658,6 +1702,7 @@ struct Parser {
     soa_names: HashMap<String, SoaId>,
     data_names: HashMap<String, DataId>,
     debug_type_names: HashMap<String, DebugTypeId>,
+    tbaa_type_names: HashMap<String, TbaaTypeId>,
     errors: Vec<ParseError>,
 }
 
@@ -1698,7 +1743,15 @@ impl Parser {
             TokKind::Ident(s)
                 if matches!(
                     s.as_str(),
-                    "data" | "soa" | "dbg_type" | "extern" | "export" | "linkonce" | "tail" | "fn"
+                    "data"
+                        | "soa"
+                        | "dbg_type"
+                        | "tbaa"
+                        | "extern"
+                        | "export"
+                        | "linkonce"
+                        | "tail"
+                        | "fn"
                 )
         )
     }
@@ -2155,6 +2208,13 @@ impl Parser {
             "v16f32" => Ok(Type::V16F32),
             "v2f64" => Ok(Type::V2F64),
             "v4f64" => Ok(Type::V4F64),
+            "nxv16u8" => Ok(Type::NxV16U8),
+            "nxv8i16" => Ok(Type::NxV8I16),
+            "nxv8u16" => Ok(Type::NxV8U16),
+            "nxv4i32" => Ok(Type::NxV4I32),
+            "nxv2i64" => Ok(Type::NxV2I64),
+            "nxv4f32" => Ok(Type::NxV4F32),
+            "nxv2f64" => Ok(Type::NxV2F64),
             "soa" => {
                 self.expect(&TokKind::LAngle)?;
                 let (sname, sl, sc) = self.expect_global()?;
@@ -2241,12 +2301,198 @@ impl Parser {
         }
     }
 
-    fn parse_opt_fast(&mut self) -> bool {
-        if matches!(&self.peek().kind, TokKind::Ident(s) if s == "fast") {
-            self.bump();
-            true
+    fn parse_opt_fmf(&mut self) -> FastMathFlags {
+        let mut fmf = FastMathFlags::NONE;
+        loop {
+            match &self.peek().kind {
+                TokKind::Ident(s) => match s.as_str() {
+                    "fast" => {
+                        self.bump();
+                        fmf = FastMathFlags::FAST;
+                    }
+                    "nnan" => {
+                        self.bump();
+                        fmf.nnan = true;
+                    }
+                    "ninf" => {
+                        self.bump();
+                        fmf.ninf = true;
+                    }
+                    "nsz" => {
+                        self.bump();
+                        fmf.nsz = true;
+                    }
+                    "arcp" => {
+                        self.bump();
+                        fmf.arcp = true;
+                    }
+                    "contract" => {
+                        self.bump();
+                        fmf.contract = true;
+                    }
+                    "afn" => {
+                        self.bump();
+                        fmf.afn = true;
+                    }
+                    "reassoc" => {
+                        self.bump();
+                        fmf.reassoc = true;
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        fmf
+    }
+
+    fn expect_i128_lit(&mut self) -> Result<i128, ParseError> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::Int(v) => Ok(v),
+            TokKind::UInt(u) => Ok(u as i128),
+            other => Err(ParseError::new(
+                tok.line,
+                tok.col,
+                format!("expected integer literal, got {}", other.describe()),
+            )),
+        }
+    }
+
+    fn parse_opt_fn_attrs(&mut self) -> Result<FnAttrs, ParseError> {
+        let mut attrs = FnAttrs::new();
+        if self.peek().kind != TokKind::LBracket {
+            return Ok(attrs);
+        }
+        self.bump();
+        if self.peek().kind != TokKind::RBracket {
+            loop {
+                let (key, l, c) = self.expect_ident()?;
+                match key.as_str() {
+                    "pure" => attrs.memory = MemoryEffect::None,
+                    "readonly" => attrs.memory = MemoryEffect::Read,
+                    "argmem_read" => attrs.memory = MemoryEffect::ArgMemRead,
+                    "argmem_readwrite" => attrs.memory = MemoryEffect::ArgMemReadWrite,
+                    "willreturn" => attrs.willreturn = true,
+                    "speculatable" => attrs.speculatable = true,
+                    "noundef" => attrs.ret_noundef = true,
+                    other => {
+                        return Err(ParseError::new(
+                            l,
+                            c,
+                            format!("unknown function attribute `{other}`"),
+                        )
+                        .with_hint(
+                            "valid function attributes are `pure`, `readonly`, `argmem_read`, `argmem_readwrite`, `willreturn`, `speculatable`, and `noundef`",
+                        ));
+                    }
+                }
+                if self.peek().kind == TokKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokKind::RBracket)?;
+        Ok(attrs)
+    }
+
+    fn parse_opt_loop_hint(&mut self) -> Result<Option<LoopHint>, ParseError> {
+        if self.peek().kind != TokKind::LBracket {
+            return Ok(None);
+        }
+        self.bump();
+        let (kw, l, c) = self.expect_ident()?;
+        if kw != "loop" {
+            return Err(ParseError::new(
+                l,
+                c,
+                format!("expected `loop(...)` attribute on branch, got `{kw}`"),
+            )
+            .with_hint(
+                "syntax: `[loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]`",
+            ));
+        }
+        self.expect(&TokKind::LParen)?;
+        let mut hint = LoopHint::new();
+        if self.peek().kind != TokKind::RParen {
+            loop {
+                let (key, kl, kc) = self.expect_ident()?;
+                match key.as_str() {
+                    "vectorize" => {
+                        if self.peek().kind == TokKind::Eq {
+                            self.bump();
+                            let (val, vl, vc) = self.expect_ident()?;
+                            match val.as_str() {
+                                "true" => hint.vectorize = Some(true),
+                                "false" => hint.vectorize = Some(false),
+                                other => {
+                                    return Err(ParseError::new(
+                                        vl,
+                                        vc,
+                                        format!("expected `true` or `false` for `vectorize`, got `{other}`"),
+                                    ));
+                                }
+                            }
+                        } else {
+                            hint.vectorize = Some(true);
+                        }
+                    }
+                    "vectorize_width" => {
+                        self.expect(&TokKind::Eq)?;
+                        let w = self.expect_u32("loop vectorize_width")?;
+                        hint.vectorize_width = Some(w);
+                    }
+                    "interleave" => {
+                        self.expect(&TokKind::Eq)?;
+                        let ic = self.expect_u32("loop interleave count")?;
+                        hint.interleave_count = Some(ic);
+                    }
+                    "unroll" => {
+                        self.expect(&TokKind::Eq)?;
+                        match &self.peek().kind {
+                            TokKind::Ident(s) if s == "disable" => {
+                                self.bump();
+                                hint.unroll = Some(UnrollHint::Disable);
+                            }
+                            TokKind::Ident(s) if s == "full" => {
+                                self.bump();
+                                hint.unroll = Some(UnrollHint::Full);
+                            }
+                            _ => {
+                                let n = self.expect_u32("loop unroll count")?;
+                                hint.unroll = Some(UnrollHint::Count(n));
+                            }
+                        }
+                    }
+                    "parallel" => {
+                        hint.parallel = true;
+                    }
+                    other => {
+                        return Err(ParseError::new(
+                            kl,
+                            kc,
+                            format!("unknown loop hint `{other}`"),
+                        )
+                        .with_hint(
+                            "valid loop hints are `vectorize[=true|false]`, `vectorize_width=N`, `interleave=N`, `unroll=disable|full|N`, and `parallel`",
+                        ));
+                    }
+                }
+                if self.peek().kind == TokKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokKind::RParen)?;
+        self.expect(&TokKind::RBracket)?;
+        if hint.is_empty() {
+            Ok(None)
         } else {
-            false
+            Ok(Some(hint))
         }
     }
 
@@ -2274,6 +2520,7 @@ impl Parser {
                     }
                     "readonly" => attrs.readonly = true,
                     "volatile" => attrs.volatile = true,
+                    "nonnull" => attrs.nonnull = true,
                     "align" => {
                         self.expect(&TokKind::Eq)?;
                         let v = self.expect_int()?;
@@ -2286,13 +2533,31 @@ impl Parser {
                         }
                         attrs.align = Some(v as u32);
                     }
+                    "range" => {
+                        self.expect(&TokKind::Eq)?;
+                        let lo = self.expect_i128_lit()?;
+                        self.expect(&TokKind::DotDot)?;
+                        let hi = self.expect_i128_lit()?;
+                        attrs.range = Some((lo, hi));
+                    }
+                    "tbaa" => {
+                        self.expect(&TokKind::Eq)?;
+                        let (tname, tl, tc) = self.expect_global()?;
+                        let &tid = self.tbaa_type_names.get(&tname).ok_or_else(|| {
+                            ParseError::new(tl, tc, format!("unknown tbaa type `@{tname}`"))
+                                .with_hint(
+                                "declare `tbaa @Name` at module top-level before referencing it",
+                            )
+                        })?;
+                        attrs.tbaa = Some(tid);
+                    }
                     other => {
                         return Err(ParseError::new(
                             l,
                             c,
                             format!("unknown memory attribute `{other}`"),
                         )
-                        .with_hint("valid memory attributes are `region=N`, `readonly`, `volatile`, and `align=N`"));
+                        .with_hint("valid memory attributes are `region=N`, `readonly`, `volatile`, `align=N`, `nonnull`, `range=LO..HI`, and `tbaa=@Type`"));
                     }
                 }
                 if self.peek().kind == TokKind::Comma {
@@ -2339,10 +2604,14 @@ impl Parser {
         let is_byval = matches!(&self.peek().kind, TokKind::Ident(s) if s == "byval");
         let is_sret = matches!(&self.peek().kind, TokKind::Ident(s) if s == "sret");
         let is_noalias = matches!(&self.peek().kind, TokKind::Ident(s) if s == "noalias");
-        if !is_byval && !is_sret && !is_noalias {
+        let is_noundef = matches!(&self.peek().kind, TokKind::Ident(s) if s == "noundef");
+        if !is_byval && !is_sret && !is_noalias && !is_noundef {
             return Ok(None);
         }
         self.bump();
+        if is_noundef {
+            return Ok(Some(ParamAttr::NoUndef));
+        }
         if is_noalias {
             let mut readonly = false;
             let mut nonnull = false;
@@ -2754,11 +3023,38 @@ impl Parser {
         Ok(())
     }
 
+    fn parse_tbaa_decl(&mut self, tbaa_types: &mut Vec<TbaaTypeDecl>) -> Result<(), ParseError> {
+        let (name, nl, nc) = self.expect_global()?;
+        let parent = if self.peek().kind == TokKind::Colon {
+            self.bump();
+            let (pname, pl, pc) = self.expect_global()?;
+            let &pid = self.tbaa_type_names.get(&pname).ok_or_else(|| {
+                ParseError::new(pl, pc, format!("unknown parent tbaa type `@{pname}`"))
+                    .with_hint("declare parent `tbaa @Parent` before child `tbaa @Child : @Parent`")
+            })?;
+            Some(pid)
+        } else {
+            None
+        };
+        let id = TbaaTypeId(tbaa_types.len() as u32);
+        let name_len = name.chars().count() + 1;
+        if self.tbaa_type_names.insert(name.clone(), id).is_some() {
+            self.errors.push(
+                ParseError::new(nl, nc, format!("duplicate tbaa type `@{name}`"))
+                    .with_len(name_len),
+            );
+        } else {
+            tbaa_types.push(TbaaTypeDecl { name, parent });
+        }
+        Ok(())
+    }
+
     fn parse_top_level_item(
         &mut self,
         raw_data: &mut Vec<ParsedDataRaw>,
         soas: &mut Vec<SoaSchema>,
         debug_types: &mut Vec<DebugTypeDecl>,
+        tbaa_types: &mut Vec<TbaaTypeDecl>,
         externs: &mut Vec<ExternFn>,
         raw_funcs: &mut Vec<ParsedFuncRaw>,
         spans: &mut ParseSpans,
@@ -2770,6 +3066,9 @@ impl Parser {
             }
             "dbg_type" => {
                 self.parse_debug_type_decl(debug_types)?;
+            }
+            "tbaa" => {
+                self.parse_tbaa_decl(tbaa_types)?;
             }
             "soa" => {
                 let (name, nl, nc) = self.expect_global()?;
@@ -2852,6 +3151,7 @@ impl Parser {
                 self.expect(&TokKind::RParen)?;
                 self.expect(&TokKind::Arrow)?;
                 let rets = self.parse_ret_types()?;
+                let attrs = self.parse_opt_fn_attrs()?;
                 let param_attrs = if param_attrs.iter().any(|a| a.is_some()) {
                     param_attrs
                 } else {
@@ -2866,6 +3166,7 @@ impl Parser {
                     param_attrs,
                     variadic,
                     rets,
+                    attrs,
                 });
             }
             "export" | "linkonce" => {
@@ -2930,7 +3231,7 @@ impl Parser {
                     line,
                     col,
                     format!(
-                        "expected `data`, `soa`, `dbg_type`, `extern`, `export`, `linkonce`, `tail`, or `fn`, got `{other}`"
+                        "expected `data`, `soa`, `dbg_type`, `tbaa`, `extern`, `export`, `linkonce`, `tail`, or `fn`, got `{other}`"
                     ),
                 )
                 .with_len(other.chars().count()));
@@ -2943,6 +3244,7 @@ impl Parser {
         let mut raw_data = Vec::new();
         let mut soas = Vec::new();
         let mut debug_types = Vec::new();
+        let mut tbaa_types = Vec::new();
         let mut externs = Vec::new();
         let mut raw_funcs = Vec::new();
         let mut spans = ParseSpans::default();
@@ -2953,6 +3255,7 @@ impl Parser {
                 &mut raw_data,
                 &mut soas,
                 &mut debug_types,
+                &mut tbaa_types,
                 &mut externs,
                 &mut raw_funcs,
                 &mut spans,
@@ -3177,6 +3480,7 @@ impl Parser {
                 data,
                 soas,
                 debug_types,
+                tbaa_types,
                 externs,
                 functions,
             },
@@ -3216,6 +3520,7 @@ impl Parser {
         self.expect(&TokKind::RParen)?;
         self.expect(&TokKind::Arrow)?;
         let rets = self.parse_ret_types()?;
+        let attrs = self.parse_opt_fn_attrs()?;
         let source_loc = self.parse_opt_loc()?;
         self.expect(&TokKind::LBrace)?;
 
@@ -3295,9 +3600,64 @@ impl Parser {
             params,
             param_attrs,
             rets,
+            attrs,
             debug_vars,
             blocks,
             loc,
+        })
+    }
+
+    fn parse_inline_asm(
+        &mut self,
+        dsts: Vec<String>,
+        line: usize,
+        col: usize,
+    ) -> Result<RawInst, ParseError> {
+        let mut side_effects = false;
+        let mut align_stack = false;
+        let mut intel_dialect = false;
+        loop {
+            match &self.peek().kind {
+                TokKind::Ident(s) if s == "sideeffect" => {
+                    self.bump();
+                    side_effects = true;
+                }
+                TokKind::Ident(s) if s == "alignstack" => {
+                    self.bump();
+                    align_stack = true;
+                }
+                TokKind::Ident(s) if s == "inteldialect" => {
+                    self.bump();
+                    intel_dialect = true;
+                }
+                _ => break,
+            }
+        }
+        let tpl_bytes = self.expect_str()?;
+        let template = String::from_utf8(tpl_bytes)
+            .map_err(|_| self.err("invalid UTF-8 in inline asm template"))?;
+        self.expect(&TokKind::Comma)?;
+        let cons_bytes = self.expect_str()?;
+        let constraints = String::from_utf8(cons_bytes)
+            .map_err(|_| self.err("invalid UTF-8 in inline asm constraints"))?;
+        let args = self.parse_arg_list()?;
+        let ret_tys = if self.peek().kind == TokKind::Arrow {
+            self.bump();
+            self.parse_ret_types()?
+        } else {
+            Vec::new()
+        };
+        Ok(RawInst::InlineAsm {
+            dsts,
+            template,
+            constraints,
+            args,
+            ret_tys,
+            side_effects,
+            align_stack,
+            intel_dialect,
+            line,
+            col,
         })
     }
 
@@ -3305,7 +3665,7 @@ impl Parser {
         &mut self,
         block_name: &str,
         insts: &mut Vec<(RawInst, Option<SourceLoc>, TextLoc)>,
-    ) -> Result<Option<(RawTerm, Option<SourceLoc>, TextLoc)>, ParseError> {
+    ) -> Result<Option<(RawTerm, Option<SourceLoc>, Option<LoopHint>, TextLoc)>, ParseError> {
         match self.peek().kind.clone() {
             TokKind::Local(first_dst) => {
                 let tok = self.bump();
@@ -3549,6 +3909,30 @@ impl Parser {
                     ));
                     Ok(None)
                 }
+                "assume" => {
+                    let tok = self.bump();
+                    let (cond, _, _) = self.expect_local()?;
+                    let span = self.span_from(tok.line, tok.col);
+                    let loc = self.parse_opt_loc()?;
+                    insts.push((
+                        RawInst::Assume {
+                            cond,
+                            line: tok.line,
+                            col: tok.col,
+                        },
+                        loc,
+                        span,
+                    ));
+                    Ok(None)
+                }
+                "asm" => {
+                    let tok = self.bump();
+                    let raw_inst = self.parse_inline_asm(Vec::new(), tok.line, tok.col)?;
+                    let span = self.span_from(tok.line, tok.col);
+                    let loc = self.parse_opt_loc()?;
+                    insts.push((raw_inst, loc, span));
+                    Ok(None)
+                }
                 "trap" => {
                     let tok = self.bump();
                     let msg_bytes = self.expect_str()?;
@@ -3556,20 +3940,29 @@ impl Parser {
                         .map_err(|_| self.err("invalid UTF-8 in trap message"))?;
                     let span = self.span_from(tok.line, tok.col);
                     let loc = self.parse_opt_loc()?;
-                    Ok(Some((RawTerm::Trap { message, loc: loc.clone() }, loc, span)))
+                    Ok(Some((
+                        RawTerm::Trap {
+                            message,
+                            loc: loc.clone(),
+                        },
+                        loc,
+                        None,
+                        span,
+                    )))
                 }
                 "unreachable" => {
                     let tok = self.bump();
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
-                    Ok(Some((RawTerm::Unreachable, term_loc, span)))
+                    Ok(Some((RawTerm::Unreachable, term_loc, None, span)))
                 }
                 "br" => {
                     let tok = self.bump();
                     let target = self.parse_raw_target()?;
+                    let loop_hint = self.parse_opt_loop_hint()?;
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
-                    Ok(Some((RawTerm::Br(target), term_loc, span)))
+                    Ok(Some((RawTerm::Br(target), term_loc, loop_hint, span)))
                 }
                 "br_if" => {
                     let tok = self.bump();
@@ -3578,6 +3971,7 @@ impl Parser {
                     let then_target = self.parse_raw_target()?;
                     self.expect(&TokKind::Comma)?;
                     let else_target = self.parse_raw_target()?;
+                    let loop_hint = self.parse_opt_loop_hint()?;
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
                     Ok(Some((
@@ -3589,6 +3983,7 @@ impl Parser {
                             col: tok.col,
                         },
                         term_loc,
+                        loop_hint,
                         span,
                     )))
                 }
@@ -3638,6 +4033,7 @@ impl Parser {
                             col: tok.col,
                         },
                         term_loc,
+                        None,
                         span,
                     )))
                 }
@@ -3656,6 +4052,7 @@ impl Parser {
                     Ok(Some((
                         RawTerm::Ret { vals, line: tok.line, col: tok.col },
                         term_loc,
+                        None,
                         span,
                     )))
                 }
@@ -3668,6 +4065,7 @@ impl Parser {
                     Ok(Some((
                         RawTerm::TailCall { callee, args, line: tok.line, col: tok.col },
                         term_loc,
+                        None,
                         span,
                     )))
                 }
@@ -3703,6 +4101,7 @@ impl Parser {
                             col: tok.col,
                         },
                         term_loc,
+                        None,
                         span,
                     )))
                 }
@@ -3781,12 +4180,13 @@ impl Parser {
                     insts,
                     term: RawTerm::Recovered,
                     term_loc: None,
+                    loop_hint: None,
                     term_span: TextLoc::new(line, col),
                 });
             }
             let step_line = self.peek().line;
             match self.parse_block_step(&name, &mut insts) {
-                Ok(Some((term, term_loc, term_span))) => {
+                Ok(Some((term, term_loc, loop_hint, term_span))) => {
                     return Ok(RawBlock {
                         name,
                         line,
@@ -3795,6 +4195,7 @@ impl Parser {
                         insts,
                         term,
                         term_loc,
+                        loop_hint,
                         term_span,
                     });
                 }
@@ -3873,6 +4274,9 @@ impl Parser {
         }
         if op == "call_indirect" {
             return self.parse_call_indirect(dsts, line, col);
+        }
+        if op == "asm" {
+            return self.parse_inline_asm(dsts, line, col);
         }
         if op == "atomic_cmpxchg" {
             if dsts.len() != 2 {
@@ -3991,11 +4395,13 @@ impl Parser {
                     "fsqrt" => FloatUnaryOp::Fsqrt,
                     _ => unreachable!(),
                 };
+                let fmf = self.parse_opt_fmf();
                 let (val, _, _) = self.expect_local()?;
                 Ok(RawInst::FloatUnary {
                     dst,
                     op: uop,
                     val,
+                    fmf,
                     line,
                     col,
                 })
@@ -4010,7 +4416,7 @@ impl Parser {
                     "fmax" => FloatBinOp::Fmax,
                     _ => unreachable!(),
                 };
-                let fast = self.parse_opt_fast();
+                let fmf = self.parse_opt_fmf();
                 let (lhs, _, _) = self.expect_local()?;
                 self.expect(&TokKind::Comma)?;
                 let (rhs, _, _) = self.expect_local()?;
@@ -4019,13 +4425,13 @@ impl Parser {
                     op: fop,
                     lhs,
                     rhs,
-                    fast,
+                    fmf,
                     line,
                     col,
                 })
             }
             "fma" => {
-                let fast = self.parse_opt_fast();
+                let fmf = self.parse_opt_fmf();
                 let (a, _, _) = self.expect_local()?;
                 self.expect(&TokKind::Comma)?;
                 let (b, _, _) = self.expect_local()?;
@@ -4036,21 +4442,25 @@ impl Parser {
                     a,
                     b,
                     c,
-                    fast,
+                    fmf,
                     line,
                     col,
                 })
             }
             "vreduce_add" => {
-                let fast = self.parse_opt_fast();
+                let fmf = self.parse_opt_fmf();
                 let (val, _, _) = self.expect_local()?;
                 Ok(RawInst::VReduceAdd {
                     dst,
                     val,
-                    fast,
+                    fmf,
                     line,
                     col,
                 })
+            }
+            "vscale" => {
+                let ty = self.parse_type()?;
+                Ok(RawInst::VScale { dst, ty, line, col })
             }
             "f16_to_f32" | "f32_to_f16" | "bf16_to_f32" | "f32_to_bf16" => {
                 let hop = match op.as_str() {
@@ -4111,6 +4521,7 @@ impl Parser {
                 })
             }
             "fcmp" => {
+                let fmf = self.parse_opt_fmf();
                 let (pred, pl, pc) = self.expect_ident()?;
                 let cmp = match pred.as_str() {
                     "eq" => FcmpOp::Eq,
@@ -4142,6 +4553,7 @@ impl Parser {
                     op: cmp,
                     lhs,
                     rhs,
+                    fmf,
                     line,
                     col,
                 })
@@ -4920,6 +5332,7 @@ fn lower_raw_func_recovering(
     func.is_tail = raw.is_tail;
     func.source_loc = raw.source_loc;
     func.param_attrs = raw.param_attrs;
+    func.attrs = raw.attrs;
     let mut vals: HashMap<String, ValueId> = HashMap::new();
     let mut poisoned_vals: HashSet<String> = HashSet::new();
     let mut block_map: HashMap<String, BlockId> = HashMap::new();
@@ -5079,6 +5492,7 @@ fn lower_raw_func_recovering(
             inst_locs: Vec::new(),
             term: Term::Unterminated,
             term_loc: b.term_loc,
+            loop_hint: b.loop_hint,
         };
         spans.terms.insert((fid, bid), b.term_span);
         for (ri, inst_loc, inst_span) in b.insts {
@@ -5162,6 +5576,7 @@ fn lower_raw_func_recovering(
                         dst,
                         op,
                         val,
+                        fmf,
                         line,
                         col,
                     } => {
@@ -5172,6 +5587,7 @@ fn lower_raw_func_recovering(
                             dst: id,
                             op,
                             val: val_id,
+                            fmf,
                         });
                     }
                     RawInst::FloatBin {
@@ -5179,7 +5595,7 @@ fn lower_raw_func_recovering(
                         op,
                         lhs,
                         rhs,
-                        fast,
+                        fmf,
                         line,
                         col,
                     } => {
@@ -5192,7 +5608,7 @@ fn lower_raw_func_recovering(
                             op,
                             lhs: lhs_id,
                             rhs: rhs_id,
-                            fast,
+                            fmf,
                         });
                     }
                     RawInst::Fma {
@@ -5200,7 +5616,7 @@ fn lower_raw_func_recovering(
                         a,
                         b,
                         c,
-                        fast,
+                        fmf,
                         line,
                         col,
                     } => {
@@ -5214,13 +5630,13 @@ fn lower_raw_func_recovering(
                             a: a_id,
                             b: b_id,
                             c: c_id,
-                            fast,
+                            fmf,
                         });
                     }
                     RawInst::VReduceAdd {
                         dst,
                         val,
-                        fast,
+                        fmf,
                         line,
                         col,
                     } => {
@@ -5233,7 +5649,7 @@ fn lower_raw_func_recovering(
                         insts.push(Inst::VReduceAdd {
                             dst: id,
                             val: val_id,
-                            fast,
+                            fmf,
                         });
                     }
                     RawInst::HalfConvert {
@@ -5274,6 +5690,56 @@ fn lower_raw_func_recovering(
                             loc,
                         });
                     }
+                    RawInst::Assume { cond, line, col } => {
+                        let cond_id = resolve_val(&vals, &cond, line, col)?;
+                        insts.push(Inst::Assume { cond: cond_id });
+                    }
+                    RawInst::VScale { dst, ty, line, col } => {
+                        let id = define_val(&mut func, &mut vals, dst, ty, line, col)?;
+                        insts.push(Inst::VScale { dst: id, ty });
+                    }
+                    RawInst::InlineAsm {
+                        dsts,
+                        template,
+                        constraints,
+                        args,
+                        ret_tys,
+                        side_effects,
+                        align_stack,
+                        intel_dialect,
+                        line,
+                        col,
+                    } => {
+                        let mut arg_ids = Vec::with_capacity(args.len());
+                        for a in args {
+                            arg_ids.push(resolve_val(&vals, &a, line, col)?);
+                        }
+                        if dsts.len() != ret_tys.len() {
+                            return Err(ResolveErr::Err(ParseError::new(
+                                line,
+                                col,
+                                format!(
+                                    "`asm` returns {} values, but {} bindings were provided",
+                                    ret_tys.len(),
+                                    dsts.len()
+                                ),
+                            )));
+                        }
+                        let mut dst_ids = Vec::with_capacity(dsts.len());
+                        for (d, &rt) in dsts.into_iter().zip(ret_tys.iter()) {
+                            dst_ids.push(define_val(&mut func, &mut vals, d, rt, line, col)?);
+                        }
+                        insts.push(Inst::InlineAsm {
+                            dsts: dst_ids,
+                            template,
+                            constraints,
+                            args: arg_ids,
+                            ret_tys,
+                            side_effects,
+                            align_stack,
+                            intel_dialect,
+                        });
+                    }
                     RawInst::Icmp {
                         dst,
                         op,
@@ -5299,6 +5765,7 @@ fn lower_raw_func_recovering(
                         op,
                         lhs,
                         rhs,
+                        fmf,
                         line,
                         col,
                     } => {
@@ -5312,6 +5779,7 @@ fn lower_raw_func_recovering(
                             op,
                             lhs: lhs_id,
                             rhs: rhs_id,
+                            fmf,
                         });
                     }
                     RawInst::Select {

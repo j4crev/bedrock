@@ -584,6 +584,11 @@ fn is_side_effecting(inst: &Inst) -> bool {
             | Inst::Load { .. }
             | Inst::StackAlloc { .. }
             | Inst::TrapIf { .. }
+            | Inst::Assume { .. }
+            | Inst::InlineAsm {
+                side_effects: true,
+                ..
+            }
             | Inst::SoaAlloc { .. }
             | Inst::SoaFree { .. }
             | Inst::SoaStore { .. }
@@ -1220,6 +1225,77 @@ export fn @loop_1based(%arr: ptr, %m: i64) -> i64 {
         assert!(
             !ir.contains("loop_oob_should_vanish"),
             "1-based loop check across bitcast u64 with m < 1023 must be eliminated:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn opt_preserves_assume_sideeffect_asm_tbaa_fn_attrs_and_loop_hints() {
+        let src = r#"
+tbaa @root
+tbaa @f64 : @root
+
+export fn @annotated_loop(%p: ptr noalias(nonnull), %n: u64 noundef) -> f64 [argmem_readwrite, willreturn] {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %scratch = region_alloc %r, %sz, align 8
+    %z = iconst u64 0
+    %pos = icmp ugt %n, %z
+    assume %pos
+    asm sideeffect "", "~{memory}" ()
+    %dead_pure_asm = asm "nop", "=r,r" (%n) -> u64
+    %init = fconst f64 0.0
+    store f64 %scratch, %init [align=8, tbaa=@f64]
+    %one = iconst u64 1
+    br hdr(%z, %init)
+
+  hdr(%i: u64, %acc: f64):
+    %cond = icmp ult %i, %n
+    br_if %cond, body(), done(%acc)
+
+  body:
+    %c8 = iconst u64 8
+    %off = mul nuw %i, %c8
+    %ep = ptr_add inbounds %p, %off
+    %v = load f64 %ep [align=8, tbaa=@f64]
+    %acc2 = fadd reassoc contract %acc, %v
+    store f64 %ep, %acc2 [align=8, tbaa=@f64]
+    %i2 = add nuw %i, %one
+    br hdr(%i2, %acc2) [loop(vectorize, vectorize_width=4, parallel)]
+
+  done(%res: f64):
+    region_exit %r
+    ret %res
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module(&mut m, &OptConfig::default());
+        verify_module(&m).unwrap();
+
+        let ir = format_module(&m);
+        assert!(ir.contains("tbaa @f64 : @root"), "{ir}");
+        assert!(ir.contains("[argmem_readwrite, willreturn]"), "{ir}");
+        assert!(ir.contains("assume %"), "DCE must keep assume:\n{ir}");
+        assert!(
+            ir.contains("asm sideeffect \"\", \"~{memory}\""),
+            "DCE must keep sideeffect asm:\n{ir}"
+        );
+        assert!(
+            !ir.contains("dead_pure_asm") && !ir.contains("\"nop\""),
+            "DCE should eliminate unused pure asm:\n{ir}"
+        );
+        assert!(
+            ir.contains("[loop(vectorize, vectorize_width=4, parallel)]"),
+            "region lowering & opt passes must preserve loop_hint:\n{ir}"
+        );
+        assert!(
+            ir.contains("tbaa=@f64"),
+            "opt passes must preserve TBAA MemAttrs:\n{ir}"
+        );
+        assert!(
+            ir.contains("fadd contract reassoc"),
+            "opt passes must preserve granular FastMathFlags:\n{ir}"
         );
     }
 }

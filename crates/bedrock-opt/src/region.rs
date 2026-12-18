@@ -277,6 +277,7 @@ fn lower_region_alloc(
     let alloc_loc = func.blocks[bi].pop_inst().and_then(|(_, l)| l);
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
+    let old_loop_hint = func.blocks[bi].loop_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let fast_id = BlockId(cont_id.0 + 1);
@@ -454,6 +455,7 @@ fn lower_region_alloc(
         inst_locs: after_locs,
         term: old_term,
         term_loc: old_term_loc,
+        loop_hint: old_loop_hint,
     });
 
     // fast_block: store bumped cursor and jump to cont_block(aligned_p)
@@ -472,6 +474,7 @@ fn lower_region_alloc(
             args: vec![aligned_p],
         }),
         term_loc: alloc_loc.clone(),
+        loop_hint: None,
     });
 
     // slow_block: allocate a new linked heap chunk of max(4096, size + 16 + align) bytes.
@@ -649,6 +652,7 @@ fn lower_region_alloc(
             args: vec![res_p],
         }),
         term_loc: alloc_loc,
+        loop_hint: None,
     });
 }
 
@@ -665,6 +669,7 @@ fn lower_region_exit(
     let exit_loc = func.blocks[bi].pop_inst().and_then(|(_, l)| l);
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
+    let old_loop_hint = func.blocks[bi].loop_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let loop_id = BlockId(cont_id.0 + 1);
@@ -711,6 +716,7 @@ fn lower_region_exit(
         inst_locs: after_locs,
         term: old_term,
         term_loc: old_term_loc,
+        loop_hint: old_loop_hint,
     });
 
     let node = func.alloc_value(Type::Ptr, None);
@@ -737,6 +743,7 @@ fn lower_region_exit(
             },
         },
         term_loc: exit_loc.clone(),
+        loop_hint: None,
     });
 
     let prev = func.alloc_value(Type::Ptr, None);
@@ -758,5 +765,6 @@ fn lower_region_exit(
             args: vec![prev],
         }),
         term_loc: exit_loc,
+        loop_hint: None,
     });
 }

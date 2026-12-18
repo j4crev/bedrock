@@ -15,9 +15,10 @@ pub use cfg::CfgInfo;
 pub use ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
     DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
-    ExternFn, ExternId, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, FuncId, Function,
-    HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, MemAttrs, MemOrder, Module, OverflowOp,
-    ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem, Term, Type, ValueId,
+    ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
+    FuncId, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs,
+    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc,
+    StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
 };
 pub use parser::{
     parse_module, parse_module_recovering, parse_module_with_spans, parse_module_with_spans_all,
@@ -1404,5 +1405,281 @@ fn @g(%y: i64) -> i64 {
             b.finish()
         };
         assert!(res.is_err(), "finish() must surface SsaError eagerly");
+    }
+
+    #[test]
+    fn roundtrip_purity_tbaa_loop_hints_fmf_scalable_vectors_and_inline_asm() {
+        let src = r#"
+tbaa @root
+tbaa @int : @root
+tbaa @float : @root
+
+extern fn @ext_pure(i64 noundef) -> i64 [pure, willreturn, speculatable, noundef]
+extern fn @ext_argmem(ptr noalias(readonly, nonnull)) -> u32 [argmem_read, willreturn]
+
+export fn @opt_attrs(%p: ptr noalias(nonnull), %q: ptr noalias(nonnull), %n: u64 noundef, %a: f64 noundef, %b: f64 noundef) -> f64 [argmem_readwrite, willreturn, noundef] {
+  entry:
+    %zero = iconst u64 0
+    %pos = icmp ugt %n, %zero
+    assume %pos
+    %p_loaded = load ptr %p [align=8, nonnull, tbaa=@root]
+    %tag = load u8 %p_loaded [align=1, range=0..4, tbaa=@int]
+    %fa = load f64 %q [align=8, tbaa=@float]
+    %neg = fneg nnan nsz %fa
+    %ab = fabs nnan %neg
+    %sq = fsqrt nnan ninf afn %ab
+    %sum = fadd reassoc contract %sq, %a
+    %prod = fma fast %sum, %b, %a
+    %cmp = fcmp nnan ninf lt %prod, %b
+    assume %cmp
+    asm sideeffect alignstack "", "~{memory}" ()
+    %out = asm "nop", "=r,r" (%n) -> u64
+    %out_a, %out_b = asm sideeffect inteldialect "nop", "=r,=r,r" (%out) -> (u64, u64)
+    %one = iconst u64 1
+    br loop(%zero, %prod)
+
+  loop(%i: u64, %acc: f64):
+    %cond = icmp ult %i, %n
+    br_if %cond, body(), done(%acc) [loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]
+
+  body:
+    %c8 = iconst u64 8
+    %off = mul nuw %i, %c8
+    %ep = ptr_add inbounds %q, %off
+    %v = load f64 %ep [align=8, tbaa=@float]
+    %acc2 = fadd reassoc contract %acc, %v
+    store f64 %ep, %acc2 [align=8, tbaa=@float]
+    %i2 = add nuw %i, %one
+    br loop(%i2, %acc2) [loop(unroll=disable)]
+
+  done(%res: f64):
+    ret %res
+}
+
+export fn @scalable_demo(%x: f32, %y: f32, %k: i32) -> (f32, u64) [pure, willreturn] {
+  entry:
+    %vs = vscale u64
+    %va = vsplat nxv4f32 %x
+    %vb = vsplat nxv4f32 %y
+    %vc = fma reassoc contract %va, %vb, %va
+    %lane0 = vextract %vc, 0
+    %vc2 = vinsert %vc, %lane0, 3
+    %mask = fcmp nnan gt %vc2, %vb
+    %sel = vselect %mask, %vc2, %vb
+    %red = vreduce_add reassoc %sel
+    %vi = vsplat nxv4i32 %k
+    %bits = bitcast nxv4f32 %vi
+    %sum_f = fadd fast %red, %lane0
+    ret %sum_f, %vs
+}
+"#;
+        let m1 = parse_module(src).expect("should parse all 5 new opt features");
+        verify_module(&m1).expect("should verify all 5 new opt features");
+        let printed = format_module(&m1);
+        assert!(printed.contains("tbaa @root"), "{printed}");
+        assert!(printed.contains("tbaa @int : @root"), "{printed}");
+        assert!(
+            printed.contains("[pure, willreturn, speculatable, noundef]"),
+            "{printed}"
+        );
+        assert!(printed.contains("[argmem_read, willreturn]"), "{printed}");
+        assert!(
+            printed.contains("[argmem_readwrite, willreturn, noundef]"),
+            "{printed}"
+        );
+        assert!(printed.contains("noundef"), "{printed}");
+        assert!(printed.contains("assume %"), "{printed}");
+        assert!(printed.contains("nonnull, tbaa=@root"), "{printed}");
+        assert!(printed.contains("range=0..4, tbaa=@int"), "{printed}");
+        assert!(printed.contains("fadd contract reassoc"), "{printed}");
+        assert!(printed.contains("fcmp nnan ninf lt"), "{printed}");
+        assert!(printed.contains("asm sideeffect alignstack"), "{printed}");
+        assert!(printed.contains("asm sideeffect inteldialect"), "{printed}");
+        assert!(
+            printed
+                .contains("[loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]"),
+            "{printed}"
+        );
+        assert!(printed.contains("[loop(unroll=disable)]"), "{printed}");
+        assert!(printed.contains("vscale u64"), "{printed}");
+        assert!(printed.contains("vsplat nxv4f32"), "{printed}");
+        assert!(printed.contains("vreduce_add reassoc"), "{printed}");
+
+        let m2 = parse_module(&printed).expect("roundtrip re-parse must succeed");
+        verify_module(&m2).expect("roundtrip re-verify must succeed");
+        assert_eq!(m1, m2);
+    }
+
+    #[test]
+    fn verifier_rejects_invalid_tbaa_range_nonnull_loop_hint_fmf_scalable_and_asm() {
+        // 1. Forward-referenced parent rejected by parser; cyclic TBAA parent rejected by verifier
+        assert!(parse_module("tbaa @a : @b\ntbaa @b : @a\n").is_err());
+        let mut cyc = Module::new();
+        cyc.tbaa_types.push(TbaaTypeDecl {
+            name: "a".into(),
+            parent: Some(TbaaTypeId(1)),
+        });
+        cyc.tbaa_types.push(TbaaTypeDecl {
+            name: "b".into(),
+            parent: Some(TbaaTypeId(0)),
+        });
+        assert!(
+            verify_module(&cyc).is_err(),
+            "cyclic TBAA must be rejected by verifier"
+        );
+
+        // 2. `noundef` return on void function
+        let bad_noundef_void = "fn @f() -> void [noundef] {\n entry:\n ret\n}\n";
+        assert!(verify_module(&parse_module(bad_noundef_void).unwrap()).is_err());
+
+        // 3. `nonnull` on non-pointer load or on store
+        let bad_nonnull_ty =
+            "fn @f(%p: ptr) -> u64 {\n entry:\n %v = load u64 %p [nonnull]\n ret %v\n}\n";
+        assert!(verify_module(&parse_module(bad_nonnull_ty).unwrap()).is_err());
+        let bad_nonnull_store =
+            "fn @f(%p: ptr, %q: ptr) -> void {\n entry:\n store ptr %p, %q [nonnull]\n ret\n}\n";
+        assert!(verify_module(&parse_module(bad_nonnull_store).unwrap()).is_err());
+
+        // 4. `range` on float, equal bounds, or out-of-range for u8
+        let bad_range_fp =
+            "fn @f(%p: ptr) -> f64 {\n entry:\n %v = load f64 %p [range=0..10]\n ret %v\n}\n";
+        assert!(verify_module(&parse_module(bad_range_fp).unwrap()).is_err());
+        let bad_range_eq =
+            "fn @f(%p: ptr) -> u8 {\n entry:\n %v = load u8 %p [range=5..5]\n ret %v\n}\n";
+        assert!(verify_module(&parse_module(bad_range_eq).unwrap()).is_err());
+        let bad_range_oob =
+            "fn @f(%p: ptr) -> u8 {\n entry:\n %v = load u8 %p [range=0..300]\n ret %v\n}\n";
+        assert!(verify_module(&parse_module(bad_range_oob).unwrap()).is_err());
+
+        // 5. Loop hint on `ret` or non-power-of-two vectorize_width
+        let bad_loop_ret = "fn @f() -> void {\n entry:\n ret [loop(vectorize)]\n}\n";
+        assert!(parse_module(bad_loop_ret).is_err());
+        let bad_loop_vw = "fn @f() -> void {\n entry:\n br entry() [loop(vectorize_width=3)]\n}\n";
+        assert!(verify_module(&parse_module(bad_loop_vw).unwrap()).is_err());
+
+        // 6. Scalable vector disallowed in `soa`, `vbitmask`, `vshuffle`, and fixed/scalable `bitcast`
+        let bad_soa_sv = "soa @S { x: nxv4f32 }\n";
+        assert!(verify_module(&parse_module(bad_soa_sv).unwrap()).is_err());
+        let bad_vbm = "fn @f(%v: nxv4i32) -> u64 {\n entry:\n %m = vbitmask %v\n ret %m\n}\n";
+        assert!(verify_module(&parse_module(bad_vbm).unwrap()).is_err());
+        let bad_shuf = "fn @f(%v: nxv4f32) -> nxv4f32 {\n entry:\n %s = vshuffle %v, %v, [0, 1, 2, 3]\n ret %s\n}\n";
+        assert!(verify_module(&parse_module(bad_shuf).unwrap()).is_err());
+        let bad_bc = "fn @f(%v: nxv4f32) -> v4f32 {\n entry:\n %c = bitcast v4f32 %v\n ret %c\n}\n";
+        assert!(verify_module(&parse_module(bad_bc).unwrap()).is_err());
+
+        // 7. Fast-math flags on integer `vreduce_add` rejected
+        let bad_fmf_int =
+            "fn @f(%v: v4i32) -> i32 {\n entry:\n %s = vreduce_add reassoc %v\n ret %s\n}\n";
+        assert!(verify_module(&parse_module(bad_fmf_int).unwrap()).is_err());
+
+        // 8. `assume` requires `bool`
+        let bad_assume = "fn @f(%x: i64) -> void {\n entry:\n assume %x\n ret\n}\n";
+        assert!(verify_module(&parse_module(bad_assume).unwrap()).is_err());
+
+        // 9. `vscale` requires i32/u32/i64/u64
+        let bad_vscale = "fn @f() -> f64 {\n entry:\n %v = vscale f64\n ret %v\n}\n";
+        assert!(verify_module(&parse_module(bad_vscale).unwrap()).is_err());
+
+        // 10. `asm` with NUL byte rejected by verifier
+        let mut mb = ModuleBuilder::new();
+        {
+            let mut b = mb.begin_ir_builder("bad_asm", Type::Void);
+            let entry = b.create_and_switch("entry");
+            b.seal_block(entry).unwrap();
+            b.inline_asm("nop\0bad", "", vec![], vec![], true, false, false);
+            b.ret_void();
+        }
+        assert!(verify_module(&mb.finish()).is_err());
+    }
+
+    #[test]
+    fn ir_builder_new_opt_apis_build_verified_module() {
+        let mut mb = ModuleBuilder::new();
+        let t_root = mb.declare_tbaa_type("root", None);
+        let t_f64 = mb.declare_tbaa_type("f64", Some(t_root));
+        assert_eq!(mb.find_tbaa_type("f64"), Some(t_f64));
+
+        let ext = mb.declare_extern("c_pure", vec![Type::I64], Type::I64);
+        mb.set_extern_attrs(
+            ext,
+            FnAttrs {
+                memory: MemoryEffect::None,
+                willreturn: true,
+                speculatable: false,
+                ret_noundef: true,
+            },
+        );
+
+        {
+            let mut b = mb.begin_ir_builder("builder_opts", Type::F64);
+            b.set_exported();
+            b.set_fn_attrs(FnAttrs {
+                memory: MemoryEffect::ArgMemReadWrite,
+                willreturn: true,
+                speculatable: false,
+                ret_noundef: true,
+            });
+            let p = b.add_param_with_attr(
+                "p",
+                Type::Ptr,
+                Some(ParamAttr::NoAlias {
+                    readonly: false,
+                    nonnull: true,
+                    dereferenceable: 8,
+                }),
+            );
+            let n = b.add_param_with_attr("n", Type::I64, Some(ParamAttr::NoUndef));
+
+            let entry = b.create_and_switch("entry");
+            b.seal_block(entry).unwrap();
+            let zero = b.iconst(Type::I64, 0);
+            let ok = b.icmp(IcmpOp::Sgt, n, zero);
+            b.assume(ok);
+            let _ = b.call(ext, vec![n]);
+            let _vs = b.vscale(Type::U64);
+            b.inline_asm("", "~{memory}", vec![], vec![], true, false, false);
+
+            let attrs = MemAttrs::new()
+                .with_natural_align(Type::F64)
+                .with_tbaa(t_f64);
+            let x = b.load_with_attrs(Type::F64, p, attrs);
+            let y = b.load_aligned(Type::F64, p, 8);
+            let sum = b.float_bin_fmf(
+                FloatBinOp::Fadd,
+                x,
+                y,
+                FastMathFlags {
+                    reassoc: true,
+                    contract: true,
+                    ..FastMathFlags::NONE
+                },
+            );
+            b.store_aligned(Type::F64, p, sum, 8);
+
+            let exit = b.create_block("exit");
+            b.set_loop_hint(LoopHint {
+                vectorize: Some(true),
+                vectorize_width: Some(4),
+                interleave_count: Some(2),
+                unroll: Some(UnrollHint::Count(4)),
+                parallel: true,
+            });
+            b.br(exit, vec![]);
+            b.switch_to_block(exit);
+            b.seal_block(exit).unwrap();
+            b.ret(sum);
+            b.finish().unwrap();
+        }
+
+        let m = mb.finish();
+        m.verify().expect("IrBuilder new opt APIs must verify");
+        let printed = format_module(&m);
+        let rt = parse_module(&printed).unwrap();
+        rt.verify().expect("re-parsed IrBuilder module must verify");
+        assert_eq!(format_module(&rt), printed);
+        assert_eq!(m.tbaa_types, rt.tbaa_types);
+        assert_eq!(m.externs, rt.externs);
+        assert_eq!(m.functions[0].attrs, rt.functions[0].attrs);
+        assert_eq!(m.functions[0].blocks, rt.functions[0].blocks);
     }
 }

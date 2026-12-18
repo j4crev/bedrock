@@ -7,12 +7,14 @@ use std::process;
 use bedrock_ir::{
     parse_module_recovering, verify_module_all, verify_modules_link, ParseSpans, BRIR_SPEC,
 };
-use bedrock_sdk::backend::{clang_major_version, clang_version_string, find_clang};
+use bedrock_sdk::backend::{
+    clang_major_version, clang_version_string, find_clang, find_llvm_profdata,
+};
 use bedrock_sdk::{
     compile_modules_and_run_inherit, compile_modules_with_stats, diagnostics_to_json, emit_ir_text,
     emit_llvm_text_with_config, emit_opt_pass_dump, json_quote, parse_error_to_diagnostic,
     verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans, BuildConfig, Diagnostic,
-    DriverError, LinkerKind, LtoMode, OptLevel, OutputKind, SourceMap, TargetSpec,
+    DriverError, LinkerKind, LtoMode, OptLevel, OutputKind, PgoMode, SourceMap, TargetSpec,
 };
 
 const BEDROCK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,14 +26,16 @@ fn usage() -> &'static str {
        bedrock opt <file.brir|-> [--dump-passes] [--diagnostics=json]\n  \
        bedrock emit-ir <file.brir|-> [--no-opt] [--dump-passes]\n  \
        bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>]\n                    \
-                         [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin>] [-g|--debug]\n  \
+                         [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin|full>] [-g|--debug]\n  \
        bedrock build <file.brir|file.o|file.a|->... -o <output> [-c|--emit-obj|--static-lib|--shared]\n                \
                      [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
-                     [--feature=<feat>...] [-g|--debug] [--lto=<none|thin>]\n                \
+                     [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n                \
+                     [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n                \
                      [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n                \
                      [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [--diagnostics=json]\n  \
        bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|--no-opt] [--cpu=<cpu>]\n              \
-                   [--feature=<feat>...] [-g|--debug] [--lto=<none|thin>]\n              \
+                   [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n              \
+                   [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n              \
                    [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n              \
                    [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [-- <args...>]\n  \
        bedrock doctor [--diagnostics=json]\n  \
@@ -58,7 +62,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         ),
         "emit-llvm" => Some(
             "USAGE:\n  bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|--no-opt]\n                    \
-             [--target=<triple>] [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin>]\n                    \
+             [--target=<triple>] [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin|full>]\n                    \
              [-g|--debug] [--diagnostics=json]\n\n\
              Lowers High IR and prints modern opaque-pointer LLVM `.ll` IR to stdout.\n",
         ),
@@ -66,7 +70,8 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
             "USAGE:\n  bedrock build <file.brir|file.o|file.a|->... [-o <output>]\n                \
              [-c|--emit-obj|--static-lib|--shared]\n                \
              [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
-             [--feature=<feat>...] [-g|--debug] [--lto=<none|thin>]\n                \
+             [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n                \
+             [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n                \
              [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n                \
              [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [--diagnostics=json]\n\n\
              Compiles one or more `.brir` modules (and optional native objects/libraries) into an\n\
@@ -74,7 +79,8 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         ),
         "run" => Some(
             "USAGE:\n  bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|--no-opt]\n              \
-             [--cpu=<cpu>] [--feature=<feat>...] [-g|--debug] [--lto=<none|thin>]\n              \
+             [--cpu=<cpu>] [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n              \
+             [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n              \
              [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n              \
              [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [-- <args...>]\n\n\
              Compiles `.brir` module(s) to a temporary native executable and runs it immediately.\n\
@@ -366,9 +372,10 @@ fn parse_lto_mode(val: &str) -> Result<LtoMode, CliError> {
     match val {
         "none" | "off" | "false" => Ok(LtoMode::None),
         "thin" => Ok(LtoMode::Thin),
+        "full" | "fat" => Ok(LtoMode::Full),
         other => Err(CliError::simple(
             "E_CLI",
-            format!("invalid --lto mode `{other}` (expected `none`, `off`, `false`, or `thin`)"),
+            format!("invalid --lto mode `{other}` (expected `none`, `thin`, or `full`)"),
         )),
     }
 }
@@ -431,6 +438,7 @@ fn run_doctor(args: &[String], json_mode: bool) -> Result<(), CliError> {
 
     let has_lld = probe_tool("ld.lld", &["--version"]);
     let has_mold = probe_tool("mold", &["--version"]);
+    let profdata = find_llvm_profdata();
     let archiver = if let Ok(explicit) = env::var("BEDROCK_AR") {
         if !explicit.is_empty() {
             Some(explicit)
@@ -499,9 +507,13 @@ fn run_doctor(args: &[String], json_mode: bool) -> Result<(), CliError> {
             .as_deref()
             .map(json_quote)
             .unwrap_or_else(|| "null".to_string());
+        let profdata_json = profdata
+            .as_deref()
+            .map(json_quote)
+            .unwrap_or_else(|| "null".to_string());
         let issues_json: Vec<String> = issues.iter().map(|s| json_quote(s)).collect();
         println!(
-            "{{\"ok\":{ok},\"version\":{},\"host\":{{\"arch\":{},\"os\":{},\"supported\":{host_supported},\"portable_cpu\":{}}},\"clang\":{clang_json},\"linkers\":{{\"lld\":{has_lld},\"mold\":{has_mold}}},\"archiver\":{ar_json},\"issues\":[{}]}}",
+            "{{\"ok\":{ok},\"version\":{},\"host\":{{\"arch\":{},\"os\":{},\"supported\":{host_supported},\"portable_cpu\":{}}},\"clang\":{clang_json},\"linkers\":{{\"lld\":{has_lld},\"mold\":{has_mold}}},\"archiver\":{ar_json},\"profdata\":{profdata_json},\"issues\":[{}]}}",
             json_quote(BEDROCK_VERSION),
             json_quote(host_arch),
             json_quote(host_os),
@@ -529,6 +541,12 @@ fn run_doctor(args: &[String], json_mode: bool) -> Result<(), CliError> {
             archiver
                 .as_deref()
                 .unwrap_or("MISSING (install llvm-ar or binutils ar)")
+        );
+        println!(
+            "  profdata: {}",
+            profdata
+                .as_deref()
+                .unwrap_or("not found (optional; needed for PGO profile merging)")
         );
         if ok {
             println!("status: ok (ready to build native binaries)");
@@ -906,6 +924,17 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
                         cfg.lto = parse_lto_mode(val)?;
                         i += 2;
                     }
+                    "--pgo-generate" => {
+                        cfg.pgo = PgoMode::Generate(None);
+                        i += 1;
+                    }
+                    "--pgo-use" => {
+                        let val = args.get(i + 1).ok_or_else(|| {
+                            CliError::simple("E_CLI", "missing profile path after --pgo-use")
+                        })?;
+                        cfg.pgo = PgoMode::Use(PathBuf::from(val));
+                        i += 2;
+                    }
                     "--linker" => {
                         let val = args.get(i + 1).ok_or_else(|| {
                             CliError::simple("E_CLI", "missing name after --linker")
@@ -981,6 +1010,26 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
                     _ if arg.starts_with("--lto=") => {
                         let val = &arg["--lto=".len()..];
                         cfg.lto = parse_lto_mode(val)?;
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--pgo-generate=") => {
+                        let val = &arg["--pgo-generate=".len()..];
+                        cfg.pgo = if val.is_empty() {
+                            PgoMode::Generate(None)
+                        } else {
+                            PgoMode::Generate(Some(PathBuf::from(val)))
+                        };
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--pgo-use=") => {
+                        let val = &arg["--pgo-use=".len()..];
+                        if val.is_empty() {
+                            return Err(CliError::simple(
+                                "E_CLI",
+                                "empty profile path in `--pgo-use=`",
+                            ));
+                        }
+                        cfg.pgo = PgoMode::Use(PathBuf::from(val));
                         i += 1;
                     }
                     _ if arg.starts_with("--linker=") => {
@@ -1169,6 +1218,31 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
                     i += 2;
                 } else if let Some(val) = arg.strip_prefix("--lto=") {
                     cfg.lto = parse_lto_mode(val)?;
+                    i += 1;
+                } else if arg == "--pgo-generate" {
+                    cfg.pgo = PgoMode::Generate(None);
+                    i += 1;
+                } else if let Some(val) = arg.strip_prefix("--pgo-generate=") {
+                    cfg.pgo = if val.is_empty() {
+                        PgoMode::Generate(None)
+                    } else {
+                        PgoMode::Generate(Some(PathBuf::from(val)))
+                    };
+                    i += 1;
+                } else if arg == "--pgo-use" {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        CliError::simple("E_CLI", "missing profile path after --pgo-use")
+                    })?;
+                    cfg.pgo = PgoMode::Use(PathBuf::from(val));
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--pgo-use=") {
+                    if val.is_empty() {
+                        return Err(CliError::simple(
+                            "E_CLI",
+                            "empty profile path in `--pgo-use=`",
+                        ));
+                    }
+                    cfg.pgo = PgoMode::Use(PathBuf::from(val));
                     i += 1;
                 } else if arg == "--cache-dir" {
                     let val = args.get(i + 1).ok_or_else(|| {

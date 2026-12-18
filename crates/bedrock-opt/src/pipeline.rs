@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
-    Block, BlockId, BranchTarget, Callee, FcmpOp, FuncId, Function, IcmpOp, Inst, IntBinOp,
-    IntFlags, MemAttrs, Module, SoaId, StreamElem, Term, Type, ValueId,
+    Block, BlockId, BranchTarget, Callee, FastMathFlags, FcmpOp, FuncId, Function, IcmpOp, Inst,
+    IntBinOp, IntFlags, MemAttrs, Module, SoaId, StreamElem, Term, Type, ValueId,
 };
 
 #[derive(Clone, Debug)]
@@ -401,6 +401,7 @@ fn split_block_at_sink(
     let sink_loc = func.blocks[bi].pop_inst().and_then(|(_, l)| l);
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
+    let old_loop_hint = func.blocks[bi].loop_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let cont_name = fresh_block_name(used_block_names, format!("pipe{tag}_cont"));
@@ -411,6 +412,7 @@ fn split_block_at_sink(
         inst_locs: after_locs,
         term: old_term,
         term_loc: old_term_loc,
+        loop_hint: old_loop_hint,
     });
     (cont_id, sink_loc)
 }
@@ -522,9 +524,7 @@ fn lower_auto_simd_count_u8_widened(
 
     let load_attrs = MemAttrs {
         alias_region,
-        readonly: false,
-        volatile: false,
-        align: None,
+        ..MemAttrs::new()
     };
 
     // w64_loop(wi, whits): overflow-safe `(len - wi) >= 64`
@@ -1098,9 +1098,7 @@ fn lower_auto_simd_find_typed(
 
     let load_attrs = MemAttrs {
         alias_region,
-        readonly: false,
-        volatile: false,
-        align: None,
+        ..MemAttrs::new()
     };
 
     // 1. unroll_loop(wi): overflow-safe `(len - wi) >= chunk_elems`
@@ -1786,6 +1784,7 @@ fn emit_eq_cmp(func: &mut Function, cur_bi: usize, lhs: ValueId, rhs: ValueId) -
             op: FcmpOp::Eq,
             lhs,
             rhs,
+            fmf: FastMathFlags::NONE,
         }
     } else {
         Inst::Icmp {
@@ -1953,9 +1952,7 @@ fn lower_fused_loop(
                 addr,
                 attrs: MemAttrs {
                     alias_region,
-                    readonly: false,
-                    volatile: false,
-                    align: None,
+                    ..MemAttrs::new()
                 },
             });
             loaded

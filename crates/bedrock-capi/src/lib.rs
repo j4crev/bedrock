@@ -21,7 +21,7 @@ use bedrock_sdk::{
     emit_llvm_text_with_config, json_quote, lower_c_signature, parse_error_to_diagnostic,
     unpack_c_params, verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans,
     BuildConfig, CAbi, CAbiPassMode, CArgValue, CType, Diagnostic, DriverError, LayoutEngine,
-    LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind, SourceMap, TargetSpec,
+    LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind, PgoMode, SourceMap, TargetSpec,
 };
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -49,6 +49,12 @@ pub const BEDROCK_OUTPUT_SHARED_LIB: u32 = 3;
 /// LTO modes matching `enum BedrockLtoMode` in `bedrock.h`.
 pub const BEDROCK_LTO_NONE: u32 = 0;
 pub const BEDROCK_LTO_THIN: u32 = 1;
+pub const BEDROCK_LTO_FULL: u32 = 2;
+
+/// PGO modes matching `enum BedrockPgoMode` in `bedrock.h`.
+pub const BEDROCK_PGO_NONE: u32 = 0;
+pub const BEDROCK_PGO_GENERATE: u32 = 1;
+pub const BEDROCK_PGO_USE: u32 = 2;
 
 /// Optimization level overrides matching `enum BedrockOptLevel` in `bedrock.h`.
 pub const BEDROCK_OPT_DEFAULT: u32 = 0;
@@ -91,6 +97,8 @@ pub struct BedrockBuildOptions {
     pub extra_link_args: *const *const c_char,
     pub extra_link_args_count: usize,
     pub opt_level: u32,
+    pub pgo_mode: u32,
+    pub pgo_path: *const c_char,
 }
 
 /// Incremental build statistics matching `struct BedrockBuildStats` in `bedrock.h`.
@@ -434,11 +442,38 @@ unsafe fn options_to_build_config(
     cfg.lto = match opts.lto {
         BEDROCK_LTO_NONE => LtoMode::None,
         BEDROCK_LTO_THIN => LtoMode::Thin,
+        BEDROCK_LTO_FULL => LtoMode::Full,
         other => {
             return Err(ApiError::simple(
                 BedrockStatus::ErrInvalidArg,
                 "E_INVALID_ARG",
                 format!("unknown BedrockLtoMode value: {other}"),
+            ));
+        }
+    };
+
+    let pgo_path = read_optional_cstr(opts.pgo_path, "options.pgo_path")?;
+    cfg.pgo = match opts.pgo_mode {
+        BEDROCK_PGO_NONE => PgoMode::None,
+        BEDROCK_PGO_GENERATE => match pgo_path {
+            Some(p) if !p.is_empty() => PgoMode::Generate(Some(PathBuf::from(p))),
+            _ => PgoMode::Generate(None),
+        },
+        BEDROCK_PGO_USE => match pgo_path {
+            Some(p) if !p.is_empty() => PgoMode::Use(PathBuf::from(p)),
+            _ => {
+                return Err(ApiError::simple(
+                    BedrockStatus::ErrInvalidArg,
+                    "E_INVALID_ARG",
+                    "`options.pgo_path` must be non-empty when `pgo_mode == BEDROCK_PGO_USE`",
+                ));
+            }
+        },
+        other => {
+            return Err(ApiError::simple(
+                BedrockStatus::ErrInvalidArg,
+                "E_INVALID_ARG",
+                format!("unknown BedrockPgoMode value: {other}"),
             ));
         }
     };
@@ -540,6 +575,8 @@ pub extern "C" fn bedrock_build_options_default() -> BedrockBuildOptions {
         extra_link_args: ptr::null(),
         extra_link_args_count: 0,
         opt_level: BEDROCK_OPT_DEFAULT,
+        pgo_mode: BEDROCK_PGO_NONE,
+        pgo_path: ptr::null(),
     }
 }
 
@@ -1081,6 +1118,7 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
             format!("{{\"mode\":\"sret\",\"size\":{size},\"align\":{align}}}")
         }
         CAbiPassMode::Indirect(ParamAttr::NoAlias { .. }) => "{\"mode\":\"noalias\"}".to_string(),
+        CAbiPassMode::Indirect(ParamAttr::NoUndef) => "{\"mode\":\"noundef\"}".to_string(),
         CAbiPassMode::IndirectCopy { size, align } => {
             format!("{{\"mode\":\"indirect_copy\",\"size\":{size},\"align\":{align}}}")
         }
@@ -1093,7 +1131,7 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
                 ParamAttr::ByVal { size, align } | ParamAttr::SRet { size, align } => {
                     (*size, *align)
                 }
-                ParamAttr::NoAlias { .. } => (0, 1),
+                ParamAttr::NoAlias { .. } | ParamAttr::NoUndef => (0, 1),
             };
             format!(
                 "{{\"mode\":\"indirect_padded\",\"size\":{size},\"align\":{align},\"pad_regs\":[{}]}}",
@@ -1113,6 +1151,7 @@ fn format_param_attr_json(attr: Option<ParamAttr>) -> String {
             format!("{{\"kind\":\"sret\",\"size\":{size},\"align\":{align}}}")
         }
         Some(ParamAttr::NoAlias { .. }) => "{\"kind\":\"noalias\"}".to_string(),
+        Some(ParamAttr::NoUndef) => "{\"kind\":\"noundef\"}".to_string(),
     }
 }
 
@@ -2299,5 +2338,62 @@ fn @main() -> i32 {
 
             let _ = fs::remove_dir_all(&out_dir);
         }
+    }
+
+    #[test]
+    fn capi_full_lto_and_pgo_options_validation() {
+        let out_dir =
+            std::env::temp_dir().join(format!("bedrock_capi_lto_pgo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let src =
+            CString::new("fn @main() -> i32 {\n entry:\n %z = iconst i32 0\n ret %z\n}\n").unwrap();
+        let name = CString::new("main.brir").unwrap();
+        let modules = [BedrockModuleInput {
+            name: name.as_ptr(),
+            source: src.as_ptr(),
+            source_len: 0,
+        }];
+        let bin = out_dir.join("app_full_lto");
+        let bin_c = CString::new(bin.to_str().unwrap()).unwrap();
+
+        unsafe {
+            let mut diag: *mut c_char = ptr::null_mut();
+
+            // 1. BEDROCK_PGO_USE without pgo_path must fail with ErrInvalidArg
+            let mut bad_opts = bedrock_build_options_default();
+            bad_opts.pgo_mode = BEDROCK_PGO_USE;
+            bad_opts.pgo_path = ptr::null();
+            let st_bad = bedrock_build(
+                modules.as_ptr(),
+                modules.len(),
+                bin_c.as_ptr(),
+                &bad_opts,
+                ptr::null_mut(),
+                &mut diag,
+            );
+            assert_eq!(st_bad, BedrockStatus::ErrInvalidArg);
+            let _ = take_cstr(diag);
+
+            // 2. BEDROCK_LTO_FULL builds and executes cleanly
+            let mut lto_opts = bedrock_build_options_default();
+            lto_opts.opt_level = BEDROCK_OPT_SPEED;
+            lto_opts.lto = BEDROCK_LTO_FULL;
+            diag = ptr::null_mut();
+            let st_ok = bedrock_build(
+                modules.as_ptr(),
+                modules.len(),
+                bin_c.as_ptr(),
+                &lto_opts,
+                ptr::null_mut(),
+                &mut diag,
+            );
+            assert_eq!(st_ok, BedrockStatus::Ok, "diag={:?}", take_cstr(diag));
+            let run = Command::new(&bin).output().unwrap();
+            assert!(run.status.success());
+        }
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

@@ -409,7 +409,192 @@ bedrock build math.brir main.brir --cache-dir=.bedrock-cache -o app
 
 ---
 
-## 6. Debugging Lowering Mistakes Fast
+## 6. Optimization Hints, Full LTO, PGO, Scalable SIMD & Inline Assembly
+
+Bedrock lowers directly to LLVM IR and runs `clang`'s full `-O3` pipeline, so giving LLVM precise type, aliasing, range, and profile facts unlocks the same optimizations C/C++/Rust get.
+
+### 6.1 Natural Alignment, TBAA, Purity, `range`, `nonnull`, `assume`, and Loop Hints
+
+Unannotated `load`/`store` instructions default to `align 1` for safety. On naturally aligned accesses, emit `[align=N]` (or `b.load_aligned` / `MemAttrs::new().with_natural_align(ty)`). Combine that with TBAA hierarchies (`tbaa @T`), function purity/termination attributes (`[pure, willreturn, noundef]`), `assume`, `nonnull`, `range=LO..HI` (ideal for enum tags or bounded ints), granular fast-math flags (`reassoc contract` for FMA/reductions without `nnan`), and back-edge `[loop(...)]` hints:
+
+```brir
+tbaa @root
+tbaa @tag : @root
+tbaa @f64 : @root
+
+; Mark pure/argmem functions so LLVM can hoist, CSE, and dead-eliminate calls
+export fn @dot_f64(
+  %a: ptr noalias(readonly, nonnull),
+  %b: ptr noalias(readonly, nonnull),
+  %n: u64 noundef
+) -> f64 [argmem_read, willreturn, noundef] {
+  entry:
+    %z = iconst u64 0
+    %one = iconst u64 1
+    %init = fconst f64 0.0
+    %pos = icmp ugt %n, %z
+    assume %pos
+    br hdr(%z, %init)
+
+  hdr(%i: u64, %acc: f64):
+    %cond = icmp ult %i, %n
+    br_if %cond, body(), done(%acc)
+
+  body:
+    %c8 = iconst u64 8
+    %off = mul nuw %i, %c8
+    %pa = ptr_add inbounds %a, %off
+    %pb = ptr_add inbounds %b, %off
+    %va = load f64 %pa [align=8, tbaa=@f64]
+    %vb = load f64 %pb [align=8, tbaa=@f64]
+    %acc2 = fma reassoc contract %va, %vb, %acc
+    %i2 = add nuw %i, %one
+    ; Attach [loop(...)] to the BACK-EDGE branch back to `hdr`
+    br hdr(%i2, %acc2) [loop(vectorize, vectorize_width=4, interleave=2, parallel)]
+
+  done(%res: f64):
+    ret %res
+}
+
+; Non-null pointer loads + enum tag range hints
+fn @read_tag(%box_ptr: ptr) -> u8 [argmem_read, willreturn, noundef] {
+  entry:
+    %inner = load ptr %box_ptr [align=8, nonnull, tbaa=@root]
+    %tag = load u8 %inner [align=1, range=0..4, tbaa=@tag]
+    ret %tag
+}
+```
+
+In Rust (`bedrock-sdk`), emit the exact same annotations through `ModuleBuilder` and `IrBuilder`:
+
+```rust
+use bedrock_sdk::ir::{
+    FastMathFlags, FloatBinOp, FnAttrs, LoopHint, MemAttrs, MemoryEffect, ModuleBuilder,
+    ParamAttr, Type, UnrollHint,
+};
+
+let mut mb = ModuleBuilder::new();
+let t_root = mb.declare_tbaa_type("root", None);
+let t_f64 = mb.declare_tbaa_type("f64", Some(t_root));
+
+// Extern purity metadata
+let c_sin = mb.declare_extern("sin", vec![Type::F64], Type::F64);
+mb.set_extern_attrs(
+    c_sin,
+    FnAttrs {
+        memory: MemoryEffect::None,
+        willreturn: true,
+        speculatable: true,
+        ret_noundef: true,
+    },
+);
+
+let mut b = mb.begin_ir_builder("scaled_sum", Type::F64);
+b.set_fn_attrs(FnAttrs {
+    memory: MemoryEffect::ArgMemRead,
+    willreturn: true,
+    speculatable: false,
+    ret_noundef: true,
+});
+let p = b.add_param_with_attr(
+    "p",
+    Type::Ptr,
+    Some(ParamAttr::NoAlias { readonly: true, nonnull: true, dereferenceable: 8 }),
+);
+let _n = b.add_param_with_attr("n", Type::U64, Some(ParamAttr::NoUndef));
+
+// Natural alignment + TBAA + granular fast-math (`reassoc contract` only)
+let load_attrs = MemAttrs::new().with_natural_align(Type::F64).with_tbaa(t_f64);
+let x = b.load_with_attrs(Type::F64, p, load_attrs);
+let y = b.load_aligned(Type::F64, p, 8);
+let sum = b.float_bin_fmf(
+    FloatBinOp::Fadd,
+    x,
+    y,
+    FastMathFlags { reassoc: true, contract: true, ..FastMathFlags::NONE },
+);
+
+// Attach loop hints on the back-edge block before `b.br(hdr, ...)`
+b.set_loop_hint(LoopHint {
+    vectorize: Some(true),
+    vectorize_width: Some(4),
+    interleave_count: Some(2),
+    unroll: Some(UnrollHint::Count(4)),
+    parallel: true,
+});
+```
+
+> **Important:** Attach `[loop(...)]` (or `b.set_loop_hint(...)`) to the loop **back-edge** branch (`br hdr(...)`), not the header's exit `br_if`. When `parallel` is set, Bedrock computes the natural loop body dominated by the back-edge target and tags inner loads/stores with `!llvm.access.group`.
+
+### 6.2 Full LTO & Profile-Guided Optimization (PGO)
+
+- **CLI:**
+  ```sh
+  # Cross-module Whole-Program Full LTO (or --lto=thin for faster parallel LTO)
+  bedrock build mod_a.brir mod_b.brir --lto=full -o app
+
+  # 3-step Profile-Guided Optimization (PGO)
+  bedrock build mod_a.brir mod_b.brir --pgo-generate=./profraw -o app_inst
+  ./app_inst                                       # runs representative workload -> emits *.profraw
+  llvm-profdata merge -output=app.profdata ./profraw/*.profraw
+  bedrock build mod_a.brir mod_b.brir --pgo-use=app.profdata --lto=full -o app_pgo
+  ```
+  Run `bedrock doctor` (or `bedrock doctor --diagnostics=json`) to verify `llvm-profdata` availability alongside `clang` and linkers.
+
+- **Rust SDK (`bedrock-sdk`):**
+  ```rust
+  use std::path::Path;
+  use bedrock_sdk::{compile_modules_and_link, merge_pgo_profiles, BuildConfig, LtoMode, PgoMode};
+
+  // 1. Build instrumented binary
+  let gen_cfg = BuildConfig {
+      pgo: PgoMode::Generate(Some("profraw".into())),
+      ..BuildConfig::default()
+  };
+  compile_modules_and_link(&mods, Path::new("app_inst"), &gen_cfg)?;
+
+  // 2. Run `app_inst`, collect `.profraw` files, and merge via `llvm-profdata`
+  merge_pgo_profiles(&profraw_paths, Path::new("app.profdata"))?;
+
+  // 3. Rebuild with PGO + Full LTO (object cache automatically hashes `.profdata` contents)
+  let pgo_cfg = BuildConfig {
+      lto: LtoMode::Full,
+      pgo: PgoMode::Use("app.profdata".into()),
+      cache_dir: Some(".bedrock-cache".into()),
+      ..BuildConfig::default()
+  };
+  compile_modules_and_link(&mods, Path::new("app_pgo"), &pgo_cfg)?;
+  ```
+
+- **Non-Rust (`libbedrock`):** Set `opts.lto = BEDROCK_LTO_FULL` and `opts.pgo_mode = BEDROCK_PGO_GENERATE` / `BEDROCK_PGO_USE` with `opts.pgo_path` on `BedrockBuildOptions` (see [crates/bedrock-capi/include/bedrock.h](../crates/bedrock-capi/include/bedrock.h)).
+
+### 6.3 Scalable Vectors (ARM SVE / RISC-V RVV) & Inline Assembly
+
+- **Scalable SIMD:** Use `nxv16u8`, `nxv8i16`, `nxv8u16`, `nxv4i32`, `nxv2i64`, `nxv4f32`, or `nxv2f64` with `vscale <i32|u32|i64|u64>`, `vsplat`, arithmetic, `fma`, `fcmp`/`icmp`, `vselect`, `vextract`/`vinsert` (lane `< min_lanes`), and `vreduce_add`. Enable the target feature (e.g., `--target=aarch64-unknown-linux-gnu` with `TargetSpec.features.push("sve".into())`):
+  ```brir
+  export fn @sve_fma_sum(%x: f32, %y: f32) -> (f32, u64) [pure, willreturn] {
+    entry:
+      %lanes_mult = vscale u64
+      %va = vsplat nxv4f32 %x
+      %vb = vsplat nxv4f32 %y
+      %vc = fma reassoc contract %va, %vb, %va
+      %sum = vreduce_add reassoc %vc
+      ret %sum, %lanes_mult
+  }
+  ```
+- **Inline Assembly:** Emit raw LLVM inline asm via `asm [sideeffect] [alignstack] [inteldialect] "template", "constraints" (%args...) [-> RetTy]` (or `b.inline_asm(...)` in Rust):
+  ```brir
+  ; Compiler memory barrier (sideeffect prevents DCE from deleting it)
+  asm sideeffect "", "~{memory}" ()
+
+  ; Value-returning inline asm (x86-64 example)
+  %sum = asm "lea ($1, $2, 1), $0", "=r,r,r" (%a, %b) -> i64
+  ```
+  Pure inline asm (without `sideeffect`) may be removed by DCE if its result is unused; mark barriers, syscalls, and hardware I/O with `sideeffect`.
+
+---
+
+## 7. Debugging Lowering Mistakes Fast
 
 1. Attach `@loc("source.lang":line:col)` to instructions/terminators and add `dbg_var` entries so both traps and `-g` DWARF debuggers point back to your source language. In Rust:
    ```rust

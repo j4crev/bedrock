@@ -495,6 +495,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     Term::Ret(Vec::new()),
                                 );
                                 let old_term_loc = func.blocks[cur_bi].term_loc.take();
+                                let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
                                 func.blocks[cur_bi].set_insts_with_locs(
                                     std::mem::take(&mut new_insts),
                                     std::mem::take(&mut new_locs),
@@ -551,6 +552,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                         args: vec![p_libc],
                                     }),
                                     term_loc: loc.clone(),
+                                    loop_hint: None,
                                 });
 
                                 let p_custom = func.alloc_value(Type::Ptr, None);
@@ -571,6 +573,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                         args: vec![p_custom],
                                     }),
                                     term_loc: loc.clone(),
+                                    loop_hint: None,
                                 });
 
                                 func.blocks.push(Block {
@@ -580,6 +583,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     inst_locs: Vec::new(),
                                     term: old_term,
                                     term_loc: old_term_loc,
+                                    loop_hint: old_loop_hint,
                                 });
                                 cur_bi = merge_id.0 as usize;
                             }
@@ -698,6 +702,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 Term::Ret(Vec::new()),
                             );
                             let old_term_loc = func.blocks[cur_bi].term_loc.take();
+                            let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
                             func.blocks[cur_bi].set_insts_with_locs(
                                 std::mem::take(&mut new_insts),
                                 std::mem::take(&mut new_locs),
@@ -753,6 +758,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     args: vec![],
                                 }),
                                 term_loc: loc.clone(),
+                                loop_hint: None,
                             });
 
                             func.blocks.push(Block {
@@ -772,6 +778,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     args: vec![],
                                 }),
                                 term_loc: loc.clone(),
+                                loop_hint: None,
                             });
 
                             func.blocks.push(Block {
@@ -781,6 +788,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 inst_locs: Vec::new(),
                                 term: old_term,
                                 term_loc: old_term_loc,
+                                loop_hint: old_loop_hint,
                             });
                             cur_bi = cont_id.0 as usize;
                             continue;
@@ -809,9 +817,8 @@ pub fn lower_soa_module(module: &mut Module) {
                             val,
                             attrs: MemAttrs {
                                 alias_region: region_id,
-                                readonly: false,
-                                volatile: false,
                                 align: fty.byte_size(),
+                                ..MemAttrs::new()
                             },
                         });
                     }
@@ -837,9 +844,8 @@ pub fn lower_soa_module(module: &mut Module) {
                             addr,
                             attrs: MemAttrs {
                                 alias_region: region_id,
-                                readonly: false,
-                                volatile: false,
                                 align: fty.byte_size(),
+                                ..MemAttrs::new()
                             },
                         });
                     }

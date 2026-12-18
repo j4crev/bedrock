@@ -28,6 +28,204 @@ pub struct DataId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DebugTypeId(pub u32);
 
+/// Dense identifier for a module-level TBAA (Type-Based Alias Analysis) type node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TbaaTypeId(pub u32);
+
+/// Module-level TBAA type node declaration (`tbaa @int` or `tbaa @i32 : @char`).
+/// Nodes with `parent: None` attach directly to the module's root TBAA node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TbaaTypeDecl {
+    pub name: String,
+    pub parent: Option<TbaaTypeId>,
+}
+
+/// Memory side-effect classification for functions and `extern fn` declarations.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MemoryEffect {
+    /// Default conservative behavior (may read/write arbitrary memory).
+    #[default]
+    Default,
+    /// Pure function: accesses no memory at all (`memory(none)`).
+    None,
+    /// Reads memory only, never writes (`memory(read)`).
+    Read,
+    /// Reads only through pointer arguments (`memory(argmem: read)`).
+    ArgMemRead,
+    /// Reads/writes only through pointer arguments (`memory(argmem: readwrite)`).
+    ArgMemReadWrite,
+}
+
+/// Function-level LLVM optimization attributes for `fn` and `extern fn` declarations.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnAttrs {
+    /// Memory side-effect classification (`memory(...)`).
+    pub memory: MemoryEffect,
+    /// Guarantees the function always returns (no infinite loop / divergence without UB).
+    pub willreturn: bool,
+    /// Safe to hoist/speculatively execute without introducing UB (`speculatable`).
+    pub speculatable: bool,
+    /// Return value is guaranteed not to be `undef` or `poison` (`noundef`).
+    pub ret_noundef: bool,
+}
+
+impl FnAttrs {
+    pub const fn new() -> Self {
+        Self {
+            memory: MemoryEffect::Default,
+            willreturn: false,
+            speculatable: false,
+            ret_noundef: false,
+        }
+    }
+
+    pub const fn is_default(self) -> bool {
+        matches!(self.memory, MemoryEffect::Default)
+            && !self.willreturn
+            && !self.speculatable
+            && !self.ret_noundef
+    }
+}
+
+/// Loop unrolling optimization hint attached to a loop back-edge branch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UnrollHint {
+    Disable,
+    Full,
+    Count(u32),
+}
+
+/// LLVM `!llvm.loop.*` optimization hints attached to a `br` / `br_if` back-edge block.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LoopHint {
+    /// `Some(true)` -> `llvm.loop.vectorize.enable true`, `Some(false)` -> `false`.
+    pub vectorize: Option<bool>,
+    /// Optional explicit SIMD vectorization width (`llvm.loop.vectorize.width`).
+    pub vectorize_width: Option<u32>,
+    /// Optional loop interleave count (`llvm.loop.interleave.count`).
+    pub interleave_count: Option<u32>,
+    /// Optional loop unroll hint (`disable`, `full`, or explicit count).
+    pub unroll: Option<UnrollHint>,
+    /// Marks loop memory accesses as independent (`llvm.loop.parallel_accesses` / `ivdep`).
+    pub parallel: bool,
+}
+
+impl LoopHint {
+    pub const fn new() -> Self {
+        Self {
+            vectorize: None,
+            vectorize_width: None,
+            interleave_count: None,
+            unroll: None,
+            parallel: false,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.vectorize.is_none()
+            && self.vectorize_width.is_none()
+            && self.interleave_count.is_none()
+            && self.unroll.is_none()
+            && !self.parallel
+    }
+}
+
+/// Granular IEEE-754 fast-math flags for floating-point instructions (mapping 1:1 to LLVM FMF).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FastMathFlags {
+    /// Assume arguments and result are not NaN (`nnan`).
+    pub nnan: bool,
+    /// Assume arguments and result are not +/-Inf (`ninf`).
+    pub ninf: bool,
+    /// Treat sign of zero as insignificant (`nsz`).
+    pub nsz: bool,
+    /// Allow reciprocal approximations (`arcp`).
+    pub arcp: bool,
+    /// Allow floating-point contraction such as FMA fusion (`contract`).
+    pub contract: bool,
+    /// Allow approximate math functions (`afn`).
+    pub afn: bool,
+    /// Allow algebraic reassociation (`reassoc`).
+    pub reassoc: bool,
+}
+
+impl FastMathFlags {
+    pub const NONE: Self = Self {
+        nnan: false,
+        ninf: false,
+        nsz: false,
+        arcp: false,
+        contract: false,
+        afn: false,
+        reassoc: false,
+    };
+
+    pub const FAST: Self = Self {
+        nnan: true,
+        ninf: true,
+        nsz: true,
+        arcp: true,
+        contract: true,
+        afn: true,
+        reassoc: true,
+    };
+
+    pub const fn from_fast(fast: bool) -> Self {
+        if fast {
+            Self::FAST
+        } else {
+            Self::NONE
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        !self.nnan
+            && !self.ninf
+            && !self.nsz
+            && !self.arcp
+            && !self.contract
+            && !self.afn
+            && !self.reassoc
+    }
+
+    pub const fn is_fast(self) -> bool {
+        self.nnan && self.ninf && self.nsz && self.arcp && self.contract && self.afn && self.reassoc
+    }
+
+    /// Formats canonical `.brir` / LLVM fast-math flag tokens (without leading/trailing space).
+    pub fn format_tokens(self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        if self.is_fast() {
+            return "fast".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.nnan {
+            parts.push("nnan");
+        }
+        if self.ninf {
+            parts.push("ninf");
+        }
+        if self.nsz {
+            parts.push("nsz");
+        }
+        if self.arcp {
+            parts.push("arcp");
+        }
+        if self.contract {
+            parts.push("contract");
+        }
+        if self.afn {
+            parts.push("afn");
+        }
+        if self.reassoc {
+            parts.push("reassoc");
+        }
+        parts.join(" ")
+    }
+}
+
 /// Reference to either a primitive Bedrock IR scalar/vector type or a module-declared composite DWARF debug type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DebugTypeRef {
@@ -103,7 +301,7 @@ pub enum FnLinkage {
     LinkOnce,
 }
 
-/// Memory access annotations for alias analysis, alignment, volatility, and backend optimization.
+/// Memory access annotations for alias analysis, alignment, TBAA, range/nonnull, volatility, and backend optimization.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MemAttrs {
     /// Disjoint alias-region identifier. Accesses in different regions are guaranteed not to alias.
@@ -114,6 +312,12 @@ pub struct MemAttrs {
     pub volatile: bool,
     /// Guaranteed byte alignment (must be a non-zero power of two). `None` defaults to `1`.
     pub align: Option<u32>,
+    /// Loaded pointer is guaranteed non-null (`!nonnull`, valid on `load ptr` only).
+    pub nonnull: bool,
+    /// Loaded integer is guaranteed to lie in `[lo, hi)` (wrapping modular range `!range`, valid on scalar int `load` only).
+    pub range: Option<(i128, i128)>,
+    /// Optional module TBAA type tag (`!tbaa`).
+    pub tbaa: Option<TbaaTypeId>,
 }
 
 impl MemAttrs {
@@ -123,6 +327,9 @@ impl MemAttrs {
             readonly: false,
             volatile: false,
             align: None,
+            nonnull: false,
+            range: None,
+            tbaa: None,
         }
     }
 
@@ -131,8 +338,35 @@ impl MemAttrs {
         self
     }
 
+    /// Sets `align` to the natural/minimum byte alignment of `ty`, if defined.
+    pub fn with_natural_align(mut self, ty: Type) -> Self {
+        self.align = ty.min_byte_size();
+        self
+    }
+
+    pub const fn with_nonnull(mut self) -> Self {
+        self.nonnull = true;
+        self
+    }
+
+    pub const fn with_range(mut self, lo: i128, hi: i128) -> Self {
+        self.range = Some((lo, hi));
+        self
+    }
+
+    pub const fn with_tbaa(mut self, tbaa: TbaaTypeId) -> Self {
+        self.tbaa = Some(tbaa);
+        self
+    }
+
     pub const fn is_default(self) -> bool {
-        self.alias_region.is_none() && !self.readonly && !self.volatile && self.align.is_none()
+        self.alias_region.is_none()
+            && !self.readonly
+            && !self.volatile
+            && self.align.is_none()
+            && !self.nonnull
+            && self.range.is_none()
+            && self.tbaa.is_none()
     }
 }
 
@@ -238,6 +472,8 @@ pub enum ParamAttr {
         nonnull: bool,
         dereferenceable: u32,
     },
+    /// Parameter value is guaranteed not to be `undef` or `poison` (`noundef`).
+    NoUndef,
 }
 
 impl fmt::Display for ParamAttr {
@@ -275,6 +511,7 @@ impl fmt::Display for ParamAttr {
                     f.write_str(")")
                 }
             }
+            ParamAttr::NoUndef => f.write_str("noundef"),
         }
     }
 }
@@ -422,6 +659,20 @@ pub enum Type {
     V2F64,
     /// 4-lane x 64-bit float SIMD vector (256-bit).
     V4F64,
+    /// Scalable 16*vscale x 8-bit unsigned SIMD vector (ARM SVE / RISC-V RVV).
+    NxV16U8,
+    /// Scalable 8*vscale x 16-bit signed SIMD vector.
+    NxV8I16,
+    /// Scalable 8*vscale x 16-bit unsigned SIMD vector.
+    NxV8U16,
+    /// Scalable 4*vscale x 32-bit signed SIMD vector.
+    NxV4I32,
+    /// Scalable 2*vscale x 64-bit signed SIMD vector.
+    NxV2I64,
+    /// Scalable 4*vscale x 32-bit float SIMD vector.
+    NxV4F32,
+    /// Scalable 2*vscale x 64-bit float SIMD vector.
+    NxV2F64,
     /// High-level Struct-of-Arrays table handle (lowered to columnar buffers by `bedrock-opt`).
     Soa(SoaId),
     /// High-level lazy data stream (fused & lowered to zero-allocation loops by `bedrock-opt`).
@@ -455,6 +706,23 @@ impl Type {
         self.is_int() || self == Type::Ptr
     }
 
+    pub fn is_scalable_vec(self) -> bool {
+        matches!(
+            self,
+            Type::NxV16U8
+                | Type::NxV8I16
+                | Type::NxV8U16
+                | Type::NxV4I32
+                | Type::NxV2I64
+                | Type::NxV4F32
+                | Type::NxV2F64
+        )
+    }
+
+    pub fn is_fixed_vec(self) -> bool {
+        self.is_vec() && !self.is_scalable_vec()
+    }
+
     pub fn is_int_vec(self) -> bool {
         matches!(
             self,
@@ -468,6 +736,11 @@ impl Type {
                 | Type::V16I32
                 | Type::V2I64
                 | Type::V4I64
+                | Type::NxV16U8
+                | Type::NxV8I16
+                | Type::NxV8U16
+                | Type::NxV4I32
+                | Type::NxV2I64
         )
     }
 
@@ -479,6 +752,8 @@ impl Type {
             Type::V16F32 => Some(Type::V16I32),
             Type::V2F64 => Some(Type::V2I64),
             Type::V4F64 => Some(Type::V4I64),
+            Type::NxV4F32 => Some(Type::NxV4I32),
+            Type::NxV2F64 => Some(Type::NxV2I64),
             _ => None,
         }
     }
@@ -486,7 +761,13 @@ impl Type {
     pub fn is_float_vec(self) -> bool {
         matches!(
             self,
-            Type::V4F32 | Type::V8F32 | Type::V16F32 | Type::V2F64 | Type::V4F64
+            Type::V4F32
+                | Type::V8F32
+                | Type::V16F32
+                | Type::V2F64
+                | Type::V4F64
+                | Type::NxV4F32
+                | Type::NxV2F64
         )
     }
 
@@ -500,17 +781,18 @@ impl Type {
 
     pub fn vec_elem(self) -> Option<Type> {
         match self {
-            Type::V16U8 | Type::V32U8 | Type::V64U8 => Some(Type::U8),
-            Type::V8I16 => Some(Type::I16),
-            Type::V8U16 => Some(Type::U16),
-            Type::V4I32 | Type::V8I32 | Type::V16I32 => Some(Type::I32),
-            Type::V2I64 | Type::V4I64 => Some(Type::I64),
-            Type::V4F32 | Type::V8F32 | Type::V16F32 => Some(Type::F32),
-            Type::V2F64 | Type::V4F64 => Some(Type::F64),
+            Type::V16U8 | Type::V32U8 | Type::V64U8 | Type::NxV16U8 => Some(Type::U8),
+            Type::V8I16 | Type::NxV8I16 => Some(Type::I16),
+            Type::V8U16 | Type::NxV8U16 => Some(Type::U16),
+            Type::V4I32 | Type::V8I32 | Type::V16I32 | Type::NxV4I32 => Some(Type::I32),
+            Type::V2I64 | Type::V4I64 | Type::NxV2I64 => Some(Type::I64),
+            Type::V4F32 | Type::V8F32 | Type::V16F32 | Type::NxV4F32 => Some(Type::F32),
+            Type::V2F64 | Type::V4F64 | Type::NxV2F64 => Some(Type::F64),
             _ => None,
         }
     }
 
+    /// Returns the exact lane count for fixed-width SIMD vectors (`None` for scalable vectors).
     pub fn vec_lanes(self) -> Option<u32> {
         match self {
             Type::V2I64 | Type::V2F64 => Some(2),
@@ -521,6 +803,17 @@ impl Type {
             Type::V64U8 => Some(64),
             _ => None,
         }
+    }
+
+    /// Returns the lane count for fixed vectors or the minimum (`vscale=1`) lane count for scalable vectors.
+    pub fn vec_min_lanes(self) -> Option<u32> {
+        self.vec_lanes().or(match self {
+            Type::NxV2I64 | Type::NxV2F64 => Some(2),
+            Type::NxV4I32 | Type::NxV4F32 => Some(4),
+            Type::NxV8I16 | Type::NxV8U16 => Some(8),
+            Type::NxV16U8 => Some(16),
+            _ => None,
+        })
     }
 
     pub fn bitmask_type(self) -> Option<Type> {
@@ -559,7 +852,16 @@ impl Type {
 
     pub fn byte_size(self) -> Option<u32> {
         match self {
-            Type::Void | Type::Stream(_) | Type::Region => None,
+            Type::Void
+            | Type::Stream(_)
+            | Type::Region
+            | Type::NxV16U8
+            | Type::NxV8I16
+            | Type::NxV8U16
+            | Type::NxV4I32
+            | Type::NxV2I64
+            | Type::NxV4F32
+            | Type::NxV2F64 => None,
             Type::Bool | Type::I8 | Type::U8 => Some(1),
             Type::I16 | Type::U16 => Some(2),
             Type::I32 | Type::U32 | Type::F32 => Some(4),
@@ -576,6 +878,15 @@ impl Type {
             Type::V32U8 | Type::V8I32 | Type::V4I64 | Type::V8F32 | Type::V4F64 => Some(32),
             Type::V64U8 | Type::V16I32 | Type::V16F32 => Some(64),
         }
+    }
+
+    /// Returns `byte_size` for fixed-size types, or the minimum (`vscale=1`) byte size for scalable vectors.
+    pub fn min_byte_size(self) -> Option<u32> {
+        self.byte_size().or(if self.is_scalable_vec() {
+            Some(16)
+        } else {
+            None
+        })
     }
 }
 
@@ -612,6 +923,13 @@ impl fmt::Display for Type {
             Type::V16F32 => f.write_str("v16f32"),
             Type::V2F64 => f.write_str("v2f64"),
             Type::V4F64 => f.write_str("v4f64"),
+            Type::NxV16U8 => f.write_str("nxv16u8"),
+            Type::NxV8I16 => f.write_str("nxv8i16"),
+            Type::NxV8U16 => f.write_str("nxv8u16"),
+            Type::NxV4I32 => f.write_str("nxv4i32"),
+            Type::NxV2I64 => f.write_str("nxv2i64"),
+            Type::NxV4F32 => f.write_str("nxv4f32"),
+            Type::NxV2F64 => f.write_str("nxv2f64"),
             Type::Soa(id) => write!(f, "soa#{}", id.0),
             Type::Stream(elem) => write!(f, "stream<{elem}>"),
             Type::Region => f.write_str("region"),
@@ -939,33 +1257,34 @@ pub enum Inst {
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// `%dst = <fneg|fabs|fsqrt> %val` (supports `f32`, `f64`, and float SIMD vectors)
+    /// `%dst = <fneg|fabs|fsqrt> [fmf...] %val` (supports `f32`, `f64`, and float SIMD vectors)
     FloatUnary {
         dst: ValueId,
         op: FloatUnaryOp,
         val: ValueId,
+        fmf: FastMathFlags,
     },
-    /// `%dst = <fadd|fsub|fmul|fdiv|fmin|fmax> [fast] %lhs, %rhs` (supports `f32`, `f64`, and float SIMD vectors)
+    /// `%dst = <fadd|fsub|fmul|fdiv|fmin|fmax> [fmf...] %lhs, %rhs` (supports `f32`, `f64`, and float SIMD vectors)
     FloatBin {
         dst: ValueId,
         op: FloatBinOp,
         lhs: ValueId,
         rhs: ValueId,
-        fast: bool,
+        fmf: FastMathFlags,
     },
-    /// `%dst = fma [fast] %a, %b, %c` (`a * b + c`; supports `f32`, `f64`, and `v4f32`)
+    /// `%dst = fma [fmf...] %a, %b, %c` (`a * b + c`; supports `f32`, `f64`, and float SIMD vectors)
     Fma {
         dst: ValueId,
         a: ValueId,
         b: ValueId,
         c: ValueId,
-        fast: bool,
+        fmf: FastMathFlags,
     },
-    /// `%dst = vreduce_add [fast] %vec` (horizontal sum of `v4f32` -> `f32`)
+    /// `%dst = vreduce_add [fmf...] %vec` (horizontal sum of SIMD vector)
     VReduceAdd {
         dst: ValueId,
         val: ValueId,
-        fast: bool,
+        fmf: FastMathFlags,
     },
     /// `%dst = <f16_to_f32|f32_to_f16|bf16_to_f32|f32_to_bf16> %val` (`u16` <-> `f32`)
     HalfConvert {
@@ -979,6 +1298,21 @@ pub enum Inst {
         message: String,
         loc: Option<SourceLoc>,
     },
+    /// `assume %cond` (optimization assumption lowered to `@llvm.assume`; `%cond == false` is UB)
+    Assume { cond: ValueId },
+    /// `%dst = vscale <i32|u32|i64|u64>` (runtime hardware scalable-vector multiplier `@llvm.vscale`)
+    VScale { dst: ValueId, ty: Type },
+    /// `[%d0, ... = ] asm [sideeffect] [alignstack] [inteldialect] "tpl", "cons" (%args...) [-> RetTy]`
+    InlineAsm {
+        dsts: Vec<ValueId>,
+        template: String,
+        constraints: String,
+        args: Vec<ValueId>,
+        ret_tys: Vec<Type>,
+        side_effects: bool,
+        align_stack: bool,
+        intel_dialect: bool,
+    },
     /// `%dst = icmp <pred> %lhs, %rhs` -> `bool` (scalar) or same vector mask type (SIMD)
     Icmp {
         dst: ValueId,
@@ -986,12 +1320,13 @@ pub enum Inst {
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// `%dst = fcmp <pred> %lhs, %rhs` -> `bool`
+    /// `%dst = fcmp [fmf...] <pred> %lhs, %rhs` -> `bool` (or SIMD int mask vector)
     Fcmp {
         dst: ValueId,
         op: FcmpOp,
         lhs: ValueId,
         rhs: ValueId,
+        fmf: FastMathFlags,
     },
     /// `%dst = select %cond, %then_val, %else_val`
     Select {
@@ -1355,7 +1690,8 @@ impl Inst {
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
             | Inst::RegionEnter { dst }
-            | Inst::RegionAlloc { dst, .. } => std::slice::from_ref(dst),
+            | Inst::RegionAlloc { dst, .. }
+            | Inst::VScale { dst, .. } => std::slice::from_ref(dst),
             Inst::Store { .. }
             | Inst::Memcpy { .. }
             | Inst::Memmove { .. }
@@ -1365,9 +1701,12 @@ impl Inst {
             | Inst::SoaFree { .. }
             | Inst::SoaStore { .. }
             | Inst::RegionExit { .. }
-            | Inst::TrapIf { .. } => &[],
+            | Inst::TrapIf { .. }
+            | Inst::Assume { .. } => &[],
             Inst::IntOverflow { dsts, .. } | Inst::AtomicCmpxchg { dsts, .. } => dsts.as_slice(),
-            Inst::Call { dsts, .. } | Inst::CallIndirect { dsts, .. } => dsts.as_slice(),
+            Inst::Call { dsts, .. }
+            | Inst::CallIndirect { dsts, .. }
+            | Inst::InlineAsm { dsts, .. } => dsts.as_slice(),
         }
     }
 
@@ -1384,7 +1723,8 @@ impl Inst {
             | Inst::DataAddr { .. }
             | Inst::FuncAddr { .. }
             | Inst::TailFuncAddr { .. }
-            | Inst::RegionEnter { .. } => {}
+            | Inst::RegionEnter { .. }
+            | Inst::VScale { .. } => {}
             Inst::IntBin { lhs, rhs, .. }
             | Inst::IntOverflow { lhs, rhs, .. }
             | Inst::FloatBin { lhs, rhs, .. }
@@ -1401,7 +1741,12 @@ impl Inst {
             Inst::FloatUnary { val, .. }
             | Inst::VReduceAdd { val, .. }
             | Inst::HalfConvert { val, .. } => f(*val),
-            Inst::TrapIf { cond, .. } => f(*cond),
+            Inst::TrapIf { cond, .. } | Inst::Assume { cond } => f(*cond),
+            Inst::InlineAsm { args, .. } => {
+                for &a in args {
+                    f(a);
+                }
+            }
             Inst::Select {
                 cond,
                 then_val,
@@ -1569,7 +1914,8 @@ impl Inst {
             | Inst::DataAddr { .. }
             | Inst::FuncAddr { .. }
             | Inst::TailFuncAddr { .. }
-            | Inst::RegionEnter { .. } => {}
+            | Inst::RegionEnter { .. }
+            | Inst::VScale { .. } => {}
             Inst::IntBin { lhs, rhs, .. }
             | Inst::IntOverflow { lhs, rhs, .. }
             | Inst::FloatBin { lhs, rhs, .. }
@@ -1586,7 +1932,12 @@ impl Inst {
             Inst::FloatUnary { val, .. }
             | Inst::VReduceAdd { val, .. }
             | Inst::HalfConvert { val, .. } => f(val),
-            Inst::TrapIf { cond, .. } => f(cond),
+            Inst::TrapIf { cond, .. } | Inst::Assume { cond } => f(cond),
+            Inst::InlineAsm { args, .. } => {
+                for a in args {
+                    f(a);
+                }
+            }
             Inst::Select {
                 cond,
                 then_val,
@@ -1798,7 +2149,8 @@ impl Inst {
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
             | Inst::RegionEnter { dst }
-            | Inst::RegionAlloc { dst, .. } => f(dst),
+            | Inst::RegionAlloc { dst, .. }
+            | Inst::VScale { dst, .. } => f(dst),
             Inst::Store { .. }
             | Inst::Memcpy { .. }
             | Inst::Memmove { .. }
@@ -1808,13 +2160,16 @@ impl Inst {
             | Inst::SoaFree { .. }
             | Inst::SoaStore { .. }
             | Inst::RegionExit { .. }
-            | Inst::TrapIf { .. } => {}
+            | Inst::TrapIf { .. }
+            | Inst::Assume { .. } => {}
             Inst::IntOverflow { dsts, .. } | Inst::AtomicCmpxchg { dsts, .. } => {
                 for d in dsts {
                     f(d);
                 }
             }
-            Inst::Call { dsts, .. } | Inst::CallIndirect { dsts, .. } => {
+            Inst::Call { dsts, .. }
+            | Inst::CallIndirect { dsts, .. }
+            | Inst::InlineAsm { dsts, .. } => {
                 for d in dsts {
                     f(d);
                 }
@@ -2051,6 +2406,8 @@ pub struct Block {
     pub term: Term,
     /// Optional `SourceLoc` attached to `term` for DWARF line attribution.
     pub term_loc: Option<SourceLoc>,
+    /// Optional `!llvm.loop.*` optimization hints attached to a `br` / `br_if` back-edge terminator.
+    pub loop_hint: Option<LoopHint>,
 }
 
 impl Block {
@@ -2063,6 +2420,7 @@ impl Block {
             inst_locs: Vec::new(),
             term: Term::Unterminated,
             term_loc: None,
+            loop_hint: None,
         }
     }
 
@@ -2080,6 +2438,7 @@ impl Block {
             inst_locs: Vec::new(),
             term,
             term_loc: None,
+            loop_hint: None,
         }
     }
 
@@ -2219,6 +2578,8 @@ pub struct ExternFn {
     /// Whether this extern accepts C variadic arguments (`...`).
     pub variadic: bool,
     pub rets: Vec<Type>,
+    /// Optional LLVM optimization attributes (`pure`/`readonly`/`willreturn`/`speculatable`/`noundef`).
+    pub attrs: FnAttrs,
 }
 
 impl ExternFn {
@@ -2246,6 +2607,8 @@ pub struct Function {
     pub param_attrs: Vec<Option<ParamAttr>>,
     /// Return types (`empty` = `void`, `len == 1` = single return, `len > 1` = multi-value return).
     pub rets: Vec<Type>,
+    /// Optional LLVM optimization attributes (`pure`/`readonly`/`willreturn`/`speculatable`/`noundef`).
+    pub attrs: FnAttrs,
     pub blocks: Vec<Block>,
     /// Dense table mapping `ValueId.0` -> `Type`.
     pub value_types: Vec<Type>,
@@ -2279,6 +2642,7 @@ impl Function {
             params: Vec::new(),
             param_attrs: Vec::new(),
             rets,
+            attrs: FnAttrs::default(),
             blocks: Vec::new(),
             value_types: Vec::new(),
             value_names: Vec::new(),
@@ -2377,6 +2741,7 @@ pub struct Module {
     pub data: Vec<DataDecl>,
     pub soas: Vec<SoaSchema>,
     pub debug_types: Vec<DebugTypeDecl>,
+    pub tbaa_types: Vec<TbaaTypeDecl>,
     pub externs: Vec<ExternFn>,
     pub functions: Vec<Function>,
 }
@@ -2430,6 +2795,17 @@ impl Module {
             .iter()
             .position(|d| d.name == name)
             .map(|i| DebugTypeId(i as u32))
+    }
+
+    pub fn tbaa_type(&self, id: TbaaTypeId) -> Option<&TbaaTypeDecl> {
+        self.tbaa_types.get(id.0 as usize)
+    }
+
+    pub fn find_tbaa_type(&self, name: &str) -> Option<TbaaTypeId> {
+        self.tbaa_types
+            .iter()
+            .position(|t| t.name == name)
+            .map(|i| TbaaTypeId(i as u32))
     }
 
     pub fn find_extern(&self, name: &str) -> Option<ExternId> {
@@ -2493,6 +2869,7 @@ impl Module {
             param_attrs: Vec::new(),
             variadic: false,
             rets,
+            attrs: FnAttrs::default(),
         });
         id
     }
