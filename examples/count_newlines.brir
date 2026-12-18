@@ -1,0 +1,138 @@
+; Example Bedrock IR (.brir) program:
+; Memory-maps the file passed as argv[1] via POSIX libc and counts newline bytes (0x0A).
+
+extern fn @open(ptr, i32) -> i32
+extern fn @lseek(i32, i64, i32) -> i64
+extern fn @mmap(ptr, u64, i32, i32, i32, i64) -> ptr
+extern fn @munmap(ptr, u64) -> i32
+extern fn @close(i32) -> i32
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+fn @count_byte(%base: ptr, %len: u64, %needle: u8) -> u64 {
+  entry:
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    br loop(%zero, %zero)
+
+  loop(%i: u64, %hits: u64):
+    %cond = icmp ult %i, %len
+    br_if %cond, body(), done(%hits)
+
+  body:
+    %addr = ptr_add %base, %i
+    %b = load u8 %addr
+    %is_eq = icmp eq %b, %needle
+    %inc = select %is_eq, %one, %zero
+    %next_hits = add %hits, %inc
+    %next_i = add %i, %one
+    br loop(%next_i, %next_hits)
+
+  done(%result: u64):
+    ret %result
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %two = iconst i32 2
+    %too_few = icmp slt %argc, %two
+    br_if %too_few, err(), open_file()
+
+  err:
+    %err_code = iconst i32 1
+    ret %err_code
+
+  open_file:
+    %off8 = iconst u64 8
+    %arg1_p = ptr_add %argv, %off8
+    %path = load ptr %arg1_p
+    %o_rdonly = iconst i32 0
+    %fd = call @open(%path, %o_rdonly)
+    %zero32 = iconst i32 0
+    %bad_fd = icmp slt %fd, %zero32
+    br_if %bad_fd, err(), get_size(%fd)
+
+  get_size(%f: i32):
+    %z64 = iconst i64 0
+    %seek_end = iconst i32 2
+    %sz_signed = call @lseek(%f, %z64, %seek_end)
+    %bad_sz = icmp slt %sz_signed, %z64
+    br_if %bad_sz, close_err(%f), check_empty(%f, %sz_signed)
+
+  close_err(%cf: i32):
+    %c0 = call @close(%cf)
+    br err()
+
+  check_empty(%ef: i32, %esz: i64):
+    %is_empty = icmp eq %esz, %z64
+    br_if %is_empty, empty_done(%ef), do_mmap(%ef, %esz)
+
+  empty_done(%df: i32):
+    %c1 = call @close(%df)
+    %zu64 = iconst u64 0
+    call @print_u64(%zu64)
+    %ok0 = iconst i32 0
+    ret %ok0
+
+  do_mmap(%mf: i32, %msz: i64):
+    %len = bitcast u64 %msz
+    %null = iconst ptr 0
+    %prot_read = iconst i32 1
+    %map_private = iconst i32 2
+    %base = call @mmap(%null, %len, %prot_read, %map_private, %mf, %z64)
+    %c2 = call @close(%mf)
+    %map_failed_i = iconst i64 -1
+    %map_failed = int_to_ptr %map_failed_i
+    %bad_map = icmp eq %base, %map_failed
+    br_if %bad_map, err(), scan(%base, %len)
+
+  scan(%ptr: ptr, %flen: u64):
+    %nl = iconst u8 10
+    %hits = call @count_byte(%ptr, %flen, %nl)
+    call @print_u64(%hits)
+    %u = call @munmap(%ptr, %flen)
+    %ok = iconst i32 0
+    ret %ok
+}

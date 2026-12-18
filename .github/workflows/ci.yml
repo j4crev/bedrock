@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: macOS aarch64
+            os: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang & lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Run workspace tests (debug, warnings as errors)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+      - name: Run workspace tests (release)
+        run: cargo test --workspace --release
+
+      - name: Run standalone MiniLang showcase tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path examples/minilang/Cargo.toml
+
+      - name: Verify all .brir examples
+        run: |
+          set -euo pipefail
+          for f in examples/*.brir examples/benchmarks/*.brir; do
+            echo "Checking $f"
+            ./target/release/bedrock check "$f"
+          done

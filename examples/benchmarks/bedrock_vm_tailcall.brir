@@ -1,0 +1,301 @@
+; Guaranteed Direct-Threaded Tail-Call Bytecode VM Dispatch Benchmark in Bedrock IR (.brir):
+; Executes 50,000,000 bytecode opcodes (5M loop iterations x 10 ops) via direct-threaded
+; `tail fn` opcode handlers + `tail_func_addr` + `tail_call_indirect` (`CallConv::Tail` /
+; LLVM `musttail call tailcc`). Each handler fetches the next opcode
+; and jumps directly through the handler table with its own indirect-branch predictor slot,
+; proving zero stack growth and fast threaded dispatch vs C `switch` / computed-goto.
+
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+tail fn @op_halt(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    ret %acc
+}
+
+tail fn @op_add_imm(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %two = iconst u64 2
+    %sh3 = iconst u64 3
+    %p1 = add %pc, %one
+    %ip = ptr_add %code, %p1
+    %imm8 = load u8 %ip [region=1, readonly]
+    %imm = zext u64 %imm8
+    %nacc = add %acc, %imm
+    %npc = add %pc, %two
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %sh3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @op_sub_imm(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %two = iconst u64 2
+    %sh3 = iconst u64 3
+    %p1 = add %pc, %one
+    %ip = ptr_add %code, %p1
+    %imm8 = load u8 %ip [region=1, readonly]
+    %imm = zext u64 %imm8
+    %nacc = sub %acc, %imm
+    %npc = add %pc, %two
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %sh3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @op_mul_step(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %three = iconst u64 3
+    %t = mul %acc, %three
+    %nacc = add %t, %reg
+    %npc = add %pc, %one
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %three
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @op_xor_reg(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %sh3 = iconst u64 3
+    %nacc = xor %acc, %reg
+    %npc = add %pc, %one
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %sh3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %nacc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @op_shift_mix(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %s7 = iconst u64 7
+    %s3 = iconst u64 3
+    %shr = ushr %acc, %s7
+    %nreg = xor %reg, %shr
+    %shl = shl %nreg, %s3
+    %nacc = add %acc, %shl
+    %npc = add %pc, %one
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %s3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %nacc, %nreg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @op_dec_loop(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %ncnt = sub %cnt, %one
+    %cont = icmp ne %ncnt, %zero
+    br_if %cont, loop_back(), fall_out()
+
+  loop_back:
+    %sh3 = iconst u64 3
+    %p1 = add %pc, %one
+    %ip = ptr_add %code, %p1
+    %tgt8 = load u8 %ip [region=1, readonly]
+    %npc = zext u64 %tgt8
+    %np = ptr_add %code, %npc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %sh3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %npc, %acc, %reg, %ncnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+
+  fall_out:
+    %two = iconst u64 2
+    %sh3b = iconst u64 3
+    %npc2 = add %pc, %two
+    %np2 = ptr_add %code, %npc2
+    %nop8b = load u8 %np2 [region=1, readonly]
+    %nopb = zext u64 %nop8b
+    %toff2 = shl %nopb, %sh3b
+    %tp2 = ptr_add %tbl, %toff2
+    %fn2 = load ptr %tp2 [region=2, readonly]
+    tail_call_indirect %fn2(%code, %npc2, %acc, %reg, %ncnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+tail fn @vm_enter(%code: ptr, %pc: u64, %acc: u64, %reg: u64, %cnt: u64, %tbl: ptr) -> u64 {
+  entry:
+    %sh3 = iconst u64 3
+    %np = ptr_add %code, %pc
+    %nop8 = load u8 %np [region=1, readonly]
+    %nop = zext u64 %nop8
+    %toff = shl %nop, %sh3
+    %tp = ptr_add %tbl, %toff
+    %fn = load ptr %tp [region=2, readonly]
+    tail_call_indirect %fn(%code, %pc, %acc, %reg, %cnt, %tbl) : (ptr, u64, u64, u64, u64, ptr) -> u64
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %code = stack_alloc 16, align 16
+    %tbl = stack_alloc 64, align 64
+
+    ; Populate direct-threaded handler table (indices 0..6).
+    %f0 = tail_func_addr @op_halt
+    %f1 = tail_func_addr @op_add_imm
+    %f2 = tail_func_addr @op_sub_imm
+    %f3 = tail_func_addr @op_mul_step
+    %f4 = tail_func_addr @op_xor_reg
+    %f5 = tail_func_addr @op_shift_mix
+    %f6 = tail_func_addr @op_dec_loop
+
+    %t8 = iconst u64 8
+    %t16 = iconst u64 16
+    %t24 = iconst u64 24
+    %t32 = iconst u64 32
+    %t40 = iconst u64 40
+    %t48 = iconst u64 48
+    store ptr %tbl, %f0
+    %tp1 = ptr_add %tbl, %t8
+    store ptr %tp1, %f1
+    %tp2 = ptr_add %tbl, %t16
+    store ptr %tp2, %f2
+    %tp3 = ptr_add %tbl, %t24
+    store ptr %tp3, %f3
+    %tp4 = ptr_add %tbl, %t32
+    store ptr %tp4, %f4
+    %tp5 = ptr_add %tbl, %t40
+    store ptr %tp5, %f5
+    %tp6 = ptr_add %tbl, %t48
+    store ptr %tp6, %f6
+
+    ; Emit 15-byte bytecode program:
+    ; [ADD_IMM 13, XOR_REG, MUL_STEP, SHIFT_MIX, SUB_IMM 7, XOR_REG, ADD_IMM 29, SHIFT_MIX, MUL_STEP, DEC_LOOP 0, HALT]
+    %b0 = iconst u8 1
+    %b1 = iconst u8 13
+    %b2 = iconst u8 4
+    %b3 = iconst u8 3
+    %b4 = iconst u8 5
+    %b5 = iconst u8 2
+    %b6 = iconst u8 7
+    %b7 = iconst u8 4
+    %b8 = iconst u8 1
+    %b9 = iconst u8 29
+    %b10 = iconst u8 5
+    %b11 = iconst u8 3
+    %b12 = iconst u8 6
+    %b13 = iconst u8 0
+    %b14 = iconst u8 0
+
+    %o1 = iconst u64 1
+    %o2 = iconst u64 2
+    %o3 = iconst u64 3
+    %o4 = iconst u64 4
+    %o5 = iconst u64 5
+    %o6 = iconst u64 6
+    %o7 = iconst u64 7
+    %o8 = iconst u64 8
+    %o9 = iconst u64 9
+    %o10 = iconst u64 10
+    %o11 = iconst u64 11
+    %o12 = iconst u64 12
+    %o13 = iconst u64 13
+    %o14 = iconst u64 14
+
+    store u8 %code, %b0
+    %p1 = ptr_add %code, %o1
+    store u8 %p1, %b1
+    %p2 = ptr_add %code, %o2
+    store u8 %p2, %b2
+    %p3 = ptr_add %code, %o3
+    store u8 %p3, %b3
+    %p4 = ptr_add %code, %o4
+    store u8 %p4, %b4
+    %p5 = ptr_add %code, %o5
+    store u8 %p5, %b5
+    %p6 = ptr_add %code, %o6
+    store u8 %p6, %b6
+    %p7 = ptr_add %code, %o7
+    store u8 %p7, %b7
+    %p8 = ptr_add %code, %o8
+    store u8 %p8, %b8
+    %p9 = ptr_add %code, %o9
+    store u8 %p9, %b9
+    %p10 = ptr_add %code, %o10
+    store u8 %p10, %b10
+    %p11 = ptr_add %code, %o11
+    store u8 %p11, %b11
+    %p12 = ptr_add %code, %o12
+    store u8 %p12, %b12
+    %p13 = ptr_add %code, %o13
+    store u8 %p13, %b13
+    %p14 = ptr_add %code, %o14
+    store u8 %p14, %b14
+
+    %pc0 = iconst u64 0
+    %acc0 = iconst u64 1
+    ; 0x9e3779b97f4a7c15 == -7046029254386353131i64
+    %reg0 = iconst u64 -7046029254386353131
+    %iters = iconst u64 5000000
+    %res = call @vm_enter(%code, %pc0, %acc0, %reg0, %iters, %tbl)
+    call @print_u64(%res)
+    %ok = iconst i32 0
+    ret %ok
+}

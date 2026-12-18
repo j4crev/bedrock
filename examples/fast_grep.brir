@@ -1,0 +1,241 @@
+; Fast literal-string grep (`fast_grep <pattern> <file>`) in Bedrock High IR (.brir).
+; Uses POSIX `open`/`lseek`/`mmap` + declarative `stream_slice u8` + `stream_find_eq`
+; (lowered by `bedrock-opt` to pure-IR 128B/64B/16B OR-skip SIMD + `ctz`),
+; 64 KiB stack-buffered stdout (`stack_alloc` + `memcpy`), and libc `memcmp`/`write`.
+
+data @nl_str = "\n"
+data @usage_err = "usage: fast_grep <pattern> <file>\n"
+
+extern fn @open(ptr, i32) -> i32
+extern fn @lseek(i32, i64, i32) -> i64
+extern fn @mmap(ptr, u64, i32, i32, i32, i64) -> ptr
+extern fn @munmap(ptr, u64) -> i32
+extern fn @close(i32) -> i32
+extern fn @write(i32, ptr, u64) -> i64
+extern fn @strlen(ptr) -> u64
+extern fn @memcmp(ptr, ptr, u64) -> i32
+
+fn @write_all(%fd: i32, %buf: ptr, %len: u64) -> void {
+  entry:
+    %zero = iconst u64 0
+    %zero64 = iconst i64 0
+    br wloop(%zero)
+
+  wloop(%off: u64):
+    %more = icmp ult %off, %len
+    br_if %more, wstep(), wdone()
+
+  wstep:
+    %p = ptr_add %buf, %off
+    %rem = sub %len, %off
+    %n = call @write(%fd, %p, %rem)
+    %bad = icmp sle %n, %zero64
+    br_if %bad, wdone(), wadv(%n)
+
+  wadv(%written: i64):
+    %wu = bitcast u64 %written
+    %next = add %off, %wu
+    br wloop(%next)
+
+  wdone:
+    ret
+}
+
+fn @buf_write(%fd: i32, %obuf: ptr, %olen: u64, %src: ptr, %slen: u64) -> u64 {
+  entry:
+    %cap = iconst u64 65536
+    %zero = iconst u64 0
+    %rem_cap = sub %cap, %olen
+    %fits = icmp ule %slen, %rem_cap
+    br_if %fits, copy_in(%olen), flush_first()
+
+  flush_first:
+    %has_pending = icmp ugt %olen, %zero
+    br_if %has_pending, do_flush(), check_direct()
+
+  do_flush:
+    call @write_all(%fd, %obuf, %olen)
+    br check_direct()
+
+  check_direct:
+    %too_big = icmp ugt %slen, %cap
+    br_if %too_big, direct_write(), copy_in(%zero)
+
+  direct_write:
+    call @write_all(%fd, %src, %slen)
+    ret %zero
+
+  copy_in(%cur: u64):
+    %dst = ptr_add %obuf, %cur
+    memcpy %dst, %src, %slen
+    %next = add %cur, %slen
+    ret %next
+}
+
+fn @grep_mem(%base: ptr, %len: u64, %pat_ptr: ptr, %plen: u64) -> void {
+  entry:
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %zero32 = iconst i32 0
+    %stdout = iconst i32 1
+    %nl = iconst u8 10
+    %obuf = stack_alloc 65536, align 16
+    %p0 = load u8 %pat_ptr
+    %last_off = sub %plen, %one
+    %plast_ptr = ptr_add %pat_ptr, %last_off
+    %plast = load u8 %plast_ptr
+    br search(%zero, %zero, %zero)
+
+  search(%pos: u64, %line_bound: u64, %olen: u64):
+    %rem = sub %len, %pos
+    %too_short = icmp ult %rem, %plen
+    br_if %too_short, done(%olen), do_find()
+
+  do_find:
+    %search_tmp = sub %rem, %plen
+    %search_len = add %search_tmp, %one
+    %cur_ptr = ptr_add %base, %pos
+    %slice = stream_slice u8 %cur_ptr, %search_len
+    %rel = stream_find_eq %slice, %p0
+    %not_found = icmp eq %rel, %search_len
+    br_if %not_found, done(%olen), check_last(%rel)
+
+  check_last(%hit_rel: u64):
+    %mpos = add %pos, %hit_rel
+    %mptr = ptr_add %base, %mpos
+    %mlast_ptr = ptr_add %mptr, %last_off
+    %mlast = load u8 %mlast_ptr
+    %last_ok = icmp eq %mlast, %plast
+    %next_pos = add %mpos, %one
+    br_if %last_ok, check_full(%mpos, %mptr, %next_pos), search(%next_pos, %line_bound, %olen)
+
+  check_full(%cmpos: u64, %cmptr: ptr, %cnext: u64):
+    %cmp = call @memcmp(%cmptr, %pat_ptr, %plen)
+    %eq = icmp eq %cmp, %zero32
+    br_if %eq, find_lstart(%cmpos), search(%cnext, %line_bound, %olen)
+
+  find_lstart(%ls: u64):
+    %at_bound = icmp ule %ls, %line_bound
+    br_if %at_bound, find_lend(%ls), check_prev(%ls)
+
+  check_prev(%pls: u64):
+    %prev = sub %pls, %one
+    %prev_ptr = ptr_add %base, %prev
+    %prev_b = load u8 %prev_ptr
+    %is_nl = icmp eq %prev_b, %nl
+    br_if %is_nl, find_lend(%pls), find_lstart(%prev)
+
+  find_lend(%line_start: u64):
+    %after_pat = add %cmpos, %plen
+    %rem_after = sub %len, %after_pat
+    %after_ptr = ptr_add %base, %after_pat
+    %tail_slice = stream_slice u8 %after_ptr, %rem_after
+    %nl_rel = stream_find_eq %tail_slice, %nl
+    %has_nl = icmp ult %nl_rel, %rem_after
+    br_if %has_nl, emit_with_nl(%nl_rel), emit_eof()
+
+  emit_with_nl(%nrel: u64):
+    %nl_pos = add %after_pat, %nrel
+    %line_end = add %nl_pos, %one
+    %line_len = sub %line_end, %line_start
+    %line_ptr = ptr_add %base, %line_start
+    %olen1 = call @buf_write(%stdout, %obuf, %olen, %line_ptr, %line_len)
+    br search(%line_end, %line_end, %olen1)
+
+  emit_eof:
+    %eof_len = sub %len, %line_start
+    %eof_ptr = ptr_add %base, %line_start
+    %olen2 = call @buf_write(%stdout, %obuf, %olen, %eof_ptr, %eof_len)
+    %nl_ptr = data_addr @nl_str
+    %olen3 = call @buf_write(%stdout, %obuf, %olen2, %nl_ptr, %one)
+    br done(%olen3)
+
+  done(%final_olen: u64):
+    %has_out = icmp ugt %final_olen, %zero
+    br_if %has_out, flush_final(), exit_grep()
+
+  flush_final:
+    call @write_all(%stdout, %obuf, %final_olen)
+    br exit_grep()
+
+  exit_grep:
+    ret
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %three = iconst i32 3
+    %too_few = icmp slt %argc, %three
+    br_if %too_few, usage(), start()
+
+  usage:
+    %stderr = iconst i32 2
+    %up = data_addr @usage_err
+    %ul = iconst u64 34
+    call @write_all(%stderr, %up, %ul)
+    %rc1 = iconst i32 1
+    ret %rc1
+
+  start:
+    %o8 = iconst u64 8
+    %o16 = iconst u64 16
+    %pat_pp = ptr_add %argv, %o8
+    %pat = load ptr %pat_pp
+    %path_pp = ptr_add %argv, %o16
+    %path = load ptr %path_pp
+    %plen = call @strlen(%pat)
+    %zero = iconst u64 0
+    %empty_pat = icmp eq %plen, %zero
+    br_if %empty_pat, ok_exit(), open_file()
+
+  open_file:
+    %o_rdonly = iconst i32 0
+    %fd = call @open(%path, %o_rdonly)
+    %z32 = iconst i32 0
+    %bad_fd = icmp slt %fd, %z32
+    br_if %bad_fd, err_exit(), get_size(%fd)
+
+  get_size(%f: i32):
+    %z64 = iconst i64 0
+    %seek_end = iconst i32 2
+    %sz = call @lseek(%f, %z64, %seek_end)
+    %bad_sz = icmp slt %sz, %z64
+    br_if %bad_sz, close_err(%f), check_empty(%f, %sz)
+
+  close_err(%cf: i32):
+    %c0 = call @close(%cf)
+    br err_exit()
+
+  check_empty(%ef: i32, %esz: i64):
+    %is_empty = icmp eq %esz, %z64
+    br_if %is_empty, close_ok(%ef), do_mmap(%ef, %esz)
+
+  close_ok(%of: i32):
+    %c1 = call @close(%of)
+    br ok_exit()
+
+  do_mmap(%mf: i32, %msz: i64):
+    %flen = bitcast u64 %msz
+    %null = iconst ptr 0
+    %prot_read = iconst i32 1
+    %map_private = iconst i32 2
+    %base = call @mmap(%null, %flen, %prot_read, %map_private, %mf, %z64)
+    %c2 = call @close(%mf)
+    %map_failed_i = iconst i64 -1
+    %map_failed = int_to_ptr %map_failed_i
+    %bad_map = icmp eq %base, %map_failed
+    br_if %bad_map, err_exit(), run_grep(%base, %flen)
+
+  run_grep(%mbase: ptr, %mlen: u64):
+    call @grep_mem(%mbase, %mlen, %pat, %plen)
+    %u = call @munmap(%mbase, %mlen)
+    br ok_exit()
+
+  ok_exit:
+    %rc0 = iconst i32 0
+    ret %rc0
+
+  err_exit:
+    %rce = iconst i32 1
+    ret %rce
+}

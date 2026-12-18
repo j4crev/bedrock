@@ -1,0 +1,16 @@
+[package]
+name = "bedrock-sdk"
+description = "Rust SDK for building compiled native languages on Bedrock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bedrock-backend.workspace = true
+bedrock-ir.workspace = true
+bedrock-opt.workspace = true
+thiserror.workspace = true

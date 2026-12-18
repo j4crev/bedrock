@@ -1,0 +1,18 @@
+[package]
+name = "bedrock-capi"
+description = "Embeddable C99 library (libbedrock) exposing Bedrock's verifier, optimizer, LLVM backend, and C ABI FFI helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "bedrock"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+bedrock-sdk.workspace = true
+bedrock-ir.workspace = true

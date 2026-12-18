@@ -1,0 +1,14 @@
+[package]
+name = "bedrock-backend"
+description = "Zero-C++-dependency pure-Rust opaque-pointer LLVM IR emitter and clang AOT backend for Bedrock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bedrock-ir.workspace = true
+thiserror.workspace = true

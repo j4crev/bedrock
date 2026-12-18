@@ -1,0 +1,97 @@
+; Struct-of-Arrays (SoA) columnar analytics example:
+; Declares a 3-column table `@Users`, populates 100,000 rows via `soa_alloc`,
+; and sums `score` for rows where `age >= 21`.
+; `bedrock-opt` automatically eliminates the unread `dead_payload` column (zero allocation/writes)
+; and tags `age` and `score` with disjoint AliasRegions (`!alias.scope`/`!noalias`).
+
+soa @Users { age: u64, score: u64, dead_payload: u64 }
+
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %n = iconst u64 100000
+    %tbl = soa_alloc @Users, %n
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %mod40 = iconst u64 40
+    %min_age = iconst u64 21
+    %dead_mul = iconst u64 999999
+    br fill(%zero)
+
+  fill(%i: u64):
+    %fcond = icmp ult %i, %n
+    br_if %fcond, fill_body(), query(%zero, %zero)
+
+  fill_body:
+    %age = urem %i, %mod40
+    %score = add %i, %one
+    %payload = mul %i, %dead_mul
+    soa_store @Users.age %tbl, %i, %age
+    soa_store @Users.score %tbl, %i, %score
+    soa_store @Users.dead_payload %tbl, %i, %payload
+    %next_i = add %i, %one
+    br fill(%next_i)
+
+  query(%j: u64, %sum: u64):
+    %qcond = icmp ult %j, %n
+    br_if %qcond, query_body(), finish(%sum)
+
+  query_body:
+    %u_age = soa_load @Users.age %tbl, %j
+    %u_score = soa_load @Users.score %tbl, %j
+    %ok_age = icmp uge %u_age, %min_age
+    %addend = select %ok_age, %u_score, %zero
+    %next_sum = add %sum, %addend
+    %next_j = add %j, %one
+    br query(%next_j, %next_sum)
+
+  finish(%total: u64):
+    call @print_u64(%total)
+    soa_free %tbl
+    %rc = iconst i32 0
+    ret %rc
+}

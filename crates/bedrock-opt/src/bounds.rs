@@ -1,0 +1,848 @@
+use std::collections::{HashMap, HashSet};
+
+use bedrock_ir::{
+    CfgInfo, Function, IcmpOp, Inst, IntBinOp, IntFlags, Module, Term, Type, ValueId,
+};
+
+/// Sound dominator-tree range & loop-bounds check elimination pass.
+///
+/// Proves and removes redundant `trap_if` bounds checks when:
+/// - A dominating conditional branch or earlier `trap_if` already proves unsigned (`ult`/`ule`/
+///   `ugt`/`uge`) or signed (`slt`/`sle`/`sgt`/`sge` + non-negativity `>= 0`) bounds;
+/// - Same-width integer `bitcast` (`i64 <-> u64`, etc.) bridges signed loop checks to unsigned
+///   bounds checks;
+/// - Monotonic loop induction parameters (`init >= 0`, `step > 0` without signed wrap) are proven
+///   non-negative;
+/// - 1-hop and constant-bound transitivity (`a <= m && m < 1023` implies `a < 1024`) proves the bound;
+/// - Safe constant offsets (`i < len - k` with proven `k <= len` implies `i + c < len` for `c <= k`);
+/// - Bitwise masks (`and %x, const`), modulo (`urem %x, const`), or `zext` prove an upper bound.
+pub fn eliminate_bounds_checks_module(module: &mut Module) {
+    for func in &mut module.functions {
+        eliminate_bounds_checks_func(func);
+    }
+}
+
+#[derive(Clone, Default)]
+struct FactSet {
+    /// `(a, b)` means unsigned `a < b` is guaranteed true (canonicalized).
+    ult: HashSet<(ValueId, ValueId)>,
+    /// `(a, b)` means unsigned `a <= b` is guaranteed true (canonicalized).
+    ule: HashSet<(ValueId, ValueId)>,
+    /// `(a, b)` means signed `a <s b` is guaranteed true (canonicalized).
+    slt: HashSet<(ValueId, ValueId)>,
+    /// `(a, b)` means signed `a <=s b` is guaranteed true (canonicalized).
+    sle: HashSet<(ValueId, ValueId)>,
+    /// Values provably `>=s 0` (non-negative in signed interpretation, canonicalized).
+    non_neg: HashSet<ValueId>,
+}
+
+struct ValueFacts {
+    icmps: HashMap<ValueId, (IcmpOp, ValueId, ValueId)>,
+    u_consts: HashMap<ValueId, u64>,
+    s_consts: HashMap<ValueId, i64>,
+    max_vals: HashMap<ValueId, u64>,
+    /// `dst -> (src, dst_ty)` for `zext`.
+    zext_of: HashMap<ValueId, (ValueId, Type)>,
+    /// `dst -> (base, c, flags)` for `add base, const_c` (non-negative `c`).
+    add_const: HashMap<ValueId, (ValueId, u64, IntFlags)>,
+    /// `dst -> (base, k)` for `sub base, const_k` (non-negative `k`).
+    sub_const: HashMap<ValueId, (ValueId, u64)>,
+    /// `dst -> canonical_src` for same-width integer `bitcast` (`i64 <-> u64`, etc.).
+    same_bits: HashMap<ValueId, ValueId>,
+}
+
+impl ValueFacts {
+    fn canon(&self, mut v: ValueId) -> ValueId {
+        let mut hops = 0;
+        while let Some(&next) = self.same_bits.get(&v) {
+            v = next;
+            hops += 1;
+            if hops > 16 {
+                break;
+            }
+        }
+        v
+    }
+}
+
+impl FactSet {
+    fn record_icmp(
+        &mut self,
+        op: IcmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        is_true: bool,
+        vf: &ValueFacts,
+    ) {
+        let lhs = vf.canon(lhs);
+        let rhs = vf.canon(rhs);
+        let effective = if is_true { op } else { invert_icmp(op) };
+        match effective {
+            IcmpOp::Ult => {
+                self.ult.insert((lhs, rhs));
+                self.ule.insert((lhs, rhs));
+            }
+            IcmpOp::Ule => {
+                self.ule.insert((lhs, rhs));
+            }
+            IcmpOp::Ugt => {
+                self.ult.insert((rhs, lhs));
+                self.ule.insert((rhs, lhs));
+            }
+            IcmpOp::Uge => {
+                self.ule.insert((rhs, lhs));
+            }
+            IcmpOp::Slt => {
+                self.slt.insert((lhs, rhs));
+                self.sle.insert((lhs, rhs));
+                // `0 <s rhs` or `-1 <s rhs` => `rhs >=s 0`
+                if vf.s_consts.get(&lhs).is_some_and(|&c| c >= -1) || self.is_non_neg(lhs, vf) {
+                    self.non_neg.insert(rhs);
+                }
+            }
+            IcmpOp::Sle => {
+                self.sle.insert((lhs, rhs));
+                // `0 <=s rhs` => `rhs >=s 0`
+                if vf.s_consts.get(&lhs).is_some_and(|&c| c >= 0) || self.is_non_neg(lhs, vf) {
+                    self.non_neg.insert(rhs);
+                }
+            }
+            IcmpOp::Sgt => {
+                self.slt.insert((rhs, lhs));
+                self.sle.insert((rhs, lhs));
+                if vf.s_consts.get(&rhs).is_some_and(|&c| c >= -1) || self.is_non_neg(rhs, vf) {
+                    self.non_neg.insert(lhs);
+                }
+            }
+            IcmpOp::Sge => {
+                self.sle.insert((rhs, lhs));
+                if vf.s_consts.get(&rhs).is_some_and(|&c| c >= 0) || self.is_non_neg(rhs, vf) {
+                    self.non_neg.insert(lhs);
+                }
+            }
+            IcmpOp::Eq | IcmpOp::Ne => {}
+        }
+    }
+
+    fn is_non_neg(&self, v: ValueId, vf: &ValueFacts) -> bool {
+        let v = vf.canon(v);
+        if self.non_neg.contains(&v) {
+            return true;
+        }
+        if vf.s_consts.get(&v).is_some_and(|&c| c >= 0) {
+            return true;
+        }
+        if let Some(&(_, dst_ty)) = vf.zext_of.get(&v) {
+            // `zext` from a strictly narrower integer type always has sign bit 0 -> non-negative.
+            if dst_ty.bit_width().unwrap_or(0) > 1 {
+                return true;
+            }
+        }
+        // `add nsw base, c` with `base >= 0` and `c >= 0` is provably non-negative.
+        if let Some(&(base, c, flags)) = vf.add_const.get(&v) {
+            if flags.nsw && c <= i64::MAX as u64 && self.is_non_neg(base, vf) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_ult(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        let b = vf.canon(b);
+        if self.ult.contains(&(a, b)) {
+            return true;
+        }
+        // Signed bridge: if `0 <=s a` and `a <s b`, then both are non-negative so `a <u b`!
+        if self.is_non_neg(a, vf) && self.has_slt_direct_or_trans(a, b, vf) {
+            return true;
+        }
+        // Constant upper bound: `max_vals[a] < const_b`
+        if let (Some(&hi), Some(&bound)) = (vf.max_vals.get(&a), vf.u_consts.get(&b)) {
+            if hi < bound {
+                return true;
+            }
+        }
+        // Constant comparison transitivity on unsigned facts: `a <u c` with `c <= bound`
+        // or `a <=u c` with `c < bound`.
+        if let Some(&bound) = vf.u_consts.get(&b) {
+            for &(x, m) in &self.ult {
+                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
+                    return true;
+                }
+            }
+            for &(x, m) in &self.ule {
+                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c < bound) {
+                    return true;
+                }
+            }
+        }
+        // 1-hop transitivity: `a <u m && m <=u b` or `a <=u m && m <u b`
+        for &(x, m) in &self.ult {
+            if x == a
+                && (self.ule.contains(&(m, b))
+                    || self.ult.contains(&(m, b))
+                    || vf.u_consts.get(&b).is_some_and(|&bound| {
+                        self.ule.iter().any(|&(y, c)| {
+                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
+                        }) || self.ult.iter().any(|&(y, c)| {
+                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
+                        })
+                    }))
+            {
+                return true;
+            }
+        }
+        for &(x, m) in &self.ule {
+            if x == a
+                && (self.ult.contains(&(m, b))
+                    || vf.u_consts.get(&b).is_some_and(|&bound| {
+                        self.ult.iter().any(|&(y, c)| {
+                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
+                        }) || self.ule.iter().any(|&(y, c)| {
+                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv < bound)
+                        })
+                    }))
+            {
+                return true;
+            }
+        }
+        // `zext` monotonicity: `zext(x) <u zext(y)` if `x <u y`
+        if let (Some(&(sx, _)), Some(&(sy, _))) = (vf.zext_of.get(&a), vf.zext_of.get(&b)) {
+            if self.ult.contains(&(vf.canon(sx), vf.canon(sy))) {
+                return true;
+            }
+        }
+        // Safe constant offset: `a = add(i, c)` and:
+        // (1) `i <u (b - k)` with `c <= k` and proven `k <=u b`
+        // (2) `b` is a constant `bound >= c` and `i <u (bound - c)` (checked via `has_ult` / signed upper bound).
+        if let Some(&(i, c, _)) = vf.add_const.get(&a) {
+            let i = vf.canon(i);
+            for (&sub_v, &(base, k)) in &vf.sub_const {
+                if vf.canon(base) == b && c <= k && self.ult.contains(&(i, vf.canon(sub_v))) {
+                    // Verify `k <=u b` so `b - k` cannot wrap.
+                    let no_underflow = self.ule.iter().any(|&(lo, hi)| {
+                        hi == b && vf.u_consts.get(&lo).is_some_and(|&lv| lv >= k)
+                    }) || self.ult.iter().any(|&(lo, hi)| {
+                        hi == b
+                            && vf
+                                .u_consts
+                                .get(&lo)
+                                .is_some_and(|&lv| lv.saturating_add(1) >= k)
+                    }) || vf.u_consts.get(&b).is_some_and(|&bv| bv >= k);
+                    if no_underflow {
+                        return true;
+                    }
+                }
+            }
+            if let Some(&bound) = vf.u_consts.get(&b) {
+                if c <= bound && self.is_non_neg(i, vf) {
+                    let max_i = (bound - c).min(i64::MAX as u64) as i64;
+                    if self.has_slt_const(i, max_i, vf) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_ule(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        let b = vf.canon(b);
+        if self.ule.contains(&(a, b)) || self.has_ult(a, b, vf) {
+            return true;
+        }
+        if self.is_non_neg(a, vf) && self.has_sle_direct_or_trans(a, b, vf) {
+            return true;
+        }
+        if let (Some(&hi), Some(&bound)) = (vf.max_vals.get(&a), vf.u_consts.get(&b)) {
+            if hi <= bound {
+                return true;
+            }
+        }
+        if let Some(&bound) = vf.u_consts.get(&b) {
+            for &(x, m) in &self.ule {
+                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
+                    return true;
+                }
+            }
+        }
+        for &(x, m) in &self.ule {
+            if x == a && self.ule.contains(&(m, b)) {
+                return true;
+            }
+        }
+        if let (Some(&(sx, _)), Some(&(sy, _))) = (vf.zext_of.get(&a), vf.zext_of.get(&b)) {
+            if self.ule.contains(&(vf.canon(sx), vf.canon(sy))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true if `a <s bound` is provable via direct or 1-hop signed facts against constants.
+    fn has_slt_const(&self, a: ValueId, bound: i64, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        if vf.s_consts.get(&a).is_some_and(|&ca| ca < bound) {
+            return true;
+        }
+        for &(x, m) in &self.slt {
+            if x == a {
+                if vf.s_consts.get(&m).is_some_and(|&cm| cm <= bound) {
+                    return true;
+                }
+                for &(y, c) in &self.sle {
+                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
+                        return true;
+                    }
+                }
+                for &(y, c) in &self.slt {
+                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for &(x, m) in &self.sle {
+            if x == a {
+                if vf.s_consts.get(&m).is_some_and(|&cm| cm < bound) {
+                    return true;
+                }
+                for &(y, c) in &self.slt {
+                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
+                        return true;
+                    }
+                }
+                for &(y, c) in &self.sle {
+                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc < bound) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_slt_direct_or_trans(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        let b = vf.canon(b);
+        if self.slt.contains(&(a, b)) {
+            return true;
+        }
+        if let Some(&cb) = vf.s_consts.get(&b) {
+            if self.has_slt_const(a, cb, vf) {
+                return true;
+            }
+        }
+        for &(x, m) in &self.slt {
+            if x == a && (self.sle.contains(&(m, b)) || self.slt.contains(&(m, b))) {
+                return true;
+            }
+        }
+        for &(x, m) in &self.sle {
+            if x == a && self.slt.contains(&(m, b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_sle_direct_or_trans(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        let b = vf.canon(b);
+        if self.sle.contains(&(a, b)) || self.has_slt_direct_or_trans(a, b, vf) {
+            return true;
+        }
+        if let Some(&cb) = vf.s_consts.get(&b) {
+            if vf.s_consts.get(&a).is_some_and(|&ca| ca <= cb) {
+                return true;
+            }
+            for &(x, m) in &self.sle {
+                if x == a {
+                    if vf.s_consts.get(&m).is_some_and(|&cm| cm <= cb) {
+                        return true;
+                    }
+                    for &(y, c) in &self.sle {
+                        if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= cb) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for &(x, m) in &self.sle {
+            if x == a && self.sle.contains(&(m, b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_provably_false(&self, op: IcmpOp, lhs: ValueId, rhs: ValueId, vf: &ValueFacts) -> bool {
+        let lhs = vf.canon(lhs);
+        let rhs = vf.canon(rhs);
+        match op {
+            // `trap_if (idx >=u len)` is provably false if `idx <u len`.
+            IcmpOp::Uge => self.has_ult(lhs, rhs, vf),
+            // `trap_if (idx >u len)` is provably false if `idx <=u len`.
+            IcmpOp::Ugt => self.has_ule(lhs, rhs, vf),
+            // `trap_if (len <=u idx)` is provably false if `idx <u len`.
+            IcmpOp::Ule => self.has_ult(rhs, lhs, vf),
+            // `trap_if (len <u idx)` is provably false if `idx <=u len`.
+            IcmpOp::Ult => self.has_ule(rhs, lhs, vf),
+            // `trap_if (idx <s 0)` is provably false if `idx >=s 0`, or `idx >=s rhs`.
+            IcmpOp::Slt => {
+                if vf.s_consts.get(&rhs) == Some(&0) && self.is_non_neg(lhs, vf) {
+                    return true;
+                }
+                self.has_sle_direct_or_trans(rhs, lhs, vf)
+            }
+            // `trap_if (idx <=s rhs)` is provably false if `rhs <s idx`.
+            IcmpOp::Sle => self.has_slt_direct_or_trans(rhs, lhs, vf),
+            // `trap_if (idx >=s len)` is provably false if `idx <s len`.
+            IcmpOp::Sge => self.has_slt_direct_or_trans(lhs, rhs, vf),
+            // `trap_if (idx >s len)` is provably false if `idx <=s len`.
+            IcmpOp::Sgt => {
+                if vf.s_consts.get(&lhs) == Some(&0) && self.is_non_neg(rhs, vf) {
+                    return true;
+                }
+                self.has_sle_direct_or_trans(lhs, rhs, vf)
+            }
+            IcmpOp::Eq => {
+                self.has_ult(lhs, rhs, vf)
+                    || self.has_ult(rhs, lhs, vf)
+                    || self.has_slt_direct_or_trans(lhs, rhs, vf)
+                    || self.has_slt_direct_or_trans(rhs, lhs, vf)
+            }
+            IcmpOp::Ne => false,
+        }
+    }
+}
+
+fn invert_icmp(op: IcmpOp) -> IcmpOp {
+    match op {
+        IcmpOp::Eq => IcmpOp::Ne,
+        IcmpOp::Ne => IcmpOp::Eq,
+        IcmpOp::Slt => IcmpOp::Sge,
+        IcmpOp::Sle => IcmpOp::Sgt,
+        IcmpOp::Sgt => IcmpOp::Sle,
+        IcmpOp::Sge => IcmpOp::Slt,
+        IcmpOp::Ult => IcmpOp::Uge,
+        IcmpOp::Ule => IcmpOp::Ugt,
+        IcmpOp::Ugt => IcmpOp::Ule,
+        IcmpOp::Uge => IcmpOp::Ult,
+    }
+}
+
+fn mask_to_u64(ty: Type, v: i128) -> Option<u64> {
+    match ty {
+        Type::U8 => Some((v as u8) as u64),
+        Type::U16 => Some((v as u16) as u64),
+        Type::U32 => Some((v as u32) as u64),
+        Type::U64 => Some(v as u64),
+        Type::I8 => {
+            let sv = v as i8;
+            if sv >= 0 {
+                Some(sv as u64)
+            } else {
+                None
+            }
+        }
+        Type::I16 => {
+            let sv = v as i16;
+            if sv >= 0 {
+                Some(sv as u64)
+            } else {
+                None
+            }
+        }
+        Type::I32 => {
+            let sv = v as i32;
+            if sv >= 0 {
+                Some(sv as u64)
+            } else {
+                None
+            }
+        }
+        Type::I64 if (0..=i64::MAX as i128).contains(&v) => Some(v as u64),
+        _ => None,
+    }
+}
+
+fn signed_const(ty: Type, v: i128) -> Option<i64> {
+    match ty {
+        Type::I8 => Some((v as i8) as i64),
+        Type::I16 => Some((v as i16) as i64),
+        Type::I32 => Some((v as i32) as i64),
+        Type::I64 => Some(v as i64),
+        Type::U8 => Some((v as u8) as i64),
+        Type::U16 => Some((v as u16) as i64),
+        Type::U32 => Some((v as u32) as i64),
+        Type::U64 if (0..=i64::MAX as i128).contains(&v) => Some(v as i64),
+        _ => None,
+    }
+}
+
+fn signed_type_max(ty: Type) -> Option<i64> {
+    match ty {
+        Type::I8 => Some(i8::MAX as i64),
+        Type::I16 => Some(i16::MAX as i64),
+        Type::I32 => Some(i32::MAX as i64),
+        Type::I64 => Some(i64::MAX),
+        _ => None,
+    }
+}
+
+fn incoming_args_for_block(
+    func: &Function,
+    cfg: &CfgInfo,
+    target_bi: usize,
+) -> Vec<(usize, Vec<ValueId>)> {
+    let mut edges = Vec::new();
+    for &pred in &cfg.preds[target_bi] {
+        if !cfg.reachable[pred] {
+            continue;
+        }
+        match &func.blocks[pred].term {
+            Term::Br(t) if t.block.0 as usize == target_bi => {
+                edges.push((pred, t.args.clone()));
+            }
+            Term::BrIf {
+                then_target,
+                else_target,
+                ..
+            } => {
+                if then_target.block.0 as usize == target_bi {
+                    edges.push((pred, then_target.args.clone()));
+                }
+                if else_target.block.0 as usize == target_bi {
+                    edges.push((pred, else_target.args.clone()));
+                }
+            }
+            Term::Switch { default, cases, .. } => {
+                if default.block.0 as usize == target_bi {
+                    edges.push((pred, default.args.clone()));
+                }
+                for (_, t) in cases {
+                    if t.block.0 as usize == target_bi {
+                        edges.push((pred, t.args.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    edges
+}
+
+/// Checks whether a header block `bi` gates its body (which reaches back-edge `pred`) with an
+/// upper-bound check proving `param + step` cannot overflow signed integer max.
+fn back_edge_step_cannot_wrap(
+    func: &Function,
+    cfg: &CfgInfo,
+    hdr_bi: usize,
+    back_pred: usize,
+    param: ValueId,
+    param_ty: Type,
+    step: u64,
+    flags: IntFlags,
+    hdr_facts: &FactSet,
+    vf: &ValueFacts,
+) -> bool {
+    let Some(ty_max) = signed_type_max(param_ty) else {
+        return false;
+    };
+    if step == 0 || step > ty_max as u64 {
+        return false;
+    }
+    if flags.nsw {
+        return true;
+    }
+    // Check if the header's conditional branch gates the path to `back_pred` with `param <s bound`
+    // (safe for `step == 1`) or `param <=s bound` with `bound <s (ty_max - step + 1)`.
+    if let Term::BrIf {
+        cond,
+        then_target,
+        else_target,
+    } = &func.blocks[hdr_bi].term
+    {
+        if then_target.block == else_target.block {
+            return false;
+        }
+        let then_bi = then_target.block.0 as usize;
+        let else_bi = else_target.block.0 as usize;
+        let is_true = if cfg.dominates(then_bi, back_pred) && !cfg.dominates(else_bi, back_pred) {
+            true
+        } else if cfg.dominates(else_bi, back_pred) && !cfg.dominates(then_bi, back_pred) {
+            false
+        } else {
+            return false;
+        };
+        if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
+            let mut body_facts = hdr_facts.clone();
+            body_facts.record_icmp(op, lhs, rhs, is_true, vf);
+            let p = vf.canon(param);
+            if step == 1 && body_facts.slt.iter().any(|&(x, _)| x == p) {
+                return true;
+            }
+            let safe_limit = ty_max.saturating_sub(step as i64).saturating_add(1);
+            if body_facts.has_slt_const(p, safe_limit, vf) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn eliminate_bounds_checks_func(func: &mut Function) {
+    let has_traps = func
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::TrapIf { .. })));
+    if !has_traps || func.blocks.is_empty() {
+        return;
+    }
+
+    let cfg = CfgInfo::compute(func);
+
+    // Collect definitions in RPO order so dominating constants/masks/casts are always seen first.
+    let mut vf = ValueFacts {
+        icmps: HashMap::new(),
+        u_consts: HashMap::new(),
+        s_consts: HashMap::new(),
+        max_vals: HashMap::new(),
+        zext_of: HashMap::new(),
+        add_const: HashMap::new(),
+        sub_const: HashMap::new(),
+        same_bits: HashMap::new(),
+    };
+
+    for &bi in &cfg.rpo {
+        for inst in &func.blocks[bi].insts {
+            match *inst {
+                Inst::IConst { dst, ty, value } => {
+                    if let Some(u) = mask_to_u64(ty, value) {
+                        vf.u_consts.insert(dst, u);
+                        vf.max_vals.insert(dst, u);
+                    }
+                    if let Some(s) = signed_const(ty, value) {
+                        vf.s_consts.insert(dst, s);
+                    }
+                }
+                Inst::Bitcast { dst, ty, val } => {
+                    if ty.is_int() {
+                        if let Some(src_ty) = func.value_type(val) {
+                            if src_ty.is_int() && src_ty.bit_width() == ty.bit_width() {
+                                let root = vf.canon(val);
+                                vf.same_bits.insert(dst, root);
+                            }
+                        }
+                    }
+                }
+                Inst::Icmp { dst, op, lhs, rhs } => {
+                    vf.icmps.insert(dst, (op, lhs, rhs));
+                }
+                Inst::Zext { dst, ty, val } => {
+                    let root = vf.canon(val);
+                    vf.zext_of.insert(dst, (root, ty));
+                    if let Some(&m) = vf.max_vals.get(&root) {
+                        vf.max_vals.insert(dst, m);
+                    } else if let Some(src_ty) = func.value_type(val) {
+                        if let Some(bits) = src_ty.bit_width() {
+                            if bits < 64 {
+                                vf.max_vals.insert(dst, (1u64 << bits) - 1);
+                            }
+                        }
+                    }
+                }
+                Inst::IntBin {
+                    dst,
+                    op: IntBinOp::And,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let l = vf.canon(lhs);
+                    let r = vf.canon(rhs);
+                    let hi = match (vf.max_vals.get(&l), vf.max_vals.get(&r)) {
+                        (Some(&a), Some(&b)) => Some(a.min(b)),
+                        (Some(&a), None) => Some(a),
+                        (None, Some(&b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(m) = hi {
+                        vf.max_vals.insert(dst, m);
+                    }
+                }
+                Inst::IntBin {
+                    dst,
+                    op: IntBinOp::Urem,
+                    rhs,
+                    ..
+                } => {
+                    let r = vf.canon(rhs);
+                    if let Some(&m) = vf.u_consts.get(&r) {
+                        if m > 0 {
+                            vf.max_vals.insert(dst, m - 1);
+                        }
+                    }
+                }
+                Inst::IntBin {
+                    dst,
+                    op: IntBinOp::Add,
+                    lhs,
+                    rhs,
+                    flags,
+                } => {
+                    let l = vf.canon(lhs);
+                    let r = vf.canon(rhs);
+                    if let Some(&c) = vf.u_consts.get(&r) {
+                        vf.add_const.insert(dst, (l, c, flags));
+                    } else if let Some(&c) = vf.u_consts.get(&l) {
+                        vf.add_const.insert(dst, (r, c, flags));
+                    }
+                }
+                Inst::IntBin {
+                    dst,
+                    op: IntBinOp::Sub,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let l = vf.canon(lhs);
+                    let r = vf.canon(rhs);
+                    if let Some(&k) = vf.u_consts.get(&r) {
+                        vf.sub_const.insert(dst, (l, k));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Build dominator-tree children lists so we traverse parents strictly before children.
+    let n = func.blocks.len();
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for bi in 1..n {
+        if !cfg.reachable[bi] {
+            continue;
+        }
+        if let Some(p) = cfg.idom[bi] {
+            dom_children[p].push(bi);
+        }
+    }
+
+    let mut out_facts: Vec<FactSet> = vec![FactSet::default(); n];
+    let mut stack = vec![0usize];
+
+    while let Some(bi) = stack.pop() {
+        let mut facts = if bi == 0 {
+            FactSet::default()
+        } else if let Some(dom) = cfg.idom[bi] {
+            out_facts[dom].clone()
+        } else {
+            FactSet::default()
+        };
+
+        // If non-entry block `bi` has a single reachable predecessor `pred`, inherit its branch condition.
+        // Entry (`bi == 0`) has an implicit external function-entry edge, so a back-edge does not dominate it.
+        if bi != 0 {
+            let reach_preds: Vec<usize> = cfg.preds[bi]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p])
+                .collect();
+            if reach_preds.len() == 1 {
+                let pred = reach_preds[0];
+                if let Term::BrIf {
+                    cond,
+                    then_target,
+                    else_target,
+                } = &func.blocks[pred].term
+                {
+                    if then_target.block != else_target.block {
+                        if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
+                            if then_target.block.0 as usize == bi {
+                                facts.record_icmp(op, lhs, rhs, true, &vf);
+                            } else if else_target.block.0 as usize == bi {
+                                facts.record_icmp(op, lhs, rhs, false, &vf);
+                            }
+                        }
+                    }
+                }
+            } else if !func.blocks[bi].params.is_empty() {
+                // Infer non-negativity for monotonic loop induction parameters:
+                // all entry edges pass a provably non-negative value, and all back-edges
+                // pass `param + c` (c > 0) without signed overflow.
+                let edges = incoming_args_for_block(func, &cfg, bi);
+                if !edges.is_empty() {
+                    let params = func.blocks[bi].params.clone();
+                    for (pi, &param) in params.iter().enumerate() {
+                        let Some(pty) = func.value_type(param) else {
+                            continue;
+                        };
+                        if signed_type_max(pty).is_none() {
+                            continue;
+                        }
+                        let p_canon = vf.canon(param);
+                        let mut saw_entry = false;
+                        let mut ok = true;
+                        for (pred, args) in &edges {
+                            let arg = vf.canon(args[pi]);
+                            if cfg.dominates(bi, *pred) {
+                                // Back-edge: must be `param + c` (c > 0) without signed wrap.
+                                if let Some(&(base, c, flags)) = vf.add_const.get(&arg) {
+                                    if vf.canon(base) == p_canon
+                                        && back_edge_step_cannot_wrap(
+                                            func, &cfg, bi, *pred, param, pty, c, flags, &facts,
+                                            &vf,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                                ok = false;
+                                break;
+                            } else {
+                                saw_entry = true;
+                                if !facts.is_non_neg(arg, &vf) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && saw_entry {
+                            facts.non_neg.insert(p_canon);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Filter out provably redundant `TrapIf` checks; record surviving checks as dominating facts.
+        let old = func.blocks[bi].take_insts_with_locs();
+        let mut kept = Vec::with_capacity(old.len());
+        let mut kept_locs = Vec::with_capacity(old.len());
+        for (inst, loc) in old {
+            if let Inst::TrapIf { cond, .. } = &inst {
+                if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
+                    if facts.is_provably_false(op, lhs, rhs, &vf) {
+                        // Provably unreachable trap — eliminate!
+                        continue;
+                    }
+                    // Surviving `trap_if cond` proves `!cond` for the remainder of the dominated region!
+                    facts.record_icmp(op, lhs, rhs, false, &vf);
+                }
+            }
+            kept.push(inst);
+            kept_locs.push(loc);
+        }
+        func.blocks[bi].set_insts_with_locs(kept, kept_locs);
+        out_facts[bi] = facts;
+
+        for &child in dom_children[bi].iter().rev() {
+            stack.push(child);
+        }
+    }
+}

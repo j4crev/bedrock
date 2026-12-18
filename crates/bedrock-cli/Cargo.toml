@@ -1,0 +1,18 @@
+[package]
+name = "bedrock-cli"
+description = "CLI utility for the Bedrock compiler toolkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "bedrock"
+path = "src/main.rs"
+
+[dependencies]
+bedrock-sdk.workspace = true
+bedrock-ir.workspace = true

@@ -1,0 +1,108 @@
+; Full SoA + Dead-Column Elimination + Fused Zero-Buffer Pipeline + Stage Inlining example!
+; Populates 100,000 records in `@Scores`, then runs:
+;   stream_soa @Scores.points -> filter(@is_high) -> map(@double_plus_one) -> reduce(0, @add_u64)
+; `bedrock-opt` fuses all 4 stages into ONE loop with ZERO intermediate buffers,
+; inlines `@is_high`, `@double_plus_one`, and `@add_u64` directly into the loop body,
+; and completely eliminates the unread `@Scores.unused_tag` column.
+
+soa @Scores { points: u64, unused_tag: u64 }
+
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+fn @is_high(%x: u64) -> bool {
+  entry:
+    %min = iconst u64 50
+    %ok = icmp uge %x, %min
+    ret %ok
+}
+
+fn @double_plus_one(%x: u64) -> u64 {
+  entry:
+    %two = iconst u64 2
+    %one = iconst u64 1
+    %d = mul %x, %two
+    %r = add %d, %one
+    ret %r
+}
+
+fn @add_u64(%acc: u64, %x: u64) -> u64 {
+  entry:
+    %sum = add %acc, %x
+    ret %sum
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %n = iconst u64 100000
+    %tbl = soa_alloc @Scores, %n
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %mod100 = iconst u64 100
+    %tag_mul = iconst u64 777
+    br fill(%zero)
+
+  fill(%i: u64):
+    %cond = icmp ult %i, %n
+    br_if %cond, fill_body(), run_pipeline()
+
+  fill_body:
+    %pts = urem %i, %mod100
+    %tag = mul %i, %tag_mul
+    soa_store @Scores.points %tbl, %i, %pts
+    soa_store @Scores.unused_tag %tbl, %i, %tag
+    %next_i = add %i, %one
+    br fill(%next_i)
+
+  run_pipeline:
+    %s0 = stream_soa @Scores.points %tbl, %n
+    %s1 = stream_filter %s0, @is_high
+    %s2 = stream_map %s1, @double_plus_one
+    %total = stream_reduce %s2, %zero, @add_u64
+    call @print_u64(%total)
+    soa_free %tbl
+    %rc = iconst i32 0
+    ret %rc
+}

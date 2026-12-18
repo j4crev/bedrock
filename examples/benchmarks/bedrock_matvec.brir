@@ -1,0 +1,333 @@
+; Wide-SIMD FMA matrix-vector multiply (`y = W @ q`, 16384 x 1024 f32, 20 iters)
+; Demonstrates Bedrock's numeric/SIMD substrate:
+;   - `v16f32` (512-bit AVX-512) 4-row register-blocked `fma fast` + `vreduce_add fast`
+;   - Vectorized `v16f32` weight initialization
+;   - Disjoint `[region=N, readonly]` alias annotations
+;   - Standard libc `aligned_alloc`/`free` (zero custom runtime)
+
+extern fn @aligned_alloc(u64, u64) -> ptr
+extern fn @free(ptr) -> void
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+; ctx layout (32 bytes):
+;   [0..8]:   W ptr (rows x 1024 f32)
+;   [8..16]:  q ptr (1024 f32)
+;   [16..24]: y ptr (rows f32)
+;   [24..32]: dim (u64, multiple of 16)
+fn @matvec_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
+  entry:
+    %o8 = iconst u64 8
+    %o16 = iconst u64 16
+    %o24 = iconst u64 24
+    %w_base = load ptr %ctx
+    %q_ptr_p = ptr_add %ctx, %o8
+    %q_base = load ptr %q_ptr_p
+    %y_ptr_p = ptr_add %ctx, %o16
+    %y_base = load ptr %y_ptr_p
+    %dim_p = ptr_add %ctx, %o24
+    %dim = load u64 %dim_p
+
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %four = iconst u64 4
+    %b64 = iconst u64 64
+    %row_bytes = mul %dim, %four
+    %row_bytes2 = add %row_bytes, %row_bytes
+    %row_bytes3 = add %row_bytes2, %row_bytes
+    %fz = fconst f32 0.0
+    %vz = vsplat v16f32 %fz
+    br row4_loop(%start)
+
+  row4_loop(%r: u64):
+    %rrem = sub %end, %r
+    %has4 = icmp uge %rrem, %four
+    br_if %has4, row4_init(), row1_loop(%r)
+
+  row4_init:
+    %off0 = mul %r, %row_bytes
+    %rp0 = ptr_add %w_base, %off0
+    %rp1 = ptr_add %rp0, %row_bytes
+    %rp2 = ptr_add %rp0, %row_bytes2
+    %rp3 = ptr_add %rp0, %row_bytes3
+    br col4_loop(%zero, %vz, %vz, %vz, %vz)
+
+  col4_loop(%boff: u64, %a0: v16f32, %a1: v16f32, %a2: v16f32, %a3: v16f32):
+    %cc = icmp ult %boff, %row_bytes
+    br_if %cc, col4_body(), row4_finish()
+
+  col4_body:
+    %qp = ptr_add %q_base, %boff
+    %qv = load v16f32 %qp [region=2, readonly]
+
+    %wp0 = ptr_add %rp0, %boff
+    %wp1 = ptr_add %rp1, %boff
+    %wp2 = ptr_add %rp2, %boff
+    %wp3 = ptr_add %rp3, %boff
+
+    %w0 = load v16f32 %wp0 [region=1, readonly]
+    %w1 = load v16f32 %wp1 [region=1, readonly]
+    %w2 = load v16f32 %wp2 [region=1, readonly]
+    %w3 = load v16f32 %wp3 [region=1, readonly]
+
+    %na0 = fma fast %w0, %qv, %a0
+    %na1 = fma fast %w1, %qv, %a1
+    %na2 = fma fast %w2, %qv, %a2
+    %na3 = fma fast %w3, %qv, %a3
+
+    %boff_next = add %boff, %b64
+    br col4_loop(%boff_next, %na0, %na1, %na2, %na3)
+
+  row4_finish:
+    %d0 = vreduce_add fast %a0
+    %d1 = vreduce_add fast %a1
+    %d2 = vreduce_add fast %a2
+    %d3 = vreduce_add fast %a3
+    %y_off0 = mul %r, %four
+    %yp0 = ptr_add %y_base, %y_off0
+    %yp1 = ptr_add %yp0, %four
+    %yp2 = ptr_add %yp1, %four
+    %yp3 = ptr_add %yp2, %four
+    store f32 %yp0, %d0 [region=3]
+    store f32 %yp1, %d1 [region=3]
+    store f32 %yp2, %d2 [region=3]
+    store f32 %yp3, %d3 [region=3]
+    %r_next4 = add %r, %four
+    br row4_loop(%r_next4)
+
+  row1_loop(%rt: u64):
+    %rtc = icmp ult %rt, %end
+    br_if %rtc, row1_init(), done()
+
+  row1_init:
+    %rtoff = mul %rt, %row_bytes
+    %rtptr = ptr_add %w_base, %rtoff
+    br col1_loop(%zero, %vz)
+
+  col1_loop(%tboff: u64, %ta: v16f32):
+    %tcc = icmp ult %tboff, %row_bytes
+    br_if %tcc, col1_body(), row1_finish()
+
+  col1_body:
+    %twp = ptr_add %rtptr, %tboff
+    %tqp = ptr_add %q_base, %tboff
+    %tw = load v16f32 %twp [region=1, readonly]
+    %tq = load v16f32 %tqp [region=2, readonly]
+    %tna = fma fast %tw, %tq, %ta
+    %tboff2 = add %tboff, %b64
+    br col1_loop(%tboff2, %tna)
+
+  row1_finish:
+    %tdot = vreduce_add fast %ta
+    %tyoff = mul %rt, %four
+    %typ = ptr_add %y_base, %tyoff
+    store f32 %typ, %tdot [region=3]
+    %rt2 = add %rt, %one
+    br row1_loop(%rt2)
+
+  done:
+    ret
+}
+
+; Vectorized weight initialization: W[r, c] = ((r + c) & 31) * 0.03125
+; Builds a 64-float (256-byte) periodic LUT in L1 once, then fills each row with `v16f32` stores.
+fn @init_worker(%start: u64, %end: u64, %ctx: ptr) -> void {
+  entry:
+    %o24 = iconst u64 24
+    %w_base = load ptr %ctx
+    %dim_p = ptr_add %ctx, %o24
+    %dim = load u64 %dim_p
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %four = iconst u64 4
+    %c64 = iconst u64 64
+    %b64 = iconst u64 64
+    %b128 = iconst u64 128
+    %mask = iconst u64 31
+    %scale = fconst f32 0.03125
+    %row_bytes = mul %dim, %four
+    %lut = stack_alloc 256, align 64
+    br lut_loop(%zero)
+
+  lut_loop(%li: u64):
+    %lc = icmp ult %li, %c64
+    br_if %lc, lut_body(), rloop(%start)
+
+  lut_body:
+    %lm = and %li, %mask
+    %lmf = uitofp f32 %lm
+    %lval = fmul fast %lmf, %scale
+    %loff = mul %li, %four
+    %lp = ptr_add %lut, %loff
+    store f32 %lp, %lval [region=4]
+    %li2 = add %li, %one
+    br lut_loop(%li2)
+
+  rloop(%r: u64):
+    %rc = icmp ult %r, %end
+    br_if %rc, rbody(), rdone()
+
+  rbody:
+    %rm = and %r, %mask
+    %lut_off0 = mul %rm, %four
+    %lut_p0 = ptr_add %lut, %lut_off0
+    %lut_p1 = ptr_add %lut_p0, %b64
+    %vpat0 = load v16f32 %lut_p0 [region=4]
+    %vpat1 = load v16f32 %lut_p1 [region=4]
+    %row_off = mul %r, %row_bytes
+    %row_ptr = ptr_add %w_base, %row_off
+    br cloop(%zero)
+
+  cloop(%boff: u64):
+    %cc = icmp ult %boff, %row_bytes
+    br_if %cc, cbody(), rnext()
+
+  cbody:
+    %p0 = ptr_add %row_ptr, %boff
+    %p1 = ptr_add %p0, %b64
+    store v16f32 %p0, %vpat0 [region=1]
+    store v16f32 %p1, %vpat1 [region=1]
+    %boff2 = add %boff, %b128
+    br cloop(%boff2)
+
+  rnext:
+    %r2 = add %r, %one
+    br rloop(%r2)
+
+  rdone:
+    ret
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %rows = iconst u64 16384
+    %dim = iconst u64 1024
+    %four = iconst u64 4
+    %one = iconst u64 1
+    %zero = iconst u64 0
+    %align = iconst u64 64
+
+    %w_elems = mul %rows, %dim
+    %w_bytes = mul %w_elems, %four
+    %q_bytes = mul %dim, %four
+    %y_bytes = mul %rows, %four
+
+    %w_ptr = call @aligned_alloc(%align, %w_bytes)
+    %q_ptr = call @aligned_alloc(%align, %q_bytes)
+    %y_ptr = call @aligned_alloc(%align, %y_bytes)
+
+    ; Fill query vector q[c] = ((c & 15) + 1) * 0.0625
+    %qmask = iconst u64 15
+    %qscale = fconst f32 0.0625
+    br qloop(%zero)
+
+  qloop(%qi: u64):
+    %qc = icmp ult %qi, %dim
+    br_if %qc, qbody(), setup_ctx()
+
+  qbody:
+    %qm = and %qi, %qmask
+    %qm1 = add %qm, %one
+    %qmf = uitofp f32 %qm1
+    %qv = fmul fast %qmf, %qscale
+    %qoff = mul %qi, %four
+    %qp = ptr_add %q_ptr, %qoff
+    store f32 %qp, %qv
+    %qi2 = add %qi, %one
+    br qloop(%qi2)
+
+  setup_ctx:
+    %ctx = stack_alloc 32, align 8
+    %o8 = iconst u64 8
+    %o16 = iconst u64 16
+    %o24 = iconst u64 24
+    store ptr %ctx, %w_ptr
+    %c1 = ptr_add %ctx, %o8
+    store ptr %c1, %q_ptr
+    %c2 = ptr_add %ctx, %o16
+    store ptr %c2, %y_ptr
+    %c3 = ptr_add %ctx, %o24
+    store u64 %c3, %dim
+
+    call @init_worker(%zero, %rows, %ctx)
+
+    ; Run 20 iterations of y = W @ q
+    %iters = iconst u64 20
+    br it_loop(%zero)
+
+  it_loop(%it: u64):
+    %ic = icmp ult %it, %iters
+    br_if %ic, it_body(), sum_init()
+
+  it_body:
+    call @matvec_worker(%zero, %rows, %ctx)
+    %it2 = add %it, %one
+    br it_loop(%it2)
+
+  sum_init:
+    %fz = fconst f32 0.0
+    br sloop(%zero, %fz)
+
+  sloop(%si: u64, %acc: f32):
+    %sc = icmp ult %si, %rows
+    br_if %sc, sbody(), finish()
+
+  sbody:
+    %soff = mul %si, %four
+    %sp = ptr_add %y_ptr, %soff
+    %sv = load f32 %sp
+    %acc2 = fadd fast %acc, %sv
+    %si2 = add %si, %one
+    br sloop(%si2, %acc2)
+
+  finish:
+    %sum_u64 = fptoui u64 %acc
+    call @print_u64(%sum_u64)
+    call @free(%w_ptr)
+    call @free(%q_ptr)
+    call @free(%y_ptr)
+    %ok = iconst i32 0
+    ret %ok
+}

@@ -1,0 +1,13 @@
+[package]
+name = "minilang"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone native compiled language built on bedrock-sdk"
+
+[[bin]]
+name = "minilangc"
+path = "src/main.rs"
+
+[dependencies]
+bedrock-sdk = { path = "../../crates/bedrock-sdk" }

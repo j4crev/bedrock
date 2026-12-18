@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0); defaults to current ref name'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: macOS aarch64
+            os: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Tag version ($TAG_VER) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang & lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Run workspace tests (release)
+        run: cargo test --workspace --release
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            shared_ext: so
+            cross_linux_arm64: false
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            shared_ext: so
+            cross_linux_arm64: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            shared_ext: dylib
+            cross_linux_arm64: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            shared_ext: dylib
+            cross_linux_arm64: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Build CLI and libbedrock
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p bedrock-cli -p bedrock-capi
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+          SHARED_EXT: ${{ matrix.shared_ext }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          PKG="bedrock-${TAG}-${TARGET}"
+          STAGE="dist/${PKG}"
+          ART_DIR="target/${TARGET}/release"
+
+          mkdir -p "${STAGE}/bin" "${STAGE}/lib" "${STAGE}/include"
+          cp "${ART_DIR}/bedrock" "${STAGE}/bin/bedrock"
+          cp "${ART_DIR}/libbedrock.a" "${STAGE}/lib/libbedrock.a"
+          cp "${ART_DIR}/libbedrock.${SHARED_EXT}" "${STAGE}/lib/libbedrock.${SHARED_EXT}"
+          cp "crates/bedrock-capi/include/bedrock.h" "${STAGE}/include/bedrock.h"
+          cp LICENSE README.md "${STAGE}/"
+
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            install_name_tool -id "@rpath/libbedrock.dylib" "${STAGE}/lib/libbedrock.dylib"
+            strip -x "${STAGE}/bin/bedrock"
+          elif [ "${TARGET}" = "x86_64-unknown-linux-gnu" ]; then
+            strip "${STAGE}/bin/bedrock"
+          elif [ "${TARGET}" = "aarch64-unknown-linux-gnu" ]; then
+            aarch64-linux-gnu-strip "${STAGE}/bin/bedrock"
+          fi
+
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bedrock-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "bedrock ${GITHUB_REF_NAME}" \
+            --generate-notes
