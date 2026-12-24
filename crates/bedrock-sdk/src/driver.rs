@@ -636,11 +636,12 @@ fn compile_modules_owned(
             pgo_digest.as_ref(),
         )]
     } else {
+        type CompileResult = Result<(PathBuf, bool), DriverError>;
         let slots: Vec<std::sync::Mutex<Option<(String, Module)>>> = modules
             .into_iter()
             .map(|item| std::sync::Mutex::new(Some(item)))
             .collect();
-        let results: Vec<std::sync::Mutex<Option<Result<(PathBuf, bool), DriverError>>>> =
+        let results: Vec<std::sync::Mutex<Option<CompileResult>>> =
             (0..n_mods).map(|_| std::sync::Mutex::new(None)).collect();
         let next_idx = AtomicUsize::new(0);
         let max_workers = std::thread::available_parallelism()
