@@ -45,59 +45,168 @@ priv fn verify_branch_target(f: Function, target: BranchTarget, mut errs: Vec<Ir
     }
 }
 
-/// Computes block dominance bitsets (`dom[b][d] == true` iff `d` dominates `b`).
-pub fn compute_dominators(f: Function) -> Vec<Vec<bool>> {
+pub const NO_BLOCK: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Near-linear Cooper–Harvey–Kennedy dominator tree + RPO ordering.
+pub struct DomTree {
+    pub rpo: Vec<u64>
+    pub rpo_index: Vec<u64>
+    pub idom: Vec<u64>
+    pub dom_children: Vec<Vec<u64>>
+    pub preds: Vec<Vec<u64>>
+}
+
+priv fn dom_intersect(b1_in: u64, b2_in: u64, rpo_index: Vec<u64>, idom: Vec<u64>) -> u64 {
+    let f1 = b1_in
+    let f2 = b2_in
+    while f1 != f2 {
+        while rpo_index[f1] > rpo_index[f2] {
+            f1 = idom[f1]
+        }
+        while rpo_index[f2] > rpo_index[f1] {
+            f2 = idom[f2]
+        }
+    }
+    f1
+}
+
+/// Computes RPO, immediate dominators (`idom`), dominator tree children, and predecessor lists
+/// in near-linear time (Cooper–Harvey–Kennedy).
+pub fn compute_dom_tree(f: Function) -> DomTree {
     let n = f.blocks.len()
     let preds: Vec<Vec<u64>> = []
-    for _ in 0..n { preds.push([]) }
-    for bi in 0..n {
-        for s in term_successors(f.blocks[bi].term) {
-            let t = s.id.to_u64()
-            if t < n { preds[t].push(bi) }
+    let dom_children: Vec<Vec<u64>> = []
+    let rpo_index: Vec<u64> = []
+    let idom: Vec<u64> = []
+    for _ in 0..n {
+        preds.push([])
+        dom_children.push([])
+        rpo_index.push(NO_BLOCK)
+        idom.push(NO_BLOCK)
+    }
+    if n == 0 {
+        return DomTree { rpo: [], rpo_index: move rpo_index, idom: move idom, dom_children: move dom_children, preds: move preds }
+    }
+
+    // Iterative DFS postorder from entry block 0.
+    let visited: Vec<bool> = []
+    for _ in 0..n { visited.push(false) }
+    let postorder: Vec<u64> = []
+    let stack_blk: Vec<u64> = [0]
+    let stack_succs: Vec<Vec<u64>> = []
+    let stack_pos: Vec<u64> = [0]
+    visited[0] = true
+    let s0: Vec<u64> = []
+    for s in term_successors(f.blocks[0].term) {
+        let t = s.id.to_u64()
+        if t < n { s0.push(t) }
+    }
+    stack_succs.push(move s0)
+
+    while !stack_blk.is_empty() {
+        let top = stack_blk.len() - 1
+        let cur = stack_blk[top]
+        let sp = stack_pos[top]
+        if sp < stack_succs[top].len() {
+            let nxt = stack_succs[top][sp]
+            stack_pos[top] = sp + 1
+            if !visited[nxt] {
+                visited[nxt] = true
+                stack_blk.push(nxt)
+                stack_pos.push(0)
+                let sn: Vec<u64> = []
+                for s in term_successors(f.blocks[nxt].term) {
+                    let t = s.id.to_u64()
+                    if t < n { sn.push(t) }
+                }
+                stack_succs.push(move sn)
+            }
+        } else {
+            let _ = try { stack_blk.pop()? } catch { std.NotFound { .. } => 0u64 }
+            let _ = try { stack_succs.pop()? } catch { std.NotFound { .. } => [] }
+            let _ = try { stack_pos.pop()? } catch { std.NotFound { .. } => 0u64 }
+            postorder.push(cur)
         }
     }
 
-    let reachable: Vec<bool> = []
-    for _ in 0..n { reachable.push(false) }
-    if n > 0 {
-        let q: Vec<u64> = [0]
-        reachable[0] = true
-        let head: u64 = 0
-        while head < q.len() {
-            let cur = q[head]; head += 1
-            for s in term_successors(f.blocks[cur].term) {
-                let t = s.id.to_u64()
-                if t < n && !reachable[t] { reachable[t] = true; q.push(t) }
+    let rpo: Vec<u64> = []
+    let pi = postorder.len()
+    while pi > 0 {
+        pi -= 1
+        let b = postorder[pi]
+        rpo_index[b] = rpo.len()
+        rpo.push(b)
+    }
+
+    // Collect predecessors for reachable blocks.
+    for b in rpo {
+        for s in term_successors(f.blocks[b].term) {
+            let t = s.id.to_u64()
+            if t < n && rpo_index[t] != NO_BLOCK {
+                preds[t].push(b)
             }
         }
     }
 
-    let dom: Vec<Vec<bool>> = []
-    for bi in 0..n {
-        let row: Vec<bool> = []
-        for j in 0..n { row.push(if bi == 0 { j == 0 } else { true }) }
-        dom.push(move row)
-    }
-
+    // Cooper–Harvey–Kennedy fixed point over RPO (entry block 0 dominates itself).
+    idom[0] = 0
     let changed = true
     while changed {
         changed = false
-        for bi in 1..n {
-            if !reachable[bi] { continue }
-            let next_row: Vec<bool> = []
-            for _ in 0..n { next_row.push(true) }
-            let saw_pred = false
-            for p in preds[bi] {
-                if !reachable[p] { continue }
-                saw_pred = true
-                for j in 0..n { if !dom[p][j] { next_row[j] = false } }
+        for ri in 1..rpo.len() {
+            let b = rpo[ri]
+            let new_idom = NO_BLOCK
+            for p in preds[b] {
+                if idom[p] != NO_BLOCK {
+                    if new_idom == NO_BLOCK {
+                        new_idom = p
+                    } else {
+                        new_idom = dom_intersect(p, new_idom, rpo_index, idom)
+                    }
+                }
             }
-            if !saw_pred { for j in 0..n { next_row[j] = false } }
-            next_row[bi] = true
-            for j in 0..n {
-                if dom[bi][j] != next_row[j] { dom[bi][j] = next_row[j]; changed = true }
+            if new_idom != NO_BLOCK && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
             }
         }
+    }
+
+    for ri in 1..rpo.len() {
+        let b = rpo[ri]
+        let d = idom[b]
+        if d != NO_BLOCK && d != b {
+            dom_children[d].push(b)
+        }
+    }
+
+    DomTree { rpo: move rpo, rpo_index: move rpo_index, idom: move idom, dom_children: move dom_children, preds: move preds }
+}
+
+/// Returns `true` iff block `a` dominates block `b` (unreachable blocks are trivially dominated).
+pub fn DomTree.dominates(dt: DomTree, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if b >= dt.rpo_index.len() || dt.rpo_index[b] == NO_BLOCK { return true }
+    if a >= dt.rpo_index.len() || dt.rpo_index[a] == NO_BLOCK { return false }
+    let a_rpo = dt.rpo_index[a]
+    let cur = b
+    while cur != NO_BLOCK && dt.rpo_index[cur] > a_rpo {
+        let parent = dt.idom[cur]
+        if parent == cur { break }
+        cur = parent
+    }
+    cur == a
+}
+
+/// Computes block dominance bitsets (`dom[b][d] == true` iff `d` dominates `b`) via `compute_dom_tree`.
+pub fn compute_dominators(f: Function) -> Vec<Vec<bool>> {
+    let n = f.blocks.len()
+    let dt = compute_dom_tree(f)
+    let dom: Vec<Vec<bool>> = []
+    for bi in 0..n {
+        let row: Vec<bool> = []
+        for j in 0..n { row.push(dt.dominates(j, bi)) }
+        dom.push(move row)
     }
     dom
 }
@@ -108,14 +217,14 @@ priv fn check_use_dominates(
     v: ValueId,
     def_block: Vec<u64>,
     def_pos: Vec<u64>,
-    dom: Vec<Vec<bool>>,
+    dom: DomTree,
     mut errs: Vec<IrError>,
     ctx: str,
 ) {
     let idx = v.id.to_u64()
     if idx >= def_block.len() { return }
     let db = def_block[idx]
-    if db == 0xffff_ffff_ffff_ffffu64 {
+    if db == NO_BLOCK {
         push_verr(mut errs, "E_VERIFY_UNDEF", "$ctx: value %v${v.id} has no definition")
         return
     }
@@ -123,7 +232,7 @@ priv fn check_use_dominates(
         if def_pos[idx] >= use_inst_idx {
             push_verr(mut errs, "E_VERIFY_DOM", "$ctx: value %v${v.id} used before its definition")
         }
-    } else if !dom[use_block][db] {
+    } else if !dom.dominates(db, use_block) {
         push_verr(mut errs, "E_VERIFY_DOM", "$ctx: definition of %v${v.id} does not dominate its use")
     }
 }
@@ -133,6 +242,15 @@ priv fn check_use_dominates(
 /// 2. No `RegionAlloc` pointer (or `PtrAdd` derived from it) may be returned or stored into memory
 ///    or passed after `RegionExit`.
 priv fn verify_regions_in_func(f: Function, mut errs: Vec<IrError>) {
+    let has_region = false
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if (inst is .RegionEnter) || (inst is .RegionAlloc) || (inst is .RegionExit) {
+                has_region = true
+            }
+        }
+    }
+    if !has_region { return }
     let nvals = f.value_types.len()
     // Map each value to the `RegionEnter` ValueId whose allocation provenance it carries (if any).
     let prov: Vec<Option<ValueId>> = []
@@ -337,7 +455,7 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
             }
         }
 
-        let dom = compute_dominators(f)
+        let dom = compute_dom_tree(f)
 
         for bi in 0..f.blocks.len() {
             let blk = f.blocks[bi]

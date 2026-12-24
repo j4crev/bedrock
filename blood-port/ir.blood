@@ -887,7 +887,7 @@ pub enum Inst {
     SoaLoad { dst: ValueId, schema: SoaId, field: u32, table: ValueId, index: ValueId }
     SoaStore { schema: SoaId, field: u32, table: ValueId, index: ValueId, val: ValueId }
     // High-IR: Streams
-    StreamSlice { dst: ValueId, elem: StreamElem, base: ValueId, len: ValueId, alias_region: Option<u32> }
+    StreamSlice { dst: ValueId, elem: StreamElem, base: ValueId, len: ValueId, alias_region: Option<u32>, align: Option<u32> }
     StreamSoa { dst: ValueId, schema: SoaId, field: u32, table: ValueId, len: ValueId }
     StreamRange { dst: ValueId, start: ValueId, end: ValueId }
     StreamMap { dst: ValueId, stream: ValueId, func: FuncId, env: Vec<ValueId> }

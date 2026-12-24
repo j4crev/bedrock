@@ -641,7 +641,8 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
                 let base = p.expect_local()?; p.expect_comma()?
                 let len = p.expect_local()?
                 let attrs = p.parse_mem_attrs()?
-                insts.push(.StreamSlice { dst, elem, base, len, alias_region: attrs.alias_region, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+                let salign: Option<u32> = if attrs.align > 1 { .Some(attrs.align) } else { .None }
+                insts.push(.StreamSlice { dst, elem, base, len, alias_region: attrs.alias_region, align: salign, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
             }
             if op == "stream_soa" {
                 let sf = p.expect_global()?
@@ -1402,10 +1403,10 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                         let (sid, fidx, _) = resolve_soa_field(soas, p.soa_map, schema_field, span)?
                         insts.push(.SoaStore { schema: sid, field: fidx, table: resolve_val(val_map, table, span)?, index: resolve_val(val_map, index, span)?, val: resolve_val(val_map, val, span)? })
                     }
-                    .StreamSlice { dst, elem, base, len, alias_region, span } => {
+                    .StreamSlice { dst, elem, base, len, alias_region, align, span } => {
                         let bv = resolve_val(val_map, base, span)?; let lv = resolve_val(val_map, len, span)?
                         let d = define_val(mut val_map, mut value_types, dst, .Stream { elem }, span)?
-                        insts.push(.StreamSlice { dst: d, elem, base: bv, len: lv, alias_region })
+                        insts.push(.StreamSlice { dst: d, elem, base: bv, len: lv, alias_region, align })
                     }
                     .StreamSoa { dst, schema_field, table, len, span } => {
                         let (sid, fidx, fty) = resolve_soa_field(soas, p.soa_map, schema_field, span)?

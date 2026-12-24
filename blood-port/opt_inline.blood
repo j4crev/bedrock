@@ -82,33 +82,195 @@ priv fn remap_inst(vmap: Map<ValueId, ValueId>, inst: Inst) -> Inst {
     }
 }
 
-priv fn is_inline_eligible(callee: Function) -> bool {
-    if callee.is_tail || (callee.attrs.inline is .NoInline) { return false }
-    if !callee.param_attrs.is_empty() {
-        for pa in callee.param_attrs {
-            if pa is .Some(a) {
-                if (a is .ByVal) || (a is .SRet) { return false }
+priv fn remap_term_vals(vmap: Map<ValueId, ValueId>, term: Term) -> Term {
+    match term {
+        .Ret { values } => .Ret { values: remap_vals(vmap, values) }
+        .Br { target, loop_hint } => .Br { target: BranchTarget { block: target.block, args: remap_vals(vmap, target.args) }, loop_hint }
+        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+            cond: remap_val(vmap, cond),
+            then_target: BranchTarget { block: then_target.block, args: remap_vals(vmap, then_target.args) },
+            else_target: BranchTarget { block: else_target.block, args: remap_vals(vmap, else_target.args) },
+            loop_hint,
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                ncases.push(SwitchCase { value: c.value, target: BranchTarget { block: c.target.block, args: remap_vals(vmap, c.target.args) } })
+            }
+            .Switch {
+                scrutinee: remap_val(vmap, scrutinee),
+                default_target: BranchTarget { block: default_target.block, args: remap_vals(vmap, default_target.args) },
+                cases: move ncases,
+            }
+        }
+        .TailCall { callee, args } => .TailCall { callee, args: remap_vals(vmap, args) }
+        .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => .TailCallIndirect {
+            callee_ptr: remap_val(vmap, callee_ptr),
+            param_tys: param_tys.clone(),
+            ret_tys: ret_tys.clone(),
+            args: remap_vals(vmap, args),
+        }
+        .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+        .Unreachable => .Unreachable
+    }
+}
+
+priv fn has_byval_or_sret(pattrs: Vec<Option<ParamAttr>>) -> bool {
+    for pa in pattrs {
+        if pa is .Some(a) {
+            if (a is .ByVal) || (a is .SRet) { return true }
+        }
+    }
+    false
+}
+
+/// Converts self-recursive `tail_call @self(...)` into an SSA loop inside `tail fn`,
+/// and demotes local `tail fn`s with no remaining tail calls or `tail_func_addr` refs
+/// to regular `fn` (enabling faster calling conventions and subsequent inlining).
+priv fn eliminate_self_tail_calls(mut m: Module) {
+    // Collect any `tail fn` whose address is taken via `tail_func_addr` or `DataInit::SymAddr`.
+    let addr_taken_tail: Set<u64> = Set.new()
+    for d in m.data {
+        for item in d.items {
+            if item is .SymAddr { target: .TailFunc { id }, .. } {
+                addr_taken_tail.insert(id.id.to_u64())
             }
         }
     }
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if inst is .TailFuncAddr { func, .. } {
+                    addr_taken_tail.insert(func.id.to_u64())
+                }
+            }
+            if b.term is .TailCall { callee: .Func { id }, .. } {
+                // Any non-self caller using `tail_call` requires `tailcc` on callee.
+                let cid = id.id.to_u64()
+                if cid < m.functions.len() && m.functions[cid].name != f.name {
+                    addr_taken_tail.insert(cid)
+                }
+            }
+        }
+    }
+
+    for fi in 0..m.functions.len() {
+        if !m.functions[fi].is_tail || m.functions[fi].blocks.is_empty() { continue }
+        if has_byval_or_sret(m.functions[fi].param_attrs) { continue }
+
+        let has_self_tc = false
+        for b in m.functions[fi].blocks {
+            if b.term is .TailCall { callee: .Func { id }, .. } {
+                if id.id.to_u64() == fi { has_self_tc = true }
+            }
+        }
+        if !has_self_tc { continue }
+
+        // Allocate loop header block with SSA block params mirroring `f.params`.
+        let loop_bb = m.functions[fi].add_block("tce_loop")
+        let loop_bi = loop_bb.id.to_u64()
+        let vmap: Map<ValueId, ValueId> = Map.new()
+        let loop_params: Vec<ValueId> = []
+        let orig_params = m.functions[fi].params.clone()
+        for pv in orig_params {
+            let lp = m.functions[fi].alloc_value(m.functions[fi].value_types[pv.id.to_u64()])
+            loop_params.push(lp)
+            vmap.insert(pv, lp)
+        }
+        m.functions[fi].blocks[loop_bi].params = move loop_params
+
+        // Move block 0's body into `loop_bb` (keeping `StackAlloc`s in entry block 0).
+        let entry_allocas: Vec<Inst> = []
+        let entry_alloca_locs: Vec<Option<SourceLoc>> = []
+        let moved_insts: Vec<Inst> = []
+        let moved_locs: Vec<Option<SourceLoc>> = []
+        for ii in 0..m.functions[fi].blocks[0].insts.len() {
+            let inst = m.functions[fi].blocks[0].insts[ii]
+            let iloc: Option<SourceLoc> = if ii < m.functions[fi].blocks[0].inst_locs.len() { m.functions[fi].blocks[0].inst_locs[ii].clone() } else { .None }
+            if inst is .StackAlloc {
+                entry_allocas.push(inst.clone()); entry_alloca_locs.push(iloc)
+            } else {
+                moved_insts.push(inst.clone()); moved_locs.push(iloc)
+            }
+        }
+        let orig_b0_term = m.functions[fi].blocks[0].term.clone()
+        let orig_b0_tloc = m.functions[fi].blocks[0].term_loc.clone()
+
+        m.functions[fi].blocks[loop_bi].insts = move moved_insts
+        m.functions[fi].blocks[loop_bi].inst_locs = move moved_locs
+        m.functions[fi].blocks[loop_bi].term = move orig_b0_term
+        m.functions[fi].blocks[loop_bi].term_loc = move orig_b0_tloc
+
+        m.functions[fi].blocks[0].insts = move entry_allocas
+        m.functions[fi].blocks[0].inst_locs = move entry_alloca_locs
+        m.functions[fi].blocks[0].term = .Br {
+            target: BranchTarget { block: loop_bb, args: move orig_params },
+            loop_hint: LoopHint {},
+        }
+        m.functions[fi].blocks[0].term_loc = .None
+
+        // Remap param uses and convert self `TailCall`s into `Br tce_loop(...)` across blocks 1..n.
+        let has_remaining_tc = false
+        for bi in 1..m.functions[fi].blocks.len() {
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                m.functions[fi].blocks[bi].insts[ii] = remap_inst(vmap, m.functions[fi].blocks[bi].insts[ii])
+            }
+            let new_term: Term = match m.functions[fi].blocks[bi].term {
+                .TailCall { callee: .Func { id }, args } => {
+                    if id.id.to_u64() == fi {
+                        .Br { target: BranchTarget { block: loop_bb, args: remap_vals(vmap, args) }, loop_hint: LoopHint {} }
+                    } else {
+                        has_remaining_tc = true
+                        .TailCall { callee: .Func { id }, args: remap_vals(vmap, args) }
+                    }
+                }
+                .TailCall { callee, args } => {
+                    has_remaining_tc = true
+                    .TailCall { callee, args: remap_vals(vmap, args) }
+                }
+                .TailCallIndirect { .. } => {
+                    has_remaining_tc = true
+                    remap_term_vals(vmap, m.functions[fi].blocks[bi].term)
+                }
+                other => remap_term_vals(vmap, other)
+            }
+            m.functions[fi].blocks[bi].term = move new_term
+        }
+        for dvi in 0..m.functions[fi].debug_vars.len() {
+            m.functions[fi].debug_vars[dvi].val = remap_val(vmap, m.functions[fi].debug_vars[dvi].val)
+        }
+
+        // Demote local `tail fn` to regular `fn` when no tail calls or `tailcc` callers remain.
+        if !has_remaining_tc && (m.functions[fi].linkage is .Local) && !addr_taken_tail.contains(fi) {
+            m.functions[fi].is_tail = false
+        }
+    }
+}
+
+priv fn is_inline_eligible(callee: Function) -> bool {
+    if callee.is_tail || (callee.attrs.inline is .NoInline) || callee.attrs.cold { return false }
+    if callee.blocks.is_empty() || !callee.blocks[0].params.is_empty() { return false }
+    if has_byval_or_sret(callee.param_attrs) { return false }
     let total_insts: u64 = 0
     for b in callee.blocks {
         total_insts += b.insts.len()
         for inst in b.insts {
             if (inst is .StackAlloc) || (inst is .RegionEnter) || (inst is .InlineAsm) { return false }
         }
+        if (b.term is .TailCall) || (b.term is .TailCallIndirect) { return false }
     }
     if callee.attrs.inline is .AlwaysInline { return total_insts <= 256 }
     total_insts <= 24 && callee.blocks.len() <= 4
 }
 
-/// Cost-guided function inliner (respects `noinline`/`alwaysinline`, avoids self-recursion).
+/// Self-TCE + cost-guided function inliner (respects `noinline`/`alwaysinline`/`cold`, avoids self-recursion).
 pub fn inline_module(mut m: Module) {
+    eliminate_self_tail_calls(mut m)
     let seq: u32 = 0
     for fi in 0..m.functions.len() {
         let inlines_done: u32 = 0
         let bi: u64 = 0
-        while bi < m.functions[fi].blocks.len() && inlines_done < 8 {
+        while bi < m.functions[fi].blocks.len() && inlines_done < 16 {
             let call_pos: Option<u64> = for ii in 0..m.functions[fi].blocks[bi].insts.len() {
                 if m.functions[fi].blocks[bi].insts[ii] is .Call { callee, .. } {
                     if callee is .Func { id } {

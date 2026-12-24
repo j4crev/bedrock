@@ -735,10 +735,21 @@ pub fn format_module(m: Module) -> str {
                         out.push_byte(' '); push_val(mut out, table); out.push_str(", ")
                         push_val(mut out, index); out.push_str(", "); push_val(mut out, val)
                     }
-                    .StreamSlice { dst, elem, base, len, alias_region } => {
+                    .StreamSlice { dst, elem, base, len, alias_region, align } => {
                         push_val(mut out, dst); out.push_str(" = stream_slice "); out.push_str(elem.to_type().name())
                         out.push_byte(' '); push_val(mut out, base); out.push_str(", "); push_val(mut out, len)
-                        if alias_region is .Some(r) { out.push_str(" [reg="); out.push_u64(r.to_u64()); out.push_byte(']') }
+                        if (alias_region is .Some(_)) || (align is .Some(_)) {
+                            out.push_str(" [")
+                            let first = true
+                            if alias_region is .Some(r) {
+                                out.push_str("reg="); out.push_u64(r.to_u64()); first = false
+                            }
+                            if align is .Some(a) {
+                                if !first { out.push_str(", ") }
+                                out.push_str("align="); out.push_u64(a.to_u64())
+                            }
+                            out.push_byte(']')
+                        }
                     }
                     .StreamSoa { dst, schema, field, table, len } => {
                         let sc = m.soas[schema.id.to_u64()]

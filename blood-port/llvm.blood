@@ -21,10 +21,13 @@ priv struct LlvmEmitter {
     tbaa_scalar_ids: Map<u32, u64>
     tbaa_access_ids: Map<u32, u64>
     tbaa_const_access_ids: Map<u32, u64>
-    region_domain_id: u64
-    region_scope_ids: Map<u32, u64>
-    region_list_ids: Map<u32, u64>
-    all_regions: Vec<u32>
+    // Per-function alias-scope state (fresh domain per function avoids inlining collisions)
+    fn_region_list_ids: Map<u32, u64>
+    fn_region_noalias_ids: Map<u32, u64>
+    // Interned metadata caches (avoid allocating duplicate nodes per instruction)
+    range_md_cache: Map<str, u64>
+    loc_md_cache: Map<str, u64>
+    trap_weights_id: Option<u64>
     empty_md_id: u64
     // DWARF state
     debug_info: bool
@@ -63,6 +66,25 @@ priv fn LlvmEmitter.get_or_add_file(mut e: LlvmEmitter, filename: str) -> u64 {
 
 priv fn push_val_ref(mut out: std.bytes.Bytes, v: ValueId) {
     out.push_str("%v"); out.push_u64(v.id.to_u64())
+}
+
+priv fn push_val_op(mut out: std.bytes.Bytes, inline_vals: Vec<Option<str>>, v: ValueId) {
+    let idx = v.id.to_u64()
+    if idx < inline_vals.len() {
+        if inline_vals[idx] is .Some(lit) {
+            out.push_str(lit)
+            return
+        }
+    }
+    out.push_str("%v"); out.push_u64(idx)
+}
+
+priv fn is_f32_nan(bits: u32) -> bool {
+    (bits & 0x7f80_0000u32) == 0x7f80_0000u32 && (bits & 0x007f_ffffu32) != 0u32
+}
+
+priv fn is_f64_nan(bits: u64) -> bool {
+    (bits & 0x7ff0_0000_0000_0000u64) == 0x7ff0_0000_0000_0000u64 && (bits & 0x000f_ffff_ffff_ffffu64) != 0u64
 }
 
 priv fn emit_data_item_llvm(m: Module, item: DataInit) -> (str, str) {
@@ -139,6 +161,62 @@ priv fn LlvmEmitter.emit_loop_md(mut e: LlvmEmitter, h: LoopHint) -> Option<u64>
     .Some(loop_id)
 }
 
+priv fn LlvmEmitter.trap_branch_weights_id(mut e: LlvmEmitter) -> u64 {
+    if e.trap_weights_id is .Some(id) { return id }
+    let id = e.alloc_md("!{!\"branch_weights\", i32 1, i32 1048575}")
+    e.trap_weights_id = .Some(id)
+    id
+}
+
+priv fn LlvmEmitter.setup_fn_regions(mut e: LlvmEmitter, f: Function) {
+    e.fn_region_list_ids = Map.new()
+    e.fn_region_noalias_ids = Map.new()
+    let seen: Set<u32> = Set.new()
+    let regs: Vec<u32> = []
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst {
+                .Load { attrs, .. } | .Store { attrs, .. } => {
+                    if attrs.alias_region is .Some(r) {
+                        if seen.insert(r) { regs.push(r) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if regs.is_empty() { return }
+    let dom_id = e.md_next
+    let dom = e.alloc_md("distinct !{!${dom_id}, !\"bedrock.regions.${f.linker_symbol()}\"}")
+    let scope_ids: Map<u32, u64> = Map.new()
+    for r in regs {
+        let sid_n = e.md_next
+        let sid = e.alloc_md("distinct !{!${sid_n}, !${dom}, !\"region_${r}\"}")
+        let lid = e.alloc_md("!{!${sid}}")
+        scope_ids.insert(r, sid)
+        e.fn_region_list_ids.insert(r, lid)
+    }
+    if regs.len() > 1 {
+        for r in regs {
+            let nb = std.bytes.Bytes.new()
+            nb.push_str("!{")
+            let first = true
+            for other_r in regs {
+                if other_r != r {
+                    if scope_ids.get_cloned(other_r) is .Some(sid) {
+                        if !first { nb.push_str(", ") }
+                        nb.push_byte('!'); nb.push_u64(sid)
+                        first = false
+                    }
+                }
+            }
+            nb.push_byte('}')
+            let nid = e.alloc_md(nb.to_str() ?? "!{}")
+            e.fn_region_noalias_ids.insert(r, nid)
+        }
+    }
+}
+
 priv fn LlvmEmitter.emit_mem_metadata(mut e: LlvmEmitter, ty: IrType, attrs: MemAttrs, is_load: bool) -> str {
     let out = std.bytes.Bytes.new()
     if is_load && attrs.readonly {
@@ -155,31 +233,23 @@ priv fn LlvmEmitter.emit_mem_metadata(mut e: LlvmEmitter, ty: IrType, attrs: Mem
                 let lo_t = lo_s.to_str() ?? "0"
                 let hi_t = hi_s.to_str() ?? "0"
                 let lty = llvm_ty(ty)
-                let rid = e.alloc_md("!{$lty $lo_t, $lty $hi_t}")
+                let rbody = "!{$lty $lo_t, $lty $hi_t}"
+                let rid: u64 = if e.range_md_cache.get_cloned(rbody) is .Some(cached_id) {
+                    cached_id
+                } else {
+                    let id = e.alloc_md(rbody)
+                    e.range_md_cache.insert(rbody, id)
+                    id
+                }
                 out.push_str(", !range !"); out.push_u64(rid)
             }
         }
     }
     if attrs.alias_region is .Some(r) {
-        if e.region_list_ids.get_cloned(r) is .Some(lid) {
+        if e.fn_region_list_ids.get_cloned(r) is .Some(lid) {
             out.push_str(", !alias.scope !"); out.push_u64(lid)
         }
-        // Build !noalias list of all other regions if multiple exist.
-        let others: Vec<u64> = []
-        for other_r in e.all_regions {
-            if other_r != r {
-                if e.region_scope_ids.get_cloned(other_r) is .Some(sid) { others.push(sid) }
-            }
-        }
-        if !others.is_empty() {
-            let nb = std.bytes.Bytes.new()
-            nb.push_str("!{")
-            for i in 0..others.len() {
-                if i > 0 { nb.push_str(", ") }
-                nb.push_byte('!'); nb.push_u64(others[i])
-            }
-            nb.push_byte('}')
-            let nid = e.alloc_md(nb.to_str() ?? "!{}")
+        if e.fn_region_noalias_ids.get_cloned(r) is .Some(nid) {
             out.push_str(", !noalias !"); out.push_u64(nid)
         }
     }
@@ -199,7 +269,14 @@ priv fn LlvmEmitter.emit_mem_metadata(mut e: LlvmEmitter, ty: IrType, attrs: Mem
 priv fn LlvmEmitter.emit_loc_suffix(mut e: LlvmEmitter, loc: Option<SourceLoc>, sp_id: u64) -> str {
     if !e.debug_info || sp_id == 0 { return "" }
     if loc is .Some(l) {
-        let did = e.alloc_md("!DILocation(line: ${l.line}, column: ${l.col}, scope: !${sp_id})")
+        let key = "${l.line}:${l.col}:${sp_id}"
+        let did: u64 = if e.loc_md_cache.get_cloned(key) is .Some(cached_id) {
+            cached_id
+        } else {
+            let id = e.alloc_md("!DILocation(line: ${l.line}, column: ${l.col}, scope: !${sp_id})")
+            e.loc_md_cache.insert(key, id)
+            id
+        }
         ", !dbg !${did}"
     } else {
         ""
@@ -218,10 +295,11 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         tbaa_scalar_ids: Map.new(),
         tbaa_access_ids: Map.new(),
         tbaa_const_access_ids: Map.new(),
-        region_domain_id: 0,
-        region_scope_ids: Map.new(),
-        region_list_ids: Map.new(),
-        all_regions: [],
+        fn_region_list_ids: Map.new(),
+        fn_region_noalias_ids: Map.new(),
+        range_md_cache: Map.new(),
+        loc_md_cache: Map.new(),
+        trap_weights_id: .None,
         empty_md_id: 0,
         debug_info: opts.debug_info,
         cu_id: 0,
@@ -258,34 +336,6 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
             e.tbaa_scalar_ids.insert(ti.to_u32(), sid)
             e.tbaa_access_ids.insert(ti.to_u32(), aid)
             e.tbaa_const_access_ids.insert(ti.to_u32(), cid)
-        }
-    }
-
-    // Collect distinct `region=N` alias scopes.
-    let seen_regions: Set<u32> = Set.new()
-    for f in m.functions {
-        for b in f.blocks {
-            for inst in b.insts {
-                match inst {
-                    .Load { attrs, .. } | .Store { attrs, .. } => {
-                        if attrs.alias_region is .Some(r) {
-                            if seen_regions.insert(r) { e.all_regions.push(r) }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    if !e.all_regions.is_empty() {
-        let dom_id = e.md_next
-        e.region_domain_id = e.alloc_md("distinct !{!${dom_id}, !\"bedrock.regions\"}")
-        for r in e.all_regions {
-            let sid_n = e.md_next
-            let sid = e.alloc_md("distinct !{!${sid_n}, !${e.region_domain_id}, !\"region_${r}\"}")
-            let lid = e.alloc_md("!{!${sid}}")
-            e.region_scope_ids.insert(r, sid)
-            e.region_list_ids.insert(r, lid)
         }
     }
 
@@ -368,6 +418,62 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
     for fi in 0..m.functions.len() {
         if fi > 0 { body.push_byte('\n') }
         let f = m.functions[fi]
+        e.setup_fn_regions(f)
+
+        // Pre-scan trivial constants / symbol addresses to inline directly at operand sites,
+        // and collect `StackAlloc` instructions to hoist into the entry block.
+        let inline_vals: Vec<Option<str>> = []
+        for _ in 0..f.value_types.len() { inline_vals.push(.None) }
+        let hoisted_allocas: Vec<(ValueId, u64, u32, Option<SourceLoc>)> = []
+        let traps_in_block: Vec<u64> = []
+        for bi in 0..f.blocks.len() {
+            let tcnt: u64 = 0
+            let blk = f.blocks[bi]
+            for ii in 0..blk.insts.len() {
+                match blk.insts[ii] {
+                    .IConst { dst, ty, value } => {
+                        let lb = std.bytes.Bytes.new()
+                        push_llvm_iconst(mut lb, ty, value)
+                        inline_vals[dst.id.to_u64()] = .Some(lb.to_str() ?? "0")
+                    }
+                    .FConst { dst, ty, bits } => {
+                        if ty is .F32 {
+                            let b32 = bits.to_u32()
+                            if !is_f32_nan(b32) {
+                                let lb = std.bytes.Bytes.new()
+                                push_hex_u64_16(mut lb, std.f32.from_bits(b32).to_f64().to_bits())
+                                inline_vals[dst.id.to_u64()] = .Some(lb.to_str() ?? "0.0")
+                            }
+                        } else if !is_f64_nan(bits) {
+                            let lb = std.bytes.Bytes.new()
+                            push_hex_u64_16(mut lb, bits)
+                            inline_vals[dst.id.to_u64()] = .Some(lb.to_str() ?? "0.0")
+                        }
+                    }
+                    .DataAddr { dst, data } => {
+                        inline_vals[dst.id.to_u64()] = .Some("@${m.data[data.id.to_u64()].symbol}")
+                    }
+                    .FuncAddr { dst, callee } => {
+                        let sym = match callee {
+                            .Func { id } => m.functions[id.id.to_u64()].linker_symbol()
+                            .Extern { id } => m.externs[id.id.to_u64()].symbol.clone()
+                        }
+                        inline_vals[dst.id.to_u64()] = .Some("@$sym")
+                    }
+                    .TailFuncAddr { dst, func } => {
+                        inline_vals[dst.id.to_u64()] = .Some("@${m.functions[func.id.to_u64()].linker_symbol()}")
+                    }
+                    .StackAlloc { dst, size, align } => {
+                        let iloc: Option<SourceLoc> = if ii < blk.inst_locs.len() { blk.inst_locs[ii].clone() } else { .None }
+                        hoisted_allocas.push((dst, size, align, iloc))
+                    }
+                    .TrapIf { .. } => tcnt += 1
+                    _ => {}
+                }
+            }
+            traps_in_block.push(tcnt)
+        }
+
         let sp_id: u64 = 0
         if opts.debug_info {
             let ffile = if f.loc is .Some(l) { e.get_or_add_file(l.file) } else { e.default_file_id }
@@ -423,7 +529,6 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
             }
         }
 
-        let trap_seq: u64 = 0
         for bi in 0..nblks {
             let blk = f.blocks[bi]
             body.push_str("bb_"); body.push_u64(bi); body.push_byte('_'); body.push_str(blk.name); body.push_str(":\n")
@@ -440,11 +545,8 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         if ei > 0 { body.push_str(", ") }
                         let edge = incoming[bi][ei]
                         let pbi = edge.pred_block
-                        let traps_in_pred: u64 = 0
-                        for pi_inst in f.blocks[pbi].insts {
-                            if pi_inst is .TrapIf { traps_in_pred += 1 }
-                        }
-                        body.push_str("[ "); push_val_ref(mut body, edge.args[bpi])
+                        let traps_in_pred = traps_in_block[pbi]
+                        body.push_str("[ "); push_val_op(mut body, inline_vals, edge.args[bpi])
                         if traps_in_pred == 0 {
                             body.push_str(", %bb_"); body.push_u64(pbi); body.push_byte('_'); body.push_str(f.blocks[pbi].name); body.push_str(" ]")
                         } else {
@@ -455,28 +557,32 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                 body.push_byte('\n')
             }
 
+            // Hoist all `stack_alloc`s to the entry block so loop-allocated stack buffers never grow SP.
+            if bi == 0 {
+                for ha in hoisted_allocas {
+                    let (dst, size, align, iloc) = ha
+                    let dbg_sfx = e.emit_loc_suffix(iloc, sp_id)
+                    body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = alloca [$size x i8], align $align$dbg_sfx\n")
+                }
+            }
+
             // Emit instructions.
+            let blk_trap_seq: u64 = 0
             for ii in 0..blk.insts.len() {
                 let iloc: Option<SourceLoc> = if ii < blk.inst_locs.len() { blk.inst_locs[ii].clone() } else { .None }
                 let dbg_sfx = e.emit_loc_suffix(iloc, sp_id)
                 match blk.insts[ii] {
-                    .IConst { dst, ty, value } => {
-                        body.push_str("  "); push_val_ref(mut body, dst)
-                        if ty is .Ptr {
-                            body.push_str(" = getelementptr i8, ptr "); push_llvm_iconst(mut body, ty, value); body.push_str(", i64 0")
-                        } else {
-                            body.push_str(" = add "); body.push_str(llvm_ty(ty)); body.push_str(" 0, "); push_llvm_iconst(mut body, ty, value)
-                        }
-                        body.push_str(dbg_sfx); body.push_byte('\n')
-                    }
+                    .IConst { .. } | .DataAddr { .. } | .FuncAddr { .. } | .TailFuncAddr { .. } | .StackAlloc { .. } => {}
                     .FConst { dst, ty, bits } => {
-                        body.push_str("  "); push_val_ref(mut body, dst)
-                        if ty is .F32 {
-                            body.push_str(" = bitcast i32 "); body.push_u64(bits & 0xffff_ffffu64); body.push_str(" to float")
-                        } else {
-                            body.push_str(" = fadd double -0.0, "); push_hex_u64_16(mut body, bits)
+                        if inline_vals[dst.id.to_u64()] is .None {
+                            body.push_str("  "); push_val_ref(mut body, dst)
+                            if ty is .F32 {
+                                body.push_str(" = bitcast i32 "); body.push_u64(bits & 0xffff_ffffu64); body.push_str(" to float")
+                            } else {
+                                body.push_str(" = bitcast i64 "); body.push_u64(bits); body.push_str(" to double")
+                            }
+                            body.push_str(dbg_sfx); body.push_byte('\n')
                         }
-                        body.push_str(dbg_sfx); body.push_byte('\n')
                     }
                     .IntBin { dst, op, lhs, rhs, flags } => {
                         let ty = f.value_types[dst.id.to_u64()]
@@ -486,15 +592,15 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             let iname = if op is .Rotl { "llvm.fshl.$sfx" } else { "llvm.fshr.$sfx" }
                             e.ensure_intrinsic(iname, "declare $lty @$iname($lty, $lty, $lty)")
                             body.push_str("  "); push_val_ref(mut body, dst)
-                            body.push_str(" = call $lty @$iname($lty "); push_val_ref(mut body, lhs)
-                            body.push_str(", $lty "); push_val_ref(mut body, lhs)
-                            body.push_str(", $lty "); push_val_ref(mut body, rhs); body.push_byte(')')
+                            body.push_str(" = call $lty @$iname($lty "); push_val_op(mut body, inline_vals, lhs)
+                            body.push_str(", $lty "); push_val_op(mut body, inline_vals, lhs)
+                            body.push_str(", $lty "); push_val_op(mut body, inline_vals, rhs); body.push_byte(')')
                         } else {
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = "); body.push_str(llvm_int_bin_op(op))
                             if flags.nuw { body.push_str(" nuw") }
                             if flags.nsw { body.push_str(" nsw") }
                             body.push_byte(' '); body.push_str(lty); body.push_byte(' ')
-                            push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs)
+                            push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs)
                         }
                         body.push_str(dbg_sfx); body.push_byte('\n')
                     }
@@ -513,8 +619,8 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let iname = "llvm.${op_stem}.with.overflow.$sfx"
                         e.ensure_intrinsic(iname, "declare { $lty, i1 } @$iname($lty, $lty)")
                         let tmp = e.fresh_tmp()
-                        body.push_str("  $tmp = call { $lty, i1 } @$iname($lty "); push_val_ref(mut body, lhs)
-                        body.push_str(", $lty "); push_val_ref(mut body, rhs); body.push_str(")$dbg_sfx\n")
+                        body.push_str("  $tmp = call { $lty, i1 } @$iname($lty "); push_val_op(mut body, inline_vals, lhs)
+                        body.push_str(", $lty "); push_val_op(mut body, inline_vals, rhs); body.push_str(")$dbg_sfx\n")
                         body.push_str("  "); push_val_ref(mut body, dst_val); body.push_str(" = extractvalue { $lty, i1 } $tmp, 0\n")
                         body.push_str("  "); push_val_ref(mut body, dst_ovf); body.push_str(" = extractvalue { $lty, i1 } $tmp, 1\n")
                     }
@@ -525,13 +631,13 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let fmf_sp = if fmf_s.is_empty() { "" } else { " $fmf_s" }
                         match op {
                             .FNeg => {
-                                body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fneg$fmf_sp $lty "); push_val_ref(mut body, val)
+                                body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fneg$fmf_sp $lty "); push_val_op(mut body, inline_vals, val)
                             }
                             .FAbs | .FSqrt => {
                                 let sfx = llvm_intrinsic_ty_suffix(ty)
                                 let iname = if op is .FAbs { "llvm.fabs.$sfx" } else { "llvm.sqrt.$sfx" }
                                 e.ensure_intrinsic(iname, "declare $lty @$iname($lty)")
-                                body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lty @$iname($lty "); push_val_ref(mut body, val); body.push_byte(')')
+                                body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lty @$iname($lty "); push_val_op(mut body, inline_vals, val); body.push_byte(')')
                             }
                         }
                         body.push_str(dbg_sfx); body.push_byte('\n')
@@ -547,11 +653,11 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                                 let iname = if op is .FMin { "llvm.minnum.$sfx" } else { "llvm.maxnum.$sfx" }
                                 e.ensure_intrinsic(iname, "declare $lty @$iname($lty, $lty)")
                                 body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lty @$iname($lty ")
-                                push_val_ref(mut body, lhs); body.push_str(", $lty "); push_val_ref(mut body, rhs); body.push_byte(')')
+                                push_val_op(mut body, inline_vals, lhs); body.push_str(", $lty "); push_val_op(mut body, inline_vals, rhs); body.push_byte(')')
                             }
                             _ => {
                                 body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = "); body.push_str(op.name())
-                                body.push_str("$fmf_sp $lty "); push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs)
+                                body.push_str("$fmf_sp $lty "); push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs)
                             }
                         }
                         body.push_str(dbg_sfx); body.push_byte('\n')
@@ -565,7 +671,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let fmf_s = fmf.format_tokens()
                         let fmf_sp = if fmf_s.is_empty() { "" } else { " $fmf_s" }
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lty @$iname($lty ")
-                        push_val_ref(mut body, a); body.push_str(", $lty "); push_val_ref(mut body, b); body.push_str(", $lty "); push_val_ref(mut body, c); body.push_str(")$dbg_sfx\n")
+                        push_val_op(mut body, inline_vals, a); body.push_str(", $lty "); push_val_op(mut body, inline_vals, b); body.push_str(", $lty "); push_val_op(mut body, inline_vals, c); body.push_str(")$dbg_sfx\n")
                     }
                     .VReduceAdd { dst, val, fmf } => {
                         let vty = f.value_types[val.id.to_u64()]
@@ -577,23 +683,23 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             e.ensure_intrinsic(iname, "declare $lety @$iname($lety, $lvty)")
                             let fmf_s = fmf.format_tokens()
                             let fmf_sp = if fmf_s.is_empty() { "" } else { " $fmf_s" }
-                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lety @$iname($lety -0.0, $lvty "); push_val_ref(mut body, val); body.push_str(")$dbg_sfx\n")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lety @$iname($lety -0.0, $lvty "); push_val_op(mut body, inline_vals, val); body.push_str(")$dbg_sfx\n")
                         } else {
                             let iname = "llvm.vector.reduce.add.$sfx"
                             e.ensure_intrinsic(iname, "declare $lety @$iname($lvty)")
-                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lety @$iname($lvty "); push_val_ref(mut body, val); body.push_str(")$dbg_sfx\n")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lety @$iname($lvty "); push_val_op(mut body, inline_vals, val); body.push_str(")$dbg_sfx\n")
                         }
                     }
                     .HalfConvert { dst, op, val } => {
                         match op {
                             .F16ToF32 => {
                                 let tmp = e.fresh_tmp()
-                                body.push_str("  $tmp = bitcast i16 "); push_val_ref(mut body, val); body.push_str(" to half\n")
+                                body.push_str("  $tmp = bitcast i16 "); push_val_op(mut body, inline_vals, val); body.push_str(" to half\n")
                                 body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext half $tmp to float$dbg_sfx\n")
                             }
                             .F32ToF16 => {
                                 let tmp = e.fresh_tmp()
-                                body.push_str("  $tmp = fptrunc float "); push_val_ref(mut body, val); body.push_str(" to half\n")
+                                body.push_str("  $tmp = fptrunc float "); push_val_op(mut body, inline_vals, val); body.push_str(" to half\n")
                                 body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast half $tmp to i16$dbg_sfx\n")
                             }
                             .Bf16ToF32 => {
@@ -601,22 +707,22 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                                 match sty {
                                     .V16U8 => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = bitcast <16 x i8> "); push_val_ref(mut body, val); body.push_str(" to <8 x bfloat>\n")
+                                        body.push_str("  $bf = bitcast <16 x i8> "); push_val_op(mut body, inline_vals, val); body.push_str(" to <8 x bfloat>\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext <8 x bfloat> $bf to <8 x float>$dbg_sfx\n")
                                     }
                                     .V8U16 => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = bitcast <8 x i16> "); push_val_ref(mut body, val); body.push_str(" to <8 x bfloat>\n")
+                                        body.push_str("  $bf = bitcast <8 x i16> "); push_val_op(mut body, inline_vals, val); body.push_str(" to <8 x bfloat>\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext <8 x bfloat> $bf to <8 x float>$dbg_sfx\n")
                                     }
                                     .V32U8 => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = bitcast <32 x i8> "); push_val_ref(mut body, val); body.push_str(" to <16 x bfloat>\n")
+                                        body.push_str("  $bf = bitcast <32 x i8> "); push_val_op(mut body, inline_vals, val); body.push_str(" to <16 x bfloat>\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext <16 x bfloat> $bf to <16 x float>$dbg_sfx\n")
                                     }
                                     _ => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = bitcast i16 "); push_val_ref(mut body, val); body.push_str(" to bfloat\n")
+                                        body.push_str("  $bf = bitcast i16 "); push_val_op(mut body, inline_vals, val); body.push_str(" to bfloat\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext bfloat $bf to float$dbg_sfx\n")
                                     }
                                 }
@@ -626,17 +732,17 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                                 match sty {
                                     .V8F32 => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = fptrunc <8 x float> "); push_val_ref(mut body, val); body.push_str(" to <8 x bfloat>\n")
+                                        body.push_str("  $bf = fptrunc <8 x float> "); push_val_op(mut body, inline_vals, val); body.push_str(" to <8 x bfloat>\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast <8 x bfloat> $bf to <8 x i16>$dbg_sfx\n")
                                     }
                                     .V16F32 => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = fptrunc <16 x float> "); push_val_ref(mut body, val); body.push_str(" to <16 x bfloat>\n")
+                                        body.push_str("  $bf = fptrunc <16 x float> "); push_val_op(mut body, inline_vals, val); body.push_str(" to <16 x bfloat>\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast <16 x bfloat> $bf to <32 x i8>$dbg_sfx\n")
                                     }
                                     _ => {
                                         let bf = e.fresh_tmp()
-                                        body.push_str("  $bf = fptrunc float "); push_val_ref(mut body, val); body.push_str(" to bfloat\n")
+                                        body.push_str("  $bf = fptrunc float "); push_val_op(mut body, inline_vals, val); body.push_str(" to bfloat\n")
                                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast bfloat $bf to i16$dbg_sfx\n")
                                     }
                                 }
@@ -649,12 +755,12 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         if lty.is_int_vec() {
                             let tmp = e.fresh_tmp()
                             body.push_str("  $tmp = icmp "); body.push_str(llvm_icmp_pred(op)); body.push_str(" $llty ")
-                            push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs); body.push_byte('\n')
+                            push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs); body.push_byte('\n')
                             let mty = if lty.is_scalable_vec() { "<vscale x ${lty.vec_min_lanes() ?? 4} x i1>" } else { "<${lty.vec_lanes() ?? 4} x i1>" }
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = sext $mty $tmp to $llty$dbg_sfx\n")
                         } else {
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = icmp "); body.push_str(llvm_icmp_pred(op))
-                            body.push_str(" $llty "); push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs); body.push_str("$dbg_sfx\n")
+                            body.push_str(" $llty "); push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs); body.push_str("$dbg_sfx\n")
                         }
                     }
                     .Fcmp { dst, op, lhs, rhs, fmf } => {
@@ -666,87 +772,87 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             let dty = llvm_ty(f.value_types[dst.id.to_u64()])
                             let tmp = e.fresh_tmp()
                             body.push_str("  $tmp = fcmp$fmf_sp "); body.push_str(llvm_fcmp_pred(op)); body.push_str(" $llty ")
-                            push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs); body.push_byte('\n')
+                            push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs); body.push_byte('\n')
                             let mty = if lty.is_scalable_vec() { "<vscale x ${lty.vec_min_lanes() ?? 4} x i1>" } else { "<${lty.vec_lanes() ?? 4} x i1>" }
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = sext $mty $tmp to $dty$dbg_sfx\n")
                         } else {
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fcmp$fmf_sp "); body.push_str(llvm_fcmp_pred(op))
-                            body.push_str(" $llty "); push_val_ref(mut body, lhs); body.push_str(", "); push_val_ref(mut body, rhs); body.push_str("$dbg_sfx\n")
+                            body.push_str(" $llty "); push_val_op(mut body, inline_vals, lhs); body.push_str(", "); push_val_op(mut body, inline_vals, rhs); body.push_str("$dbg_sfx\n")
                         }
                     }
                     .Select { dst, cond, on_true, on_false } => {
                         let ty = llvm_ty(f.value_types[dst.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = select i1 "); push_val_ref(mut body, cond)
-                        body.push_str(", $ty "); push_val_ref(mut body, on_true); body.push_str(", $ty "); push_val_ref(mut body, on_false); body.push_str("$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = select i1 "); push_val_op(mut body, inline_vals, cond)
+                        body.push_str(", $ty "); push_val_op(mut body, inline_vals, on_true); body.push_str(", $ty "); push_val_op(mut body, inline_vals, on_false); body.push_str("$dbg_sfx\n")
                     }
                     .IntCast { dst, op, dst_ty, src } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = "); body.push_str(op.name())
-                        body.push_str(" $st "); push_val_ref(mut body, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
+                        body.push_str(" $st "); push_val_op(mut body, inline_vals, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .IntToFloat { dst, dst_ty, src, signed } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(if signed { " = sitofp " } else { " = uitofp " })
-                        body.push_str("$st "); push_val_ref(mut body, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
+                        body.push_str("$st "); push_val_op(mut body, inline_vals, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .FloatToInt { dst, dst_ty, src, signed } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(if signed { " = fptosi " } else { " = fptoui " })
-                        body.push_str("$st "); push_val_ref(mut body, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
+                        body.push_str("$st "); push_val_op(mut body, inline_vals, src); body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .FpExt { dst, dst_ty, src } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext $st "); push_val_ref(mut body, src)
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fpext $st "); push_val_op(mut body, inline_vals, src)
                         body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .FpTrunc { dst, dst_ty, src } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fptrunc $st "); push_val_ref(mut body, src)
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fptrunc $st "); push_val_op(mut body, inline_vals, src)
                         body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .Bitcast { dst, dst_ty, src } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast $st "); push_val_ref(mut body, src)
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast $st "); push_val_op(mut body, inline_vals, src)
                         body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .PtrToInt { dst, dst_ty, src } => {
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = ptrtoint ptr "); push_val_ref(mut body, src)
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = ptrtoint ptr "); push_val_op(mut body, inline_vals, src)
                         body.push_str(" to "); body.push_str(llvm_ty(dst_ty)); body.push_str("$dbg_sfx\n")
                     }
                     .IntToPtr { dst, src } => {
                         let st = llvm_ty(f.value_types[src.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = inttoptr $st "); push_val_ref(mut body, src); body.push_str(" to ptr$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = inttoptr $st "); push_val_op(mut body, inline_vals, src); body.push_str(" to ptr$dbg_sfx\n")
                     }
                     .Bswap { dst, src } => {
                         let ty = f.value_types[dst.id.to_u64()]; let lty = llvm_ty(ty); let sfx = llvm_intrinsic_ty_suffix(ty)
                         let iname = "llvm.bswap.$sfx"
                         e.ensure_intrinsic(iname, "declare $lty @$iname($lty)")
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_ref(mut body, src); body.push_str(")$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_op(mut body, inline_vals, src); body.push_str(")$dbg_sfx\n")
                     }
                     .Popcnt { dst, src } => {
                         let ty = f.value_types[dst.id.to_u64()]; let lty = llvm_ty(ty); let sfx = llvm_intrinsic_ty_suffix(ty)
                         let iname = "llvm.ctpop.$sfx"
                         e.ensure_intrinsic(iname, "declare $lty @$iname($lty)")
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_ref(mut body, src); body.push_str(")$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_op(mut body, inline_vals, src); body.push_str(")$dbg_sfx\n")
                     }
                     .Ctz { dst, src } => {
                         let ty = f.value_types[dst.id.to_u64()]; let lty = llvm_ty(ty); let sfx = llvm_intrinsic_ty_suffix(ty)
                         let iname = "llvm.cttz.$sfx"
                         e.ensure_intrinsic(iname, "declare $lty @$iname($lty, i1)")
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_ref(mut body, src); body.push_str(", i1 false)$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_op(mut body, inline_vals, src); body.push_str(", i1 false)$dbg_sfx\n")
                     }
                     .Clz { dst, src } => {
                         let ty = f.value_types[dst.id.to_u64()]; let lty = llvm_ty(ty); let sfx = llvm_intrinsic_ty_suffix(ty)
                         let iname = "llvm.ctlz.$sfx"
                         e.ensure_intrinsic(iname, "declare $lty @$iname($lty, i1)")
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_ref(mut body, src); body.push_str(", i1 false)$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call $lty @$iname($lty "); push_val_op(mut body, inline_vals, src); body.push_str(", i1 false)$dbg_sfx\n")
                     }
                     .VSplat { dst, dst_ty, val } => {
                         let lvty = llvm_ty(dst_ty)
                         let ety = llvm_ty(dst_ty.vec_elem() ?? .I32)
                         let ins = e.fresh_tmp()
                         let mty = if dst_ty.is_scalable_vec() { "<vscale x ${dst_ty.vec_min_lanes() ?? 4} x i32>" } else { "<${dst_ty.vec_lanes() ?? 4} x i32>" }
-                        body.push_str("  $ins = insertelement $lvty poison, $ety "); push_val_ref(mut body, val); body.push_str(", i32 0\n")
+                        body.push_str("  $ins = insertelement $lvty poison, $ety "); push_val_op(mut body, inline_vals, val); body.push_str(", i32 0\n")
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = shufflevector $lvty $ins, $lvty poison, $mty zeroinitializer$dbg_sfx\n")
                     }
                     .VScale { dst, dst_ty } => {
@@ -762,30 +868,31 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let dst_ir_ty = f.value_types[dst.id.to_u64()]
                         let dty = llvm_ty(dst_ir_ty)
                         let dbits = dst_ir_ty.bit_width()
-                        let cmp = e.fresh_tmp(); let bits = e.fresh_tmp()
-                        body.push_str("  $cmp = icmp slt $lvty "); push_val_ref(mut body, val); body.push_str(", zeroinitializer\n")
-                        body.push_str("  $bits = bitcast <$lanes x i1> $cmp to i$lanes\n")
+                        let cmp = e.fresh_tmp()
+                        body.push_str("  $cmp = icmp slt $lvty "); push_val_op(mut body, inline_vals, val); body.push_str(", zeroinitializer\n")
                         if lanes.to_u64() == dbits {
-                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = add $dty 0, $bits$dbg_sfx\n")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = bitcast <$lanes x i1> $cmp to $dty$dbg_sfx\n")
                         } else {
+                            let bits = e.fresh_tmp()
+                            body.push_str("  $bits = bitcast <$lanes x i1> $cmp to i$lanes\n")
                             body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = zext i$lanes $bits to $dty$dbg_sfx\n")
                         }
                     }
                     .VExtract { dst, vec, lane } => {
                         let lvty = llvm_ty(f.value_types[vec.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = extractelement $lvty "); push_val_ref(mut body, vec)
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = extractelement $lvty "); push_val_op(mut body, inline_vals, vec)
                         body.push_str(", i32 $lane$dbg_sfx\n")
                     }
                     .VInsert { dst, vec, val, lane } => {
                         let lvty = llvm_ty(f.value_types[vec.id.to_u64()])
                         let lety = llvm_ty(f.value_types[val.id.to_u64()])
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = insertelement $lvty "); push_val_ref(mut body, vec)
-                        body.push_str(", $lety "); push_val_ref(mut body, val); body.push_str(", i32 $lane$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = insertelement $lvty "); push_val_op(mut body, inline_vals, vec)
+                        body.push_str(", $lety "); push_val_op(mut body, inline_vals, val); body.push_str(", i32 $lane$dbg_sfx\n")
                     }
                     .VShuffle { dst, a, b, lanes } => {
                         let lvty = llvm_ty(f.value_types[a.id.to_u64()])
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = shufflevector $lvty ")
-                        push_val_ref(mut body, a); body.push_str(", $lvty "); push_val_ref(mut body, b)
+                        push_val_op(mut body, inline_vals, a); body.push_str(", $lvty "); push_val_op(mut body, inline_vals, b)
                         body.push_str(", <${lanes.len()} x i32> <")
                         for li in 0..lanes.len() { if li > 0 { body.push_str(", ") }; body.push_str("i32 ${lanes[li]}") }
                         body.push_str(">$dbg_sfx\n")
@@ -796,73 +903,55 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let lvty = llvm_ty(f.value_types[dst.id.to_u64()])
                         let cmp = e.fresh_tmp()
                         let m1ty = if mty.is_scalable_vec() { "<vscale x ${mty.vec_min_lanes() ?? 4} x i1>" } else { "<${mty.vec_lanes() ?? 4} x i1>" }
-                        body.push_str("  $cmp = icmp slt $lmty "); push_val_ref(mut body, mask); body.push_str(", zeroinitializer\n")
+                        body.push_str("  $cmp = icmp slt $lmty "); push_val_op(mut body, inline_vals, mask); body.push_str(", zeroinitializer\n")
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = select $m1ty $cmp, $lvty ")
-                        push_val_ref(mut body, on_true); body.push_str(", $lvty "); push_val_ref(mut body, on_false); body.push_str("$dbg_sfx\n")
-                    }
-                    .StackAlloc { dst, size, align } => {
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = alloca [$size x i8], align $align$dbg_sfx\n")
-                    }
-                    .DataAddr { dst, data } => {
-                        let sym = m.data[data.id.to_u64()].symbol
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = getelementptr i8, ptr @$sym, i64 0$dbg_sfx\n")
-                    }
-                    .FuncAddr { dst, callee } => {
-                        let sym = match callee {
-                            .Func { id } => m.functions[id.id.to_u64()].linker_symbol()
-                            .Extern { id } => m.externs[id.id.to_u64()].symbol.clone()
-                        }
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = getelementptr i8, ptr @$sym, i64 0$dbg_sfx\n")
-                    }
-                    .TailFuncAddr { dst, func } => {
-                        let sym = m.functions[func.id.to_u64()].linker_symbol()
-                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = getelementptr i8, ptr @$sym, i64 0$dbg_sfx\n")
+                        push_val_op(mut body, inline_vals, on_true); body.push_str(", $lvty "); push_val_op(mut body, inline_vals, on_false); body.push_str("$dbg_sfx\n")
                     }
                     .PtrAdd { dst, base, offset, inbounds } => {
                         body.push_str("  "); push_val_ref(mut body, dst)
                         body.push_str(if inbounds { " = getelementptr inbounds i8, ptr " } else { " = getelementptr i8, ptr " })
-                        push_val_ref(mut body, base); body.push_str(", i64 "); push_val_ref(mut body, offset); body.push_str("$dbg_sfx\n")
+                        push_val_op(mut body, inline_vals, base); body.push_str(", i64 "); push_val_op(mut body, inline_vals, offset); body.push_str("$dbg_sfx\n")
                     }
                     .Load { dst, ty, addr, attrs } => {
                         let mds = e.emit_mem_metadata(ty, attrs, true)
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = load ")
                         if attrs.volatile { body.push_str("volatile ") }
-                        body.push_str(llvm_ty(ty)); body.push_str(", ptr "); push_val_ref(mut body, addr)
+                        body.push_str(llvm_ty(ty)); body.push_str(", ptr "); push_val_op(mut body, inline_vals, addr)
                         body.push_str(", align ${attrs.align}$mds$dbg_sfx\n")
                     }
                     .Store { ty, addr, val, attrs } => {
                         let mds = e.emit_mem_metadata(ty, attrs, false)
                         body.push_str("  store ")
                         if attrs.volatile { body.push_str("volatile ") }
-                        body.push_str(llvm_ty(ty)); body.push_byte(' '); push_val_ref(mut body, val)
-                        body.push_str(", ptr "); push_val_ref(mut body, addr)
+                        body.push_str(llvm_ty(ty)); body.push_byte(' '); push_val_op(mut body, inline_vals, val)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, addr)
                         body.push_str(", align ${attrs.align}$mds$dbg_sfx\n")
                     }
                     .Memcpy { dst, src, len } => {
                         e.ensure_intrinsic("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
-                        body.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr "); push_val_ref(mut body, dst)
-                        body.push_str(", ptr "); push_val_ref(mut body, src); body.push_str(", i64 "); push_val_ref(mut body, len); body.push_str(", i1 false)$dbg_sfx\n")
+                        body.push_str("  call void @llvm.memcpy.p0.p0.i64(ptr "); push_val_op(mut body, inline_vals, dst)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, src); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(", i1 false)$dbg_sfx\n")
                     }
                     .Memmove { dst, src, len } => {
                         e.ensure_intrinsic("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
-                        body.push_str("  call void @llvm.memmove.p0.p0.i64(ptr "); push_val_ref(mut body, dst)
-                        body.push_str(", ptr "); push_val_ref(mut body, src); body.push_str(", i64 "); push_val_ref(mut body, len); body.push_str(", i1 false)$dbg_sfx\n")
+                        body.push_str("  call void @llvm.memmove.p0.p0.i64(ptr "); push_val_op(mut body, inline_vals, dst)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, src); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(", i1 false)$dbg_sfx\n")
                     }
                     .Memset { dst, val, len } => {
                         e.ensure_intrinsic("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
-                        body.push_str("  call void @llvm.memset.p0.i64(ptr "); push_val_ref(mut body, dst)
-                        body.push_str(", i8 "); push_val_ref(mut body, val); body.push_str(", i64 "); push_val_ref(mut body, len); body.push_str(", i1 false)$dbg_sfx\n")
+                        body.push_str("  call void @llvm.memset.p0.i64(ptr "); push_val_op(mut body, inline_vals, dst)
+                        body.push_str(", i8 "); push_val_op(mut body, inline_vals, val); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(", i1 false)$dbg_sfx\n")
                     }
                     .AtomicLoad { dst, ty, addr, order } => {
                         let align = ty.byte_size() ?? 8u32
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = load atomic "); body.push_str(llvm_ty(ty))
-                        body.push_str(", ptr "); push_val_ref(mut body, addr); body.push_str(" "); body.push_str(order.llvm_name())
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, addr); body.push_str(" "); body.push_str(order.llvm_name())
                         body.push_str(", align $align$dbg_sfx\n")
                     }
                     .AtomicStore { ty, addr, val, order } => {
                         let align = ty.byte_size() ?? 8u32
-                        body.push_str("  store atomic "); body.push_str(llvm_ty(ty)); body.push_byte(' '); push_val_ref(mut body, val)
-                        body.push_str(", ptr "); push_val_ref(mut body, addr); body.push_str(" "); body.push_str(order.llvm_name())
+                        body.push_str("  store atomic "); body.push_str(llvm_ty(ty)); body.push_byte(' '); push_val_op(mut body, inline_vals, val)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, addr); body.push_str(" "); body.push_str(order.llvm_name())
                         body.push_str(", align $align$dbg_sfx\n")
                     }
                     .AtomicRmw { dst, op, addr, val, order } => {
@@ -881,17 +970,17 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             .Umax => "umax"
                         }
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = atomicrmw $op_s ptr ")
-                        push_val_ref(mut body, addr); body.push_str(", "); body.push_str(llvm_ty(ty)); body.push_byte(' ')
-                        push_val_ref(mut body, val); body.push_str(" "); body.push_str(order.llvm_name()); body.push_str(", align $align$dbg_sfx\n")
+                        push_val_op(mut body, inline_vals, addr); body.push_str(", "); body.push_str(llvm_ty(ty)); body.push_byte(' ')
+                        push_val_op(mut body, inline_vals, val); body.push_str(" "); body.push_str(order.llvm_name()); body.push_str(", align $align$dbg_sfx\n")
                     }
                     .AtomicCmpxchg { dst_old, dst_ok, addr, expected, desired, success, failure } => {
                         let ty = f.value_types[expected.id.to_u64()]
                         let lty = llvm_ty(ty)
                         let align = ty.byte_size() ?? 8u32
                         let tmp = e.fresh_tmp()
-                        body.push_str("  $tmp = cmpxchg ptr "); push_val_ref(mut body, addr)
-                        body.push_str(", $lty "); push_val_ref(mut body, expected)
-                        body.push_str(", $lty "); push_val_ref(mut body, desired)
+                        body.push_str("  $tmp = cmpxchg ptr "); push_val_op(mut body, inline_vals, addr)
+                        body.push_str(", $lty "); push_val_op(mut body, inline_vals, expected)
+                        body.push_str(", $lty "); push_val_op(mut body, inline_vals, desired)
                         body.push_str(" "); body.push_str(success.llvm_name()); body.push_str(" "); body.push_str(failure.llvm_name())
                         body.push_str(", align $align$dbg_sfx\n")
                         body.push_str("  "); push_val_ref(mut body, dst_old); body.push_str(" = extractvalue { $lty, i1 } $tmp, 0\n")
@@ -936,7 +1025,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             } else if ai < arg_attrs.len() {
                                 if arg_attrs[ai] is .Some(aa) { push_llvm_param_attr(mut body, aa) }
                             }
-                            body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$dbg_sfx\n")
                         if dsts.len() > 1 {
@@ -951,7 +1040,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         body.push_str("  ")
                         if dsts.len() == 1 { push_val_ref(mut body, dsts[0]); body.push_str(" = ") }
                         else if dsts.len() > 1 { body.push_str("$call_tmp = ") }
-                        body.push_str("call $rty_s "); push_val_ref(mut body, callee_ptr); body.push_byte('(')
+                        body.push_str("call $rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
@@ -959,7 +1048,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                             if ai < param_attrs.len() {
                                 if param_attrs[ai] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
                             }
-                            body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$dbg_sfx\n")
                         if dsts.len() > 1 {
@@ -970,17 +1059,18 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                     }
                     .TrapIf { cond, .. } => {
                         e.ensure_intrinsic("llvm.trap", "declare void @llvm.trap()")
-                        let t_lbl = "trap_fail_${bi}_${trap_seq}"
-                        let c_lbl = "trap_ok_${bi}_${trap_seq}"
-                        trap_seq += 1
-                        body.push_str("  br i1 "); push_val_ref(mut body, cond)
-                        body.push_str(", label %$t_lbl, label %$c_lbl\n")
+                        let tw = e.trap_branch_weights_id()
+                        let t_lbl = "trap_fail_${bi}_${blk_trap_seq}"
+                        let c_lbl = "trap_ok_${bi}_${blk_trap_seq}"
+                        blk_trap_seq += 1
+                        body.push_str("  br i1 "); push_val_op(mut body, inline_vals, cond)
+                        body.push_str(", label %$t_lbl, label %$c_lbl, !prof !${tw}\n")
                         body.push_str("$t_lbl:\n  call void @llvm.trap()\n  unreachable\n")
                         body.push_str("$c_lbl:\n")
                     }
                     .Assume { cond } => {
                         e.ensure_intrinsic("llvm.assume", "declare void @llvm.assume(i1)")
-                        body.push_str("  call void @llvm.assume(i1 "); push_val_ref(mut body, cond); body.push_str(")$dbg_sfx\n")
+                        body.push_str("  call void @llvm.assume(i1 "); push_val_op(mut body, inline_vals, cond); body.push_str(")$dbg_sfx\n")
                     }
                     .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect } => {
                         let rty_s = llvm_ret_ty(ret_tys)
@@ -994,7 +1084,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$dbg_sfx\n")
                     }
@@ -1010,14 +1100,14 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         body.push_str("  ret void$tdbg\n")
                     } else if values.len() == 1 {
                         body.push_str("  ret "); body.push_str(llvm_ty(f.rets[0])); body.push_byte(' ')
-                        push_val_ref(mut body, values[0]); body.push_str("$tdbg\n")
+                        push_val_op(mut body, inline_vals, values[0]); body.push_str("$tdbg\n")
                     } else {
                         let agg_ty = llvm_ret_ty(f.rets)
                         let cur = "poison"
                         for ri in 0..values.len() {
                             let nxt = e.fresh_tmp()
                             body.push_str("  $nxt = insertvalue $agg_ty $cur, "); body.push_str(llvm_ty(f.rets[ri]))
-                            body.push_byte(' '); push_val_ref(mut body, values[ri]); body.push_str(", $ri\n")
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, values[ri]); body.push_str(", $ri\n")
                             cur = nxt
                         }
                         body.push_str("  ret $agg_ty $cur$tdbg\n")
@@ -1031,7 +1121,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                 .BrIf { cond, then_target, else_target, loop_hint } => {
                     let t1 = then_target.block.id.to_u64(); let t2 = else_target.block.id.to_u64()
                     let lmd = if e.emit_loop_md(loop_hint) is .Some(id) { ", !llvm.loop !${id}" } else { "" }
-                    body.push_str("  br i1 "); push_val_ref(mut body, cond)
+                    body.push_str("  br i1 "); push_val_op(mut body, inline_vals, cond)
                     body.push_str(", label %bb_"); body.push_u64(t1); body.push_byte('_'); body.push_str(f.blocks[t1].name)
                     body.push_str(", label %bb_"); body.push_u64(t2); body.push_byte('_'); body.push_str(f.blocks[t2].name)
                     body.push_str("$lmd$tdbg\n")
@@ -1039,7 +1129,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                 .Switch { scrutinee, default_target, cases } => {
                     let sty = llvm_ty(f.value_types[scrutinee.id.to_u64()])
                     let dt = default_target.block.id.to_u64()
-                    body.push_str("  switch $sty "); push_val_ref(mut body, scrutinee)
+                    body.push_str("  switch $sty "); push_val_op(mut body, inline_vals, scrutinee)
                     body.push_str(", label %bb_"); body.push_u64(dt); body.push_byte('_'); body.push_str(f.blocks[dt].name); body.push_str(" [\n")
                     for c in cases {
                         let ct = c.target.block.id.to_u64()
@@ -1059,7 +1149,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret void\n")
                     } else {
@@ -1068,7 +1158,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret $rty_s $tmp\n")
                     }
@@ -1076,20 +1166,20 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                 .TailCallIndirect { callee_ptr, ret_tys, args, .. } => {
                     let rty_s = llvm_ret_ty(ret_tys)
                     if ret_tys.is_empty() {
-                        body.push_str("  musttail call tailcc void "); push_val_ref(mut body, callee_ptr); body.push_byte('(')
+                        body.push_str("  musttail call tailcc void "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret void\n")
                     } else {
                         let tmp = e.fresh_tmp()
-                        body.push_str("  $tmp = musttail call tailcc $rty_s "); push_val_ref(mut body, callee_ptr); body.push_byte('(')
+                        body.push_str("  $tmp = musttail call tailcc $rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_ref(mut body, av)
+                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret $rty_s $tmp\n")
                     }

@@ -104,7 +104,7 @@ pub enum RawInst {
     SoaFree { table: str, deallocator: Option<str>, span: Span }
     SoaLoad { dst: str, schema_field: str, table: str, index: str, span: Span }
     SoaStore { schema_field: str, table: str, index: str, val: str, span: Span }
-    StreamSlice { dst: str, elem: StreamElem, base: str, len: str, alias_region: Option<u32>, span: Span }
+    StreamSlice { dst: str, elem: StreamElem, base: str, len: str, alias_region: Option<u32>, align: Option<u32>, span: Span }
     StreamSoa { dst: str, schema_field: str, table: str, len: str, span: Span }
     StreamRange { dst: str, start: str, end: str, span: Span }
     StreamMap { dst: str, stream: str, func: str, env: Vec<str>, span: Span }

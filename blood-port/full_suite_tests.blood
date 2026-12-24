@@ -177,6 +177,32 @@ test "SIMD + atomics + multi-ret + switch + tail_call + bitops + overflow + DWAR
             tail_call @count_down(%n1, %acc1)
         }
 
+        tail fn @ping(%n: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            %done = icmp sle %n, %z
+            br_if %done, fin, go
+          fin:
+            ret %n
+          go:
+            %one = iconst i64 1
+            %n1 = sub %n, %one
+            tail_call @pong(%n1)
+        }
+
+        tail fn @pong(%n: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            %done = icmp sle %n, %z
+            br_if %done, fin, go
+          fin:
+            ret %n
+          go:
+            %one = iconst i64 1
+            %n1 = sub %n, %one
+            tail_call @ping(%n1)
+        }
+
         fn @pair(%x: i64) -> (i64, i64) [alwaysinline] {
           entry:
             %one = iconst i64 1
@@ -271,6 +297,9 @@ test "SIMD + atomics + multi-ret + switch + tail_call + bitops + overflow + DWAR
         assert ll.contains("llvm.vector.reduce.add.v4i32")
         assert ll.contains("atomicrmw add")
         assert ll.contains("musttail call tailcc")
+        // Self-TCE converts @count_down into an SSA loop and demotes it from tailcc.
+        assert ll.contains("define internal i64 @count_down(")
+        assert ll.contains("tce_loop")
         assert !ll.contains("trap_fail_")
 
         build_native(src, bin, opts)?
@@ -358,4 +387,169 @@ test "LayoutEngine and c_abi match SysV64 and AAPCS64 ABI rules" {
 
     let w_exp = emit_c_export_wrapper_brir(.SysV64, "c_make_pt", "internal_make_pt", "i64, i64", "struct { i64, i64 }")?
     assert w_exp.contains("export fn @c_make_pt(") && w_exp.contains("extern fn @internal_make_pt")
+}
+
+// ---- 7. Optimization & soundness regression tests (v0.3.1 parity) ----
+
+test "region_alloc preserves pointer provenance (no inttoptr) and emits overflow/OOM traps" {
+    let src = """
+    export fn @alloc_use(%n: u64) -> i64 {
+      entry:
+        %r = region_enter
+        %p = region_alloc %r, %n, align 16
+        %v = iconst i64 7
+        store i64 %p, %v [align=8]
+        %out = load i64 %p [align=8]
+        region_exit %r
+        ret %out
+    }
+    """
+    let ll = pipeline_emit_llvm(src, "reg_prov", true)?
+    assert !ll.contains("inttoptr")
+    assert ll.contains("getelementptr inbounds")
+    assert ll.contains("!prof !")
+}
+
+test "SoA stream alignment, header alias regions, unaligned stream_slice safety, and u8 count_eq SIMD" {
+    provide { std.sys.Host } {
+        // 1. StreamSoa carries align=64 into SIMD find_eq; unannotated stream_slice stays align 1.
+        let src_align = """
+        soa @Buf { b: u8 }
+        export fn @find_soa(%t: soa<@Buf>, %n: u64, %k: u8) -> u64 {
+          entry:
+            %s = stream_soa @Buf.b %t, %n
+            %r = stream_find_eq %s, %k
+            ret %r
+        }
+        export fn @find_raw(%p: ptr, %n: u64, %k: u64) -> u64 {
+          entry:
+            %s = stream_slice u64 %p, %n
+            %r = stream_find_eq %s, %k
+            ret %r
+        }
+        """
+        let ll_align = pipeline_emit_llvm(src_align, "soa_align", true)?
+        assert ll_align.contains("load <64 x i8>, ptr ")
+        assert ll_align.contains(", align 64, !alias.scope")
+        assert ll_align.contains("!\"bedrock.regions.find_soa\"")
+        // Raw unannotated stream_slice must NOT over-claim align 8 on scalar/vector loads.
+        assert !ll_align.contains("load i64, ptr %v") || ll_align.contains(", align 1\n")
+
+        // 2. stream_count_eq on u8 uses v64u8 + ctpop SIMD and executes accurately across >64B buffer.
+        let src_cnt = """
+        soa @Bytes { b: u8 }
+        export fn @main() -> i32 {
+          entry:
+            %n = iconst u64 150
+            %tbl = soa_alloc @Bytes, %n
+            %zero = iconst u64 0
+            %one = iconst u64 1
+            %k = iconst u8 42
+            %other = iconst u8 7
+            %mask7 = iconst u64 7
+            br fill(%zero)
+
+          fill(%i: u64):
+            %cond = icmp ult %i, %n
+            br_if %cond, fill_body, do_count
+
+          fill_body:
+            %rem = and %i, %mask7
+            %is_hit = icmp eq %rem, %zero
+            %val = select %is_hit, %k, %other
+            soa_store @Bytes.b %tbl, %i, %val
+            %inext = add %i, %one
+            br fill(%inext)
+
+          do_count:
+            %s = stream_soa @Bytes.b %tbl, %n
+            %cnt = stream_count_eq %s, %k
+            soa_free %tbl
+            %rc = trunc i32 %cnt
+            ret %rc
+        }
+        """
+        let ll_cnt = pipeline_emit_llvm(src_cnt, "cnt_u8", true)?
+        assert ll_cnt.contains("llvm.ctpop.i64")
+        assert ll_cnt.contains("load <64 x i8>")
+        assert ll_cnt.contains(", align 64")
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-cnt-u8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "cnt_bin")
+        build_native(src_cnt, bin, BuildOptions { module_name: "cnt_u8", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        // Indices 0, 8, 16, ..., 144 => 19 hits
+        assert out.status is std.sys.Exit.Code { code: 19 }
+    }
+}
+
+test "LLVM inlines constants/addrs, preserves NaN via bitcast, hoists allocas, and interns metadata" {
+    let src = """
+    fn @cold_err(%x: i64) -> i64 [cold] {
+      entry:
+        %one = iconst i64 1
+        %r = add %x, %one
+        ret %r
+    }
+
+    export fn @check_emit(%flag: bool, %x: i64) -> f64 @loc("m.br":10:1) {
+      entry:
+        %c = iconst i64 123
+        %s = add %x, %c @loc("m.br":11:1)
+        %s2 = add %s, %c @loc("m.br":11:1)
+        br_if %flag, loop_blk, done_blk(%s2)
+
+      loop_blk:
+        %buf = stack_alloc 32, align 16
+        store i64 %buf, %s2 [align=8]
+        %v = load i64 %buf [align=8]
+        %r2 = call @cold_err(%v)
+        br done_blk(%r2)
+
+      done_blk(%unused: i64):
+        %nan = fconst f64 nan
+        ret %nan
+    }
+    """
+    let ll = pipeline_emit_llvm_with_options(src, BuildOptions { module_name: "ll_opt", optimize: true, debug_info: true })?
+    // Constants are inlined (no `add i64 0, 123`)
+    assert !ll.contains("add i64 0, 123")
+    assert ll.contains("add i64 %v1, 123")
+    // NaN uses bitcast, not `fadd double -0.0`
+    assert !ll.contains("fadd double -0.0")
+    assert ll.contains("bitcast i64 ")
+    // Cold callee is NOT inlined
+    assert ll.contains("call i64 @cold_err(")
+    // StackAlloc from loop_blk is hoisted into entry block (before first br i1)
+    let alloca_pos = ll.find("alloca [32 x i8], align 16") ?? 999999u64
+    let loop_lbl_pos = ll.find("bb_1_loop_blk:") ?? 0u64
+    assert alloca_pos < loop_lbl_pos
+}
+
+test "relational bounds pass eliminates dominated Eq/Ne and Ult traps" {
+    let src = """
+    export fn @bounds_test(%i: u64, %len: u64) -> u64 {
+      entry:
+        %z = iconst u64 0
+        %one = iconst u64 1
+        %is_zero = icmp eq %len, %z
+        trap_if %is_zero, "empty"
+        // Now len != 0 is known -> `len <u 1` is provably false!
+        %underflow = icmp ult %len, %one
+        trap_if %underflow, "underflow"
+
+        %oob1 = icmp uge %i, %len
+        trap_if %oob1, "oob1"
+        // Now i <u len is known -> second `i >=u len` is provably false!
+        %oob2 = icmp uge %i, %len
+        trap_if %oob2, "oob2"
+        ret %i
+    }
+    """
+    let opt_ir = pipeline_emit_ir(src, true)?
+    assert opt_ir.contains("\"empty\"")
+    assert !opt_ir.contains("\"underflow\"")
+    assert opt_ir.contains("\"oob1\"")
+    assert !opt_ir.contains("\"oob2\"")
 }

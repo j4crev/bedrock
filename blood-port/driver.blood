@@ -138,37 +138,99 @@ pub fn write_llvm_file(ll_path: str, ll_text: str) needs { std.sys.Fs } fails { 
     }
 }
 
-/// Deterministic FNV-1a 64-bit content hash for incremental `.o` cache keys.
-@overflow(wrap)
-priv fn fnv1a_hex(data: str) -> str {
-    let h: u64 = 0xcbf29ce484222325u64
-    for i in 0..data.len() {
-        h = h ^ data.byte(i).to_u64()
-        h = h * 0x100000001b3u64
-    }
+/// Deterministic SHA-256 content hash for incremental `.o` cache keys.
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
     let out = std.bytes.Bytes.new()
-    push_hex_u64_16(mut out, h)
+    for i in 0..32u64 {
+        let b = digest[i]
+        let hi = (b >> 4u8) & 15u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10u8) })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10u8) })
+    }
     out.to_str() ?? "0"
 }
 
-priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions) {
-    let opt_flag = if opts.optimize { opts.opt_level.clang_flag() } else { "-O0" }
-    args.push(opt_flag); args.push("-fPIC"); args.push("-Wno-override-module"); args.push("-x"); args.push("ir")
-    if opts.debug_info { args.push("-g") }
+priv fn effective_opt_flag(opts: BuildOptions) -> str {
+    if opts.optimize { opts.opt_level.clang_flag() } else { "-O0" }
+}
+
+priv fn lto_tag(lto: LtoMode) -> str {
+    match lto {
+        .None => "none"
+        .Thin => "thin"
+        .Full => "full"
+    }
+}
+
+priv fn pgo_tag(pgo: PgoMode) -> str {
+    match pgo {
+        .None => "none"
+        .Generate => "gen"
+        .Use => "use"
+    }
+}
+
+priv fn probe_clang_info(clang: str) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.command(clang)
+    cmd.args.push("--version")
+    let out_opt: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    if out_opt is .Some(txt) {
+        let is_arm64 = txt.contains("Target: aarch64") || txt.contains("Target: arm64")
+        let first = txt.lines().get_cloned(0) ?? txt
+        (first, is_arm64)
+    } else {
+        ("unknown", std.os.target() is .MacOs)
+    }
+}
+
+priv fn find_archiver(lto: LtoMode) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BEDROCK_AR") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if !(lto is .None) {
+        if std.sys.which("llvm-ar", .AllowScripts) is .Some(found) { return found }
+    }
+    if std.sys.which("ar", .AllowScripts) is .Some(found) { return found }
+    "ar"
+}
+
+priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
     let is_arm64 = if opts.target_triple is .Some(tr) {
-        args.push("--target=$tr")
         tr.contains("aarch64") || tr.contains("arm64")
     } else {
-        std.os.target() is .MacOs
+        host_is_arm64
     }
     if opts.cpu is .Some(cpu) {
         if is_arm64 { args.push("-mcpu=$cpu") }
         else { args.push("-march=$cpu") }
     }
     for feat in opts.features {
-        if feat.starts_with("-") { args.push("-mno-${feat[1..feat.len()].clone()}") }
-        else { args.push("-m$feat") }
+        if feat.starts_with("-") {
+            args.push("-mno-${feat[1..feat.len()].clone()}")
+        } else if feat.starts_with("+") {
+            args.push("-m${feat[1..feat.len()].clone()}")
+        } else {
+            args.push("-m$feat")
+        }
     }
+}
+
+priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
+    args.push(effective_opt_flag(opts))
+    args.push("-fPIC"); args.push("-Wno-override-module"); args.push("-x"); args.push("ir")
+    if opts.debug_info { args.push("-g") }
+    if opts.target_triple is .Some(tr) {
+        args.push("--target=$tr")
+    }
+    push_cpu_and_feature_flags(mut args, opts, host_is_arm64)
     match opts.lto {
         .Thin => args.push("-flto=thin")
         .Full => args.push("-flto=full")
@@ -226,6 +288,7 @@ pub fn build_modules_native(
     }
 
     let clang = find_clang()?
+    let (clang_ver, host_is_arm64) = probe_clang_info(clang)
     let tmp = try { std.r#test.TempDir.with_prefix("bedrock-blood")? } catch {
         std.sys.IoError { .. } => fail DriverError { code: "E_IO", message: "failed to create temp directory" }
     }
@@ -237,6 +300,42 @@ pub fn build_modules_native(
         }
     }
 
+    // Precompute build-wide cache salt once (only when cache_dir is enabled).
+    let cache_salt = ""
+    if opts.cache_dir is .Some(_) {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(clang_ver); sb.push_byte('|')
+        sb.push_str(effective_opt_flag(opts)); sb.push_byte('|')
+        sb.push_str(if opts.debug_info { "g1" } else { "g0" }); sb.push_byte('|')
+        sb.push_str(opts.target_triple ?? ""); sb.push_byte('|')
+        sb.push_str(opts.cpu ?? ""); sb.push_byte('|')
+        for f in opts.features { sb.push_str(f); sb.push_byte(',') }
+        sb.push_byte('|')
+        sb.push_str(lto_tag(opts.lto)); sb.push_byte('|')
+        sb.push_str(pgo_tag(opts.pgo_mode)); sb.push_byte('|')
+        if (opts.pgo_mode is .Use) && (opts.pgo_path is .Some(pp)) {
+            let pgo_hash: str = try {
+                let bytes = std.sys.Fs.read(pp)?
+                sha256_hex(bytes.view_of())
+            } catch {
+                std.sys.IoError { .. } => pp.clone()
+            }
+            sb.push_str(pgo_hash)
+        } else {
+            sb.push_str(opts.pgo_path ?? "")
+        }
+        if (opts.cpu is .Some(cpu_val)) && cpu_val == "native" && std.os.linux() {
+            let cpu_fp: str = try {
+                let raw = std.sys.Fs.read("/proc/cpuinfo")?
+                sha256_hex(raw.view_of())
+            } catch {
+                std.sys.IoError { .. } => "unknown-cpu"
+            }
+            sb.push_byte('|'); sb.push_str(cpu_fp)
+        }
+        cache_salt = sb.to_str() ?? ""
+    }
+
     // 3. Compile each module `.ll` -> `.o` (reusing cached `.o` when cache_dir hits; batching misses!).
     let obj_paths: Vec<str> = []
     let compile_cmds: Vec<std.sys.Command> = []
@@ -246,9 +345,11 @@ pub fn build_modules_native(
 
     for i in 0..ll_texts.len() {
         let (mname, ll) = ll_texts[i]
-        let tr_s = opts.target_triple ?? ""
-        let cpu_s = opts.cpu ?? ""
-        let key = fnv1a_hex("${ll}|${opts.optimize}|${opts.opt_level.clang_flag()}|${opts.debug_info}|${tr_s}|${cpu_s}")
+        let key = if opts.cache_dir is .Some(_) {
+            let kb = std.bytes.Bytes.new()
+            kb.push_str(cache_salt); kb.push_byte('|'); kb.push_str(ll)
+            sha256_hex(kb.view_of())
+        } else { "" }
         let hit_path: Option<str> = if opts.cache_dir is .Some(cd) {
             let cp = std.path.join(cd, "${key}.o")
             if (std.sys.Fs.exists(cp) ?? false) { .Some(cp) } else { .None }
@@ -266,7 +367,7 @@ pub fn build_modules_native(
             }
             write_llvm_file(ll_path, ll)?
             let cmd = std.sys.command(clang)
-            push_compile_flags(mut cmd.args, opts)
+            push_compile_flags(mut cmd.args, opts, host_is_arm64)
             cmd.args.push("-c")
             cmd.args.push(ll_path)
             cmd.args.push("-o")
@@ -281,7 +382,7 @@ pub fn build_modules_native(
     }
 
     if !compile_cmds.is_empty() {
-        let width: u64 = if compile_cmds.len() > 4 { 4u64 } else { compile_cmds.len() }
+        let width: u64 = if compile_cmds.len() > 8 { 8u64 } else { compile_cmds.len() }
         let results = try { std.sys.run_batch(compile_cmds, width)? } catch {
             std.sys.IoError { .. } => fail DriverError { code: "E_BACKEND", message: "failed to spawn clang batch" }
         }
@@ -317,20 +418,35 @@ pub fn build_modules_native(
             }
         }
         .StaticLib => {
-            let ar_cmd = std.sys.command("ar")
+            let ar = find_archiver(opts.lto)
+            let ar_cmd = std.sys.command(ar)
             ar_cmd.args.push("rcs")
             ar_cmd.args.push(output_path.clone())
             for op in obj_paths { ar_cmd.args.push(op.clone()) }
-            run_tool(ar_cmd, "ar")?
+            run_tool(ar_cmd, ar)?
         }
         .Executable | .SharedLib => {
             let ld = std.sys.command(clang)
             if opts.output_kind is .SharedLib { ld.args.push("-shared") }
             if opts.target_triple is .Some(tr) { ld.args.push("--target=$tr") }
-            if opts.linker is .Some(lk) { ld.args.push("-fuse-ld=$lk") }
+            if opts.linker is .Some(lk) {
+                ld.args.push("-fuse-ld=$lk")
+            } else if !(opts.lto is .None) && std.os.linux() {
+                if std.sys.which("ld.lld", .AllowScripts) is .Some(_) {
+                    ld.args.push("-fuse-ld=lld")
+                }
+            }
             match opts.lto {
-                .Thin => ld.args.push("-flto=thin")
-                .Full => ld.args.push("-flto=full")
+                .Thin => {
+                    ld.args.push("-flto=thin")
+                    ld.args.push(effective_opt_flag(opts))
+                    push_cpu_and_feature_flags(mut ld.args, opts, host_is_arm64)
+                }
+                .Full => {
+                    ld.args.push("-flto=full")
+                    ld.args.push(effective_opt_flag(opts))
+                    push_cpu_and_feature_flags(mut ld.args, opts, host_is_arm64)
+                }
                 .None => {}
             }
             match opts.pgo_mode {
