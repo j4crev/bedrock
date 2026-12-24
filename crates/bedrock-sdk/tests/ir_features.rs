@@ -1036,3 +1036,71 @@ export fn @main() -> i32 {
         );
     }
 }
+
+#[test]
+fn release_executable_drops_unused_libm_and_gc_strips_dead_functions() {
+    use bedrock_sdk::{compile_and_link, OutputKind};
+    use std::process::Command;
+
+    let src = r#"
+data @msg = "ok\0"
+extern fn @puts(ptr) -> i32
+
+export fn @unused_dead_helper(%x: i64) -> i64 [noinline] {
+  entry:
+    %c = iconst i64 42
+    %r = add %x, %c
+    ret %r
+}
+
+export fn @main() -> i32 {
+  entry:
+    %p = data_addr @msg
+    _ = call @puts(%p)
+    %z = iconst i32 0
+    ret %z
+}
+"#;
+    let module = parse_module(src).unwrap();
+    module.verify().unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!("bedrock_as_needed_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let exe = tmp_dir.join("hello_clean");
+
+    let cfg = BuildConfig {
+        module_name: "hello_clean".to_string(),
+        optimize: true,
+        output_kind: OutputKind::Executable,
+        ..BuildConfig::default()
+    };
+    compile_and_link(&module, &exe, &cfg).expect("compile_and_link hello_clean");
+
+    let run_out = Command::new(&exe).output().expect("run hello_clean");
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "ok");
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(re) = Command::new("readelf").args(["-d"]).arg(&exe).output() {
+            if re.status.success() {
+                let dyn_txt = String::from_utf8_lossy(&re.stdout);
+                assert!(
+                    !dyn_txt.contains("libm.so"),
+                    "non-math executable should not record DT_NEEDED libm.so:\n{dyn_txt}"
+                );
+            }
+        }
+        if let Ok(nm) = Command::new("nm").arg(&exe).output() {
+            if nm.status.success() {
+                let sym_txt = String::from_utf8_lossy(&nm.stdout);
+                assert!(
+                    !sym_txt.contains("unused_dead_helper"),
+                    "release executable should GC-strip unreferenced function:\n{sym_txt}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

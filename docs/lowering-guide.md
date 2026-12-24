@@ -596,6 +596,45 @@ b.set_loop_hint(LoopHint {
   ```
   Pure inline asm (without `sideeffect`) may be removed by DCE if its result is unused; mark barriers, syscalls, and hardware I/O with `sideeffect`.
 
+### 6.4 Fast CLI & TUI Output (`stdout` / `stderr`)
+
+For CLI tools, log emitters, and interactive TUIs, I/O latency is almost always dominated by **kernel syscall count**, `libc` `FILE*` locking, and dynamic loader startup overhead rather than CPU instructions:
+
+- **Minimal cold-start binaries (automatic in release builds):** Bedrock compiles ELF release objects with `-ffunction-sections -fdata-sections`, strips unreferenced functions/globals from executables (`-Wl,--gc-sections` on ELF, `-Wl,-dead_strip` on Mach-O), and links `-lm` under `-Wl,--as-needed` so non-math CLIs do not load `libm.so` at startup.
+- **Avoid per-line `puts`/`printf` or unbuffered `stderr` in hot output loops:** On a TTY (every TUI), `libc` `stdout` is line-buffered (`_IOLBF`), turning every `\n` into a kernel `write` syscall and visible frame tear; `stderr` is unbuffered (`_IONBF`) by default. Even when piped, `fputs`/`printf` still pays per-call `FILE*` mutex locking and `strlen()`.
+- **Canonical TUI / high-throughput CLI pattern (10×–400× faster than per-line writes):**
+  1. Assemble an entire frame (or 64 KiB chunk) into a reusable byte buffer or `region_alloc` scratch arena using `memcpy` and inline integer-to-ASCII formatting (skipping `printf` format parsing).
+  2. For TUIs, keep front/back cell buffers and diff them with portable SIMD (`v16x8`/`v32x8` + `vbitmask` + `ctz`) so only dirty spans emit ANSI sequences.
+  3. Wrap each frame in DEC Synchronized Output (`\x1b[?2026h` ... `\x1b[?2026l`) for tear-free repaints, and flush once per frame via POSIX `write(1, buf, len)` (retrying on short writes / `EINTR`) or `writev(1, iov, n)` for scattered slices:
+     ```brir
+     extern fn @write(i32, ptr, u64) -> i64
+
+     ; Write an entire pre-assembled frame buffer to stdout (fd = 1) in a single syscall.
+     fn @flush_frame(%buf: ptr, %len: u64) -> void {
+       entry:
+         %fd = iconst i32 1
+         %z64 = iconst u64 0
+         %zi64 = iconst i64 0
+         br loop(%z64)
+       loop(%off: u64):
+         %done = icmp uge %off, %len
+         br_if %done, exit(), step()
+       step:
+         %ptr = ptr_add inbounds %buf, %off
+         %rem = sub nuw %len, %off
+         %n = call @write(%fd, %ptr, %rem)
+         %err = icmp sle %n, %zi64
+         br_if %err, exit(), cont()
+       cont:
+         %nu = bitcast u64 %n
+         %next = add nuw %off, %nu
+         br loop(%next)
+       exit:
+         ret
+     }
+     ```
+  4. If your frontend stays on `libc` `FILE*`, switch `stdout` to full buffering (`setvbuf(stdout, buf, _IOFBF, 65536)`), emit chunks via `fwrite_unlocked`, and call `fflush(stdout)` once per frame.
+
 ---
 
 ## 7. Debugging Lowering Mistakes Fast

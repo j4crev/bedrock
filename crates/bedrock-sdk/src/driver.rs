@@ -801,20 +801,41 @@ fn compile_modules_owned(
                 }
                 PgoMode::None | PgoMode::Use(_) => {}
             }
+            let target_is_windows = match cfg.target.triple.as_deref() {
+                Some(t) => t.contains("windows") || t.contains("msvc"),
+                None => cfg!(target_os = "windows"),
+            };
+            let target_is_wasm = cfg
+                .target
+                .triple
+                .as_deref()
+                .is_some_and(|t| t.contains("wasm"));
+            if cfg.output_kind == OutputKind::Executable && cfg.effective_opt_level().is_optimized()
+            {
+                if target_is_macos {
+                    cmd.arg("-Wl,-dead_strip");
+                } else if !target_is_windows && !target_is_wasm {
+                    cmd.arg("-Wl,--gc-sections");
+                }
+            }
             for p in &obj_paths {
                 cmd.arg(p);
             }
             let needs_libm = match cfg.target.triple.as_deref() {
                 Some(t) => {
-                    !t.contains("windows")
+                    !t.contains("darwin")
+                        && !t.contains("macos")
+                        && !t.contains("windows")
                         && !t.contains("msvc")
                         && !t.contains("wasm")
                         && !t.contains("-none")
                 }
-                None => cfg!(unix),
+                None => cfg!(unix) && !cfg!(target_os = "macos"),
             };
             if needs_libm {
-                cmd.arg("-lm");
+                // Only record `DT_NEEDED: libm` when math symbols are actually referenced,
+                // avoiding an unnecessary shared-library load on CLI/TUI startup.
+                cmd.args(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"]);
             }
             for arg in &cfg.extra_link_args {
                 cmd.arg(arg);

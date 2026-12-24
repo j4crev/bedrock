@@ -61,6 +61,19 @@ impl LlvmBackend {
 
         let mut cmd = Command::new(&clang);
         cmd.args([opt_flag, "-fPIC", "-Wno-override-module", "-c", "-x", "ir"]);
+        let target_is_elf = match opts.target.triple.as_deref() {
+            Some(t) => {
+                !t.contains("darwin")
+                    && !t.contains("macos")
+                    && !t.contains("windows")
+                    && !t.contains("msvc")
+                    && !t.contains("wasm")
+            }
+            None => cfg!(target_os = "linux") || cfg!(target_os = "freebsd"),
+        };
+        if opts.opt_level.is_optimized() && target_is_elf {
+            cmd.args(["-ffunction-sections", "-fdata-sections"]);
+        }
         if let Some(ref triple) = opts.target.triple {
             cmd.arg(format!("--target={triple}"));
         }

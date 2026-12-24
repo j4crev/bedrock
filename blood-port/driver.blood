@@ -223,9 +223,28 @@ priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_
     }
 }
 
+priv fn target_is_macos(opts: BuildOptions) -> bool {
+    if opts.target_triple is .Some(tr) {
+        tr.contains("darwin") || tr.contains("macos")
+    } else {
+        std.os.target() is .MacOs
+    }
+}
+
+priv fn target_is_elf(opts: BuildOptions) -> bool {
+    if opts.target_triple is .Some(tr) {
+        !tr.contains("darwin") && !tr.contains("macos") && !tr.contains("windows") && !tr.contains("msvc") && !tr.contains("wasm")
+    } else {
+        std.os.linux()
+    }
+}
+
 priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
     args.push(effective_opt_flag(opts))
     args.push("-fPIC"); args.push("-Wno-override-module"); args.push("-x"); args.push("ir")
+    if opts.optimize && target_is_elf(opts) {
+        args.push("-ffunction-sections"); args.push("-fdata-sections")
+    }
     if opts.debug_info { args.push("-g") }
     if opts.target_triple is .Some(tr) {
         args.push("--target=$tr")
@@ -459,7 +478,19 @@ pub fn build_modules_native(
                 }
                 .None => {}
             }
+            if (opts.output_kind is .Executable) && opts.optimize {
+                if target_is_macos(opts) {
+                    ld.args.push("-Wl,-dead_strip")
+                } else if target_is_elf(opts) {
+                    ld.args.push("-Wl,--gc-sections")
+                }
+            }
             for op in obj_paths { ld.args.push(op.clone()) }
+            if target_is_elf(opts) {
+                ld.args.push("-Wl,--as-needed")
+                ld.args.push("-lm")
+                ld.args.push("-Wl,--no-as-needed")
+            }
             for a in opts.extra_link_args { ld.args.push(a.clone()) }
             ld.args.push("-o")
             ld.args.push(output_path.clone())
