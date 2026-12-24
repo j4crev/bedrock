@@ -52,8 +52,7 @@ fn verify_fixed_call_args<F>(
     label: &str,
     args: &[ValueId],
     param_tys: &[Type],
-    bi: usize,
-    pos: usize,
+    (bi, pos): (usize, usize),
     check_use: &F,
 ) -> Result<(), VerifyError>
 where
@@ -132,6 +131,15 @@ fn lookup_soa_field<'a>(
     Ok((soa, fdef))
 }
 
+struct VerifiedStreamCallback {
+    sty: Type,
+    in_elem: Type,
+    env_tys: Vec<Type>,
+    fname: String,
+    p_tys: Vec<Type>,
+    ret_tys: Vec<Type>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_stream_callback<F>(
     module: &Module,
@@ -145,7 +153,7 @@ fn verify_stream_callback<F>(
     bi: usize,
     pos: usize,
     check_use: &F,
-) -> Result<(Type, Type, Vec<Type>, String, Vec<Type>, Vec<Type>), VerifyError>
+) -> Result<VerifiedStreamCallback, VerifyError>
 where
     F: Fn(ValueId, usize, usize) -> Result<Type, VerifyError>,
 {
@@ -184,7 +192,14 @@ where
             format!("`{op_name} @{fname}` {role} cannot use `byval`/`sret` parameter attributes"),
         ));
     }
-    Ok((sty, in_elem, env_tys, fname, p_tys, ret_tys))
+    Ok(VerifiedStreamCallback {
+        sty,
+        in_elem,
+        env_tys,
+        fname,
+        p_tys,
+        ret_tys,
+    })
 }
 
 pub(super) fn verify_inst<F>(
@@ -1336,7 +1351,15 @@ where
                     ));
                 }
                 let label = format!("call `@{cname}`");
-                verify_fixed_call_args(func, bname, &label, args, &param_tys, bi, pos, check_use)?;
+                verify_fixed_call_args(
+                    func,
+                    bname,
+                    &label,
+                    args,
+                    &param_tys,
+                    (bi, pos),
+                    check_use,
+                )?;
             }
             let label = format!("call `@{cname}`");
             verify_call_dsts(func, bname, &label, dsts, &ret_tys)?;
@@ -1382,8 +1405,7 @@ where
                 "`call_indirect`",
                 args,
                 param_tys,
-                bi,
-                pos,
+                (bi, pos),
                 check_use,
             )?;
             verify_call_dsts(func, bname, "`call_indirect`", dsts, ret_tys)?;
@@ -1559,7 +1581,14 @@ where
             func: map_fn,
             env,
         } => {
-            let (_sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+            let VerifiedStreamCallback {
+                in_elem,
+                env_tys,
+                fname,
+                p_tys,
+                ret_tys,
+                ..
+            } = verify_stream_callback(
                 module,
                 func,
                 bname,
@@ -1599,7 +1628,14 @@ where
             pred,
             env,
         } => {
-            let (sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+            let VerifiedStreamCallback {
+                sty,
+                in_elem,
+                env_tys,
+                fname,
+                p_tys,
+                ret_tys,
+            } = verify_stream_callback(
                 module,
                 func,
                 bname,
@@ -1631,7 +1667,14 @@ where
             func: step_fn,
             env,
         } => {
-            let (_sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+            let VerifiedStreamCallback {
+                in_elem,
+                env_tys,
+                fname,
+                p_tys,
+                ret_tys,
+                ..
+            } = verify_stream_callback(
                 module,
                 func,
                 bname,
@@ -1982,7 +2025,13 @@ where
             }
             let label = format!("`tail_call @{cname}`");
             verify_fixed_call_args(
-                func, bname, &label, args, &param_tys, bi, term_pos, check_use,
+                func,
+                bname,
+                &label,
+                args,
+                &param_tys,
+                (bi, term_pos),
+                check_use,
             )?;
         }
         Term::TailCallIndirect {
@@ -2040,8 +2089,7 @@ where
                 "`tail_call_indirect`",
                 args,
                 param_tys,
-                bi,
-                term_pos,
+                (bi, term_pos),
                 check_use,
             )?;
         }

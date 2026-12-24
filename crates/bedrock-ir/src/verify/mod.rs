@@ -1006,13 +1006,14 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         };
-        let target: Option<(
-            &str,
-            Vec<Type>,
-            &[Type],
-            &[Option<ParamAttr>],
-            Option<&'static str>,
-        )> = match handler {
+        struct TrapHandlerTarget<'a> {
+            name: &'a str,
+            param_tys: Vec<Type>,
+            rets: &'a [Type],
+            param_attrs: &'a [Option<ParamAttr>],
+            extra_err: Option<&'static str>,
+        }
+        let target: Option<TrapHandlerTarget<'_>> = match handler {
             Callee::Func(fid) => match module.functions.get(fid.0 as usize) {
                 None => {
                     push_trap_err(
@@ -1032,7 +1033,13 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                     let extra_err = f.is_tail.then_some(
                         "`trap_handler` cannot target a `tail fn` (must use standard C ABI)",
                     );
-                    Some((&f.name, param_tys, &f.rets, &f.param_attrs, extra_err))
+                    Some(TrapHandlerTarget {
+                        name: &f.name,
+                        param_tys,
+                        rets: &f.rets,
+                        param_attrs: &f.param_attrs,
+                        extra_err,
+                    })
                 }
             },
             Callee::Extern(eid) => match module.externs.get(eid.0 as usize) {
@@ -1049,17 +1056,24 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                     let extra_err = ext
                         .variadic
                         .then_some("`trap_handler` cannot target a variadic `extern fn`");
-                    Some((
-                        &ext.name,
-                        ext.params.clone(),
-                        &ext.rets,
-                        &ext.param_attrs,
+                    Some(TrapHandlerTarget {
+                        name: &ext.name,
+                        param_tys: ext.params.clone(),
+                        rets: &ext.rets,
+                        param_attrs: &ext.param_attrs,
                         extra_err,
-                    ))
+                    })
                 }
             },
         };
-        if let Some((name, param_tys, rets, param_attrs, extra_err)) = target {
+        if let Some(TrapHandlerTarget {
+            name,
+            param_tys,
+            rets,
+            param_attrs,
+            extra_err,
+        }) = target
+        {
             if let Some(msg) = extra_err {
                 push_trap_err(&mut errors, name.to_string(), "<trap_handler>", msg.into());
             } else if has_abi_aggregate_attrs(param_attrs) {

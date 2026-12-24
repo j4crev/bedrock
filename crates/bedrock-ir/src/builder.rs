@@ -34,38 +34,13 @@ impl ModuleBuilder {
         bytes: Vec<u8>,
         writable: bool,
     ) -> DataId {
-        let name = name.into();
-        self.data_names.insert(name.clone());
-        let id = DataId(self.module.data.len() as u32);
-        self.module
-            .data
-            .push(DataDecl::local_bytes(name, bytes, writable));
-        id
+        self.push_data_decl(DataDecl::local_bytes(name.into(), bytes, writable))
     }
 
-    fn push_data_decl(
-        &mut self,
-        name: impl Into<String>,
-        symbol: String,
-        linkage: DataLinkage,
-        writable: bool,
-        thread_local: bool,
-        align: u32,
-        items: Vec<DataInit>,
-    ) -> DataId {
-        let name = name.into();
-        self.data_names.insert(name.clone());
+    fn push_data_decl(&mut self, decl: DataDecl) -> DataId {
+        self.data_names.insert(decl.name.clone());
         let id = DataId(self.module.data.len() as u32);
-        self.module.data.push(DataDecl {
-            name,
-            symbol,
-            linkage,
-            writable,
-            thread_local,
-            unnamed_addr: false,
-            align,
-            items,
-        });
+        self.module.data.push(decl);
         id
     }
 
@@ -79,7 +54,16 @@ impl ModuleBuilder {
     ) -> DataId {
         let name = name.into();
         let symbol = DataDecl::default_symbol(&name, linkage);
-        self.push_data_decl(name, symbol, linkage, writable, false, align, items)
+        self.push_data_decl(DataDecl {
+            name,
+            symbol,
+            linkage,
+            writable,
+            thread_local: false,
+            unnamed_addr: false,
+            align,
+            items,
+        })
     }
 
     pub fn declare_tls_data(
@@ -92,7 +76,16 @@ impl ModuleBuilder {
     ) -> DataId {
         let name = name.into();
         let symbol = DataDecl::default_symbol(&name, linkage);
-        self.push_data_decl(name, symbol, linkage, writable, true, align, items)
+        self.push_data_decl(DataDecl {
+            name,
+            symbol,
+            linkage,
+            writable,
+            thread_local: true,
+            unnamed_addr: false,
+            align,
+            items,
+        })
     }
 
     pub fn declare_extern_data(
@@ -101,15 +94,16 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
-        self.push_data_decl(
-            name,
-            symbol.into(),
-            DataLinkage::Extern,
+        self.push_data_decl(DataDecl {
+            name: name.into(),
+            symbol: symbol.into(),
+            linkage: DataLinkage::Extern,
             writable,
-            false,
-            1,
-            Vec::new(),
-        )
+            thread_local: false,
+            unnamed_addr: false,
+            align: 1,
+            items: Vec::new(),
+        })
     }
 
     pub fn declare_extern_tls_data(
@@ -118,15 +112,16 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
-        self.push_data_decl(
-            name,
-            symbol.into(),
-            DataLinkage::Extern,
+        self.push_data_decl(DataDecl {
+            name: name.into(),
+            symbol: symbol.into(),
+            linkage: DataLinkage::Extern,
             writable,
-            true,
-            1,
-            Vec::new(),
-        )
+            thread_local: true,
+            unnamed_addr: false,
+            align: 1,
+            items: Vec::new(),
+        })
     }
 
     /// Interns an immutable byte blob, deduplicating identical byte sequences across the module.
