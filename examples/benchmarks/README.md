@@ -14,7 +14,7 @@ Requires `cargo` and `clang` 17+ on `PATH` (or `BEDROCK_CLANG`). Every benchmark
 
 - **CPU:** AMD EPYC 9354P (4 vCPUs exposed; AVX-512F/BW/VL/VPOPCNTDQ + `avx512_bf16`)
 - **OS / Arch:** Linux `x86_64`
-- **Compilers:** Bedrock `0.3.1` (`main` @ `ddff8be`), `Debian clang 19.1.7`, `Debian gcc 14.2.0`
+- **Compilers:** Bedrock `0.3.2`, `Debian clang 19.1.7`, `Debian gcc 14.2.0`
 - **Cache / Measurement:** Warm page cache, best of 5 iterations for `run.py`; 2 s warmup + 10 s timed run (mean) for `bddicken/languages`
 
 ## Head-to-Head Suite Results (`examples/benchmarks/run.py`)
