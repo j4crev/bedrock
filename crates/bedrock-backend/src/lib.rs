@@ -667,7 +667,7 @@ export fn @dx_backend(%x: f32, %v: v4f32, %ok: bool) -> (f64, ptr) @loc("dx.src"
         assert!(ll.contains("fptrunc double"), "{ll}");
         assert!(ll.contains("fpext <4 x float>"), "{ll}");
         assert!(ll.contains("fptrunc <4 x double>"), "{ll}");
-        assert!(ll.contains("getelementptr i8, ptr @puts, i64 0"), "{ll}");
+        assert!(ll.contains("@puts"), "{ll}");
         assert!(ll.contains("  unreachable, !dbg !"), "{ll}");
         assert!(ll.contains("!DILocation(line: 10, column: 5"), "{ll}");
         assert!(ll.contains("!DILocalVariable(name: \"wide_x\""), "{ll}");

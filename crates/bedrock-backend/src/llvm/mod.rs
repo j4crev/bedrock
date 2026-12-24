@@ -8,7 +8,7 @@ use std::fmt::{self, Write};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use bedrock_ir::{
     AtomicRmwOp, BlockId, CfgInfo, DataDecl, DataInit, DataLinkage, DataRelocTarget, FastMathFlags,
@@ -36,13 +36,14 @@ impl LlvmBackend {
         Self
     }
 
-    /// Compiles pre-emitted LLVM IR text (`.ll`) directly to a native object (or ThinLTO bitcode)
-    /// without re-emitting `.ll` from `Module`.
-    pub fn compile_ll_text(
+    /// Compiles pre-emitted LLVM IR text (`.ll`) directly to a native object (or LTO bitcode)
+    /// at `obj_path` without reading the resulting object file back into memory.
+    pub fn compile_ll_text_to_path(
         &self,
         ll_text: &str,
         opts: &CompileOptions,
-    ) -> Result<CompiledObject, BackendError> {
+        obj_path: &Path,
+    ) -> Result<(), BackendError> {
         validate_target_spec(&opts.target)?;
         let clang = find_clang().ok_or_else(|| {
             BackendError::ToolMissing(
@@ -53,7 +54,6 @@ impl LlvmBackend {
         let temp_dir = TempDir::new("llvm").map_err(|e| BackendError::Emit(e.to_string()))?;
         let safe_name = sanitize_filename_component(&opts.module_name);
         let ll_path = temp_dir.path().join(format!("{safe_name}.ll"));
-        let obj_path = temp_dir.path().join(format!("{safe_name}.o"));
 
         fs::write(&ll_path, ll_text).map_err(|e| BackendError::Emit(e.to_string()))?;
 
@@ -116,7 +116,7 @@ impl LlvmBackend {
                 ]);
             }
         }
-        cmd.arg(&ll_path).arg("-o").arg(&obj_path);
+        cmd.arg(&ll_path).arg("-o").arg(obj_path);
 
         let output = cmd
             .output()
@@ -129,6 +129,20 @@ impl LlvmBackend {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Compiles pre-emitted LLVM IR text (`.ll`) directly to a native object (or ThinLTO bitcode)
+    /// without re-emitting `.ll` from `Module`.
+    pub fn compile_ll_text(
+        &self,
+        ll_text: &str,
+        opts: &CompileOptions,
+    ) -> Result<CompiledObject, BackendError> {
+        let temp_dir = TempDir::new("llvm-obj").map_err(|e| BackendError::Emit(e.to_string()))?;
+        let safe_name = sanitize_filename_component(&opts.module_name);
+        let obj_path = temp_dir.path().join(format!("{safe_name}.o"));
+        self.compile_ll_text_to_path(ll_text, opts, &obj_path)?;
         let bytes = fs::read(&obj_path).map_err(|e| BackendError::Emit(e.to_string()))?;
         Ok(CompiledObject { bytes })
     }
@@ -151,7 +165,7 @@ impl Backend for LlvmBackend {
 }
 
 static CACHED_CLANG: OnceLock<Option<String>> = OnceLock::new();
-static CACHED_CLANG_VERSION: OnceLock<Option<String>> = OnceLock::new();
+static CACHED_CLANG_VERSIONS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static CACHED_LLVM_PROFDATA: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn find_clang() -> Option<String> {
@@ -239,14 +253,18 @@ pub fn find_llvm_profdata() -> Option<String> {
 
 /// Returns the first line of `<clang> --version` for cache keying and LLVM version detection.
 pub fn clang_version_string() -> Option<String> {
-    if let Ok(explicit) = env::var("BEDROCK_CLANG") {
-        if !explicit.is_empty() {
-            return query_clang_version(&explicit);
+    let clang = find_clang()?;
+    let cache = CACHED_CLANG_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&clang) {
+            return cached.clone();
         }
     }
-    CACHED_CLANG_VERSION
-        .get_or_init(|| find_clang().and_then(|c| query_clang_version(&c)))
-        .clone()
+    let probed = query_clang_version(&clang);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(clang, probed.clone());
+    }
+    probed
 }
 
 fn query_clang_version(clang: &str) -> Option<String> {
@@ -258,19 +276,23 @@ fn query_clang_version(clang: &str) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string())
 }
 
-/// Parses the major LLVM/clang version from `clang_version_string()`, if detectable.
-pub fn clang_major_version() -> Option<u32> {
-    let line = clang_version_string()?;
+fn parse_clang_major_version(line: &str) -> Option<u32> {
     let after = line.split("version ").nth(1)?;
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u32>().ok()
+}
+
+/// Parses the major LLVM/clang version from `clang_version_string()`, if detectable.
+pub fn clang_major_version() -> Option<u32> {
+    let line = clang_version_string()?;
+    parse_clang_major_version(&line)
 }
 
 fn use_dbg_record_syntax() -> bool {
     let Some(line) = clang_version_string() else {
         return true;
     };
-    let Some(major) = clang_major_version() else {
+    let Some(major) = parse_clang_major_version(&line) else {
         return true;
     };
     if line.contains("Apple clang") {
@@ -363,7 +385,14 @@ pub fn emit_llvm_ir_with_options(
     opts: &CompileOptions,
 ) -> Result<String, BackendError> {
     validate_target_spec(&opts.target)?;
-    let mut out = String::new();
+    let total_insts: usize = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .map(|b| b.insts.len() + 1)
+        .sum();
+    let est_cap = 1024 + total_insts * (if opts.debug_info { 96 } else { 56 });
+    let mut out = String::with_capacity(est_cap);
     writeln!(out, "; Generated by bedrock LLVM backend").unwrap();
     if let Some(dl) = opts.target.datalayout() {
         writeln!(out, "target datalayout = \"{dl}\"").unwrap();
@@ -927,7 +956,7 @@ pub fn emit_llvm_ir_with_options(
         None
     };
 
-    let use_dbg_records = use_dbg_record_syntax();
+    let use_dbg_records = opts.debug_info && use_dbg_record_syntax();
     if dwarf.is_some() && !use_dbg_records {
         intrinsics.insert("declare void @llvm.dbg.value(metadata, metadata, metadata)".to_string());
         intrinsics
@@ -1515,6 +1544,15 @@ pub(super) fn ll_val(v: ValueId) -> LlVal {
     LlVal(v)
 }
 
-pub(super) fn ll_block(func: &Function, bi: usize) -> String {
-    format!("bb{bi}_{}", func.blocks[bi].name)
+#[derive(Copy, Clone)]
+pub(super) struct LlBlock<'a>(usize, &'a str);
+
+impl fmt::Display for LlBlock<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bb{}_{}", self.0, self.1)
+    }
+}
+
+pub(super) fn ll_block(func: &Function, bi: usize) -> LlBlock<'_> {
+    LlBlock(bi, func.blocks[bi].name.as_str())
 }

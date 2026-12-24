@@ -146,11 +146,22 @@ impl Parser {
     }
 
     fn bump(&mut self) -> Token {
-        let tok = self.tokens[self.pos].clone();
         if self.pos + 1 < self.tokens.len() {
+            let cur = &mut self.tokens[self.pos];
+            // Move `kind` out without cloning owned Strings/Vecs while preserving `line`/`col`/`len`
+            // for `span_from()` lookups on `self.tokens[self.pos - 1]`.
+            let kind = std::mem::replace(&mut cur.kind, TokKind::Eof);
+            let tok = Token {
+                kind,
+                line: cur.line,
+                col: cur.col,
+                len: cur.len,
+            };
             self.pos += 1;
+            tok
+        } else {
+            self.tokens[self.pos].clone()
         }
-        tok
     }
 
     /// Computes a [`TextLoc`] spanning from `(start_line, start_col)` through the end of the

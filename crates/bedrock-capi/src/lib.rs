@@ -16,12 +16,13 @@ use bedrock_ir::{
     Module, ModuleBuilder, ParamAttr, ParseSpans, Type,
 };
 use bedrock_sdk::{
-    compile_modules_with_stats, declare_c_extern, declare_c_variadic_extern, define_c_fn,
-    diagnostics_to_json, emit_c_call, emit_c_call_variadic, emit_c_ret, emit_ir_text,
-    emit_llvm_text_with_config, json_quote, lower_c_signature, parse_error_to_diagnostic,
-    unpack_c_params, verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans,
-    BuildConfig, CAbi, CAbiPassMode, CArgValue, CType, Diagnostic, DriverError, LayoutEngine,
-    LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind, PgoMode, SourceMap, TargetSpec,
+    compile_modules_with_stats_preverified, declare_c_extern, declare_c_variadic_extern,
+    define_c_fn, diagnostics_to_json, emit_c_call, emit_c_call_variadic, emit_c_ret,
+    emit_ir_text_preverified, emit_llvm_text_with_config_preverified, json_quote,
+    lower_c_signature, parse_error_to_diagnostic, unpack_c_params, verify_error_to_diagnostic,
+    verify_error_to_diagnostic_with_spans, BuildConfig, CAbi, CAbiPassMode, CArgValue, CType,
+    Diagnostic, DriverError, LayoutEngine, LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind,
+    PgoMode, SourceMap, TargetSpec,
 };
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -633,8 +634,10 @@ pub unsafe extern "C" fn bedrock_emit_ir(
                 "`out_ir` must not be NULL",
             ));
         }
-        let parsed = parse_and_verify_inputs(module, 1)?;
-        let ir_text = emit_ir_text(&parsed[0].module, optimize).map_err(ApiError::from_driver)?;
+        let mut parsed = parse_and_verify_inputs(module, 1)?;
+        let item = parsed.pop().unwrap();
+        let ir_text =
+            emit_ir_text_preverified(item.module, optimize).map_err(ApiError::from_driver)?;
         write_out_string(out_ir, ir_text);
         Ok(())
     })
@@ -663,10 +666,11 @@ pub unsafe extern "C" fn bedrock_emit_llvm(
                 "`out_llvm` must not be NULL",
             ));
         }
-        let parsed = parse_and_verify_inputs(module, 1)?;
-        let cfg = options_to_build_config(options, &parsed[0].module_name)?;
-        let ll =
-            emit_llvm_text_with_config(&parsed[0].module, &cfg).map_err(ApiError::from_driver)?;
+        let mut parsed = parse_and_verify_inputs(module, 1)?;
+        let item = parsed.pop().unwrap();
+        let cfg = options_to_build_config(options, &item.module_name)?;
+        let ll = emit_llvm_text_with_config_preverified(item.module, &cfg)
+            .map_err(ApiError::from_driver)?;
         write_out_string(out_llvm, ll);
         Ok(())
     })
@@ -701,11 +705,11 @@ pub unsafe extern "C" fn bedrock_build(
         }
         let parsed = parse_and_verify_inputs(modules, module_count)?;
         let cfg = options_to_build_config(options, &parsed[0].module_name)?;
-        let mod_refs: Vec<(&str, &Module)> = parsed
-            .iter()
-            .map(|p| (p.module_name.as_str(), &p.module))
+        let owned: Vec<(String, Module)> = parsed
+            .into_iter()
+            .map(|p| (p.module_name, p.module))
             .collect();
-        let stats = compile_modules_with_stats(&mod_refs, Path::new(&out_path_str), &cfg)
+        let stats = compile_modules_with_stats_preverified(owned, Path::new(&out_path_str), &cfg)
             .map_err(ApiError::from_driver)?;
         if !out_stats.is_null() {
             *out_stats = BedrockBuildStats {

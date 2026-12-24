@@ -1,6 +1,7 @@
 mod inst;
 mod regions;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
@@ -555,8 +556,8 @@ pub fn verify_module(module: &Module) -> Result<(), VerifyError> {
 /// scoped-region errors together with their exact IR [`VerifySite`]s.
 pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>> {
     let mut errors: Vec<LocatedVerifyError> = Vec::new();
-    let mut seen_names = HashSet::new();
-    let mut seen_linker_syms = HashSet::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut seen_linker_syms: HashSet<Cow<'_, str>> = HashSet::new();
 
     for (di, d) in module.data.iter().enumerate() {
         let site = Some(VerifySite::Data(DataId(di as u32)));
@@ -572,13 +573,13 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         }
-        if !seen_names.insert(d.name.clone()) {
+        if !seen_names.insert(d.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(d.name.clone()),
                 site,
             });
         }
-        if !seen_linker_syms.insert(d.symbol.clone()) {
+        if !seen_linker_syms.insert(Cow::Borrowed(d.symbol.as_str())) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateLinkerSymbol(d.symbol.clone()),
                 site,
@@ -612,7 +613,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         }
-        if !seen_names.insert(schema.name.clone()) {
+        if !seen_names.insert(schema.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(schema.name.clone()),
                 site,
@@ -627,10 +628,10 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         }
-        let mut fnames = HashSet::new();
+        let mut fnames: HashSet<&str> = HashSet::new();
         for f in &schema.fields {
             if !is_valid_c_ident(&f.name)
-                || !fnames.insert(f.name.clone())
+                || !fnames.insert(f.name.as_str())
                 || !f.ty.is_value_type()
                 || f.ty.is_scalable_vec()
                 || matches!(f.ty, Type::Soa(_) | Type::Stream(_) | Type::Region)
@@ -647,7 +648,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
     }
 
     // Validate module-level DWARF debug type declarations (unique names, valid alignments & refs, no non-pointer cycles).
-    let mut seen_dbg_types: HashSet<String> = HashSet::new();
+    let mut seen_dbg_types: HashSet<&str> = HashSet::new();
     for (di, dt) in module.debug_types.iter().enumerate() {
         if !is_valid_ir_symbol(&dt.name) {
             errors.push(LocatedVerifyError {
@@ -655,7 +656,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site: None,
             });
         }
-        if !seen_dbg_types.insert(dt.name.clone()) {
+        if !seen_dbg_types.insert(dt.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(dt.name.clone()),
                 site: None,
@@ -753,7 +754,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
     }
 
     // Validate module-level TBAA type declarations (unique names, valid parents, acyclic hierarchy).
-    let mut seen_tbaa_types: HashSet<String> = HashSet::new();
+    let mut seen_tbaa_types: HashSet<&str> = HashSet::new();
     for (ti, tb) in module.tbaa_types.iter().enumerate() {
         if !is_valid_ir_symbol(&tb.name) {
             errors.push(LocatedVerifyError {
@@ -761,7 +762,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site: None,
             });
         }
-        if !seen_tbaa_types.insert(tb.name.clone()) {
+        if !seen_tbaa_types.insert(tb.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(tb.name.clone()),
                 site: None,
@@ -813,13 +814,13 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         }
-        if !seen_names.insert(ext.name.clone()) {
+        if !seen_names.insert(ext.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(ext.name.clone()),
                 site,
             });
         }
-        if !seen_linker_syms.insert(ext.symbol.clone()) {
+        if !seen_linker_syms.insert(Cow::Borrowed(ext.symbol.as_str())) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateLinkerSymbol(ext.symbol.clone()),
                 site,
@@ -869,16 +870,20 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 site,
             });
         }
-        if !seen_names.insert(func.name.clone()) {
+        if !seen_names.insert(func.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateSymbol(func.name.clone()),
                 site,
             });
         }
-        let fn_linker_sym = func.linker_symbol();
+        let fn_linker_sym: Cow<'_, str> = if func.name.contains('.') {
+            Cow::Owned(func.linker_symbol())
+        } else {
+            Cow::Borrowed(func.name.as_str())
+        };
         if !seen_linker_syms.insert(fn_linker_sym.clone()) {
             errors.push(LocatedVerifyError {
-                error: VerifyError::DuplicateLinkerSymbol(fn_linker_sym),
+                error: VerifyError::DuplicateLinkerSymbol(fn_linker_sym.into_owned()),
                 site,
             });
         }
@@ -1495,7 +1500,7 @@ fn verify_function_all(
         });
     }
 
-    let mut block_names = HashSet::new();
+    let mut block_names: HashSet<&str> = HashSet::new();
     for (bi, b) in func.blocks.iter().enumerate() {
         let bsite = Some(VerifySite::Block(fid, BlockId(bi as u32)));
         if !is_valid_c_ident(&b.name) {
@@ -1504,7 +1509,7 @@ fn verify_function_all(
                 site: bsite,
             });
         }
-        if !block_names.insert(b.name.clone()) {
+        if !block_names.insert(b.name.as_str()) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateBlockName {
                     func: func.name.clone(),
@@ -1533,7 +1538,7 @@ fn verify_function_all(
         }
     }
 
-    let mut def_loc: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; func.value_types.len()];
     let mut structural_fatal = false;
 
     let mut record_def = |v: ValueId,
@@ -1577,7 +1582,8 @@ fn verify_function_all(
                 });
             }
         }
-        if def_loc.insert(v, loc).is_some() {
+        let slot = &mut def_loc[v.0 as usize];
+        if slot.replace(loc).is_some() {
             errors.push(LocatedVerifyError {
                 error: VerifyError::DuplicateValueDef {
                     func: func.name.clone(),
@@ -1674,7 +1680,7 @@ fn verify_function_all(
             func: func.name.clone(),
             val: v.0,
         })?;
-        let Some(&(def_bi, def_pos)) = def_loc.get(&v) else {
+        let Some((def_bi, def_pos)) = def_loc[v.0 as usize] else {
             return Err(VerifyError::UseNotDominated {
                 func: func.name.clone(),
                 block: func.blocks[use_bi].name.clone(),
@@ -1763,7 +1769,7 @@ fn verify_function_all(
                         },
                         site: fn_site,
                     });
-                } else if !def_loc.contains_key(&dv.value) {
+                } else if def_loc[dv.value.0 as usize].is_none() {
                     errors.push(LocatedVerifyError {
                         error: VerifyError::UseNotDominated {
                             func: func.name.clone(),

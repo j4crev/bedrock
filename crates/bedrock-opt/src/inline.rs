@@ -2,10 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
     Block, BlockId, BranchTarget, Callee, DataInit, DataRelocTarget, FnLinkage, Function,
-    InlineHint, Inst, Module, SourceLoc, Term, ValueId,
+    InlineHint, Inst, Module, ParamAttr, SourceLoc, Term, ValueId,
 };
 
 const MAX_INLINE_INSTS: usize = 24;
+
+/// Returns `true` if `func` carries an ABI-layout parameter attribute (`byval`/`sret`) that
+/// changes calling-convention semantics and prevents naive inlining / self-TCE without copying.
+/// Optimization attributes like `noundef` and `noalias` are safe to inline / convert to loops.
+fn has_inlining_blocking_param_attr(func: &Function) -> bool {
+    func.param_attrs
+        .iter()
+        .any(|attr| matches!(attr, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
+}
 
 /// General single-block function inlining pass (Tier 3.9).
 ///
@@ -13,13 +22,33 @@ const MAX_INLINE_INSTS: usize = 24;
 /// site (supporting void, single, and multi-value returns!), eliminating call overhead across
 /// the entire module—not just inside stream pipelines.
 pub fn inline_small_functions(module: &mut Module) {
-    // Only clone functions that are actually eligible for inlining.
+    // Collect directly called local functions so we only clone callees that are actually used.
+    let mut direct_callees: Vec<bool> = vec![false; module.functions.len()];
+    for (fi, func) in module.functions.iter().enumerate() {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let Inst::Call {
+                    callee: Callee::Func(cid),
+                    ..
+                } = *inst
+                {
+                    let ci = cid.0 as usize;
+                    if ci != fi && ci < direct_callees.len() {
+                        direct_callees[ci] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Only clone functions that are actually called and eligible for inlining.
     let snapshots: HashMap<usize, Function> = module
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            f.linkage == FnLinkage::Local
+        .filter(|(idx, f)| {
+            direct_callees[*idx]
+                && f.linkage == FnLinkage::Local
                 && !f.is_tail
                 && f.attrs.inline != InlineHint::NoInline
                 && !f.attrs.cold
@@ -30,7 +59,8 @@ pub fn inline_small_functions(module: &mut Module) {
 
     if !snapshots.is_empty() {
         for fi in 0..module.functions.len() {
-            let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+            let mut subst: Vec<Option<ValueId>> = Vec::new();
+            let mut has_subst = false;
             let func = &mut module.functions[fi];
 
             for bi in 0..func.blocks.len() {
@@ -39,7 +69,9 @@ pub fn inline_small_functions(module: &mut Module) {
                 let mut new_locs = Vec::with_capacity(old.len());
 
                 for (mut inst, call_loc) in old {
-                    remap_inst_operands(&mut inst, &subst);
+                    if has_subst {
+                        remap_inst_operands(&mut inst, &subst);
+                    }
                     if let Inst::Call {
                         ref dsts,
                         callee: Callee::Func(callee_fid),
@@ -59,7 +91,12 @@ pub fn inline_small_functions(module: &mut Module) {
                                     &mut new_locs,
                                 );
                                 for (&old_dst, new_val) in dsts.iter().zip(ret_vals) {
-                                    subst.insert(old_dst, new_val);
+                                    let idx = old_dst.0 as usize;
+                                    if idx >= subst.len() {
+                                        subst.resize(idx + 1, None);
+                                    }
+                                    subst[idx] = Some(new_val);
+                                    has_subst = true;
                                 }
                                 continue;
                             }
@@ -70,11 +107,13 @@ pub fn inline_small_functions(module: &mut Module) {
                 }
 
                 func.blocks[bi].set_insts_with_locs(new_insts, new_locs);
-                remap_term_operands(&mut func.blocks[bi].term, &subst);
+                if has_subst {
+                    remap_term_operands(&mut func.blocks[bi].term, &subst);
+                }
             }
 
             // Second pass guarantees all substituted values are rewritten even for out-of-order blocks.
-            if !subst.is_empty() {
+            if has_subst {
                 for block in &mut func.blocks {
                     for inst in &mut block.insts {
                         remap_inst_operands(inst, &subst);
@@ -95,12 +134,32 @@ pub fn inline_small_functions(module: &mut Module) {
 /// `tail_call` loops into direct SSA loops, and demotes local `tail fn`s that no longer participate in tail calls.
 fn inline_tail_calls_and_eliminate_self_tail_calls(module: &mut Module) {
     // 1. Inline small single-block `tail fn` callees into `Term::TailCall` sites.
+    let mut direct_tail_callees: Vec<bool> = vec![false; module.functions.len()];
+    for (fi, func) in module.functions.iter().enumerate() {
+        if !func.is_tail {
+            continue;
+        }
+        for block in &func.blocks {
+            if let Term::TailCall {
+                callee: Callee::Func(cid),
+                ..
+            } = block.term
+            {
+                let ci = cid.0 as usize;
+                if ci != fi && ci < direct_tail_callees.len() {
+                    direct_tail_callees[ci] = true;
+                }
+            }
+        }
+    }
+
     let tail_snapshots: HashMap<usize, Function> = module
         .functions
         .iter()
         .enumerate()
         .filter(|(idx, f)| {
-            f.linkage == FnLinkage::Local
+            direct_tail_callees[*idx]
+                && f.linkage == FnLinkage::Local
                 && f.is_tail
                 && f.attrs.inline != InlineHint::NoInline
                 && !f.attrs.cold
@@ -177,7 +236,7 @@ fn inline_tail_calls_and_eliminate_self_tail_calls(module: &mut Module) {
         if !has_self_tc
             || func.blocks.is_empty()
             || !func.blocks[0].params.is_empty()
-            || func.param_attrs.iter().any(Option::is_some)
+            || has_inlining_blocking_param_attr(func)
         {
             continue;
         }
@@ -369,7 +428,7 @@ pub(crate) fn can_inline_single_block(callee: &Function, max_insts: usize) -> bo
         || callee.blocks.len() != 1
         || !callee.blocks[0].params.is_empty()
         || callee.blocks[0].insts.len() > max_insts
-        || callee.param_attrs.iter().any(Option::is_some)
+        || has_inlining_blocking_param_attr(callee)
     {
         return false;
     }
@@ -431,9 +490,9 @@ pub(crate) fn inline_single_block_into(
     }
 }
 
-fn resolve_subst(v: ValueId, subst: &HashMap<ValueId, ValueId>) -> ValueId {
+fn resolve_subst(v: ValueId, subst: &[Option<ValueId>]) -> ValueId {
     let mut cur = v;
-    while let Some(&next) = subst.get(&cur) {
+    while let Some(&Some(next)) = subst.get(cur.0 as usize) {
         if next == cur {
             break;
         }
@@ -442,14 +501,10 @@ fn resolve_subst(v: ValueId, subst: &HashMap<ValueId, ValueId>) -> ValueId {
     cur
 }
 
-fn remap_inst_operands(inst: &mut Inst, subst: &HashMap<ValueId, ValueId>) {
-    if !subst.is_empty() {
-        inst.visit_uses_mut(|v| *v = resolve_subst(*v, subst));
-    }
+fn remap_inst_operands(inst: &mut Inst, subst: &[Option<ValueId>]) {
+    inst.visit_uses_mut(|v| *v = resolve_subst(*v, subst));
 }
 
-fn remap_term_operands(term: &mut Term, subst: &HashMap<ValueId, ValueId>) {
-    if !subst.is_empty() {
-        term.visit_uses_mut(|v| *v = resolve_subst(*v, subst));
-    }
+fn remap_term_operands(term: &mut Term, subst: &[Option<ValueId>]) {
+    term.visit_uses_mut(|v| *v = resolve_subst(*v, subst));
 }

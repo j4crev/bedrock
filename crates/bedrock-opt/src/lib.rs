@@ -325,11 +325,55 @@ pub fn optimize_module_with_trace(module: &mut Module, cfg: &OptConfig) -> Vec<P
     trace
 }
 
-fn const_fold_func(func: &mut Function) {
-    let mut consts: HashMap<ValueId, (Type, i128)> = HashMap::new();
-    let cfg = bedrock_ir::CfgInfo::compute(func);
+fn compute_rpo(func: &Function) -> Vec<usize> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    let mut succs: Vec<usize> = Vec::with_capacity(4);
 
-    for &bi in &cfg.rpo {
+    while let Some((b, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(b);
+            continue;
+        }
+        if b >= n || visited[b] {
+            continue;
+        }
+        visited[b] = true;
+        stack.push((b, true));
+
+        succs.clear();
+        func.blocks[b].term.visit_successors(|s| {
+            let si = s.0 as usize;
+            if si < n && !visited[si] {
+                succs.push(si);
+            }
+        });
+        for &s in succs.iter().rev() {
+            stack.push((s, false));
+        }
+    }
+    postorder.reverse();
+    postorder
+}
+
+fn const_fold_func(func: &mut Function) {
+    let has_int_bin = func
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i, Inst::IntBin { .. })));
+    if !has_int_bin {
+        return;
+    }
+
+    let mut consts: HashMap<ValueId, (Type, i128)> = HashMap::new();
+    let rpo = compute_rpo(func);
+
+    for bi in rpo {
         for inst in &mut func.blocks[bi].insts {
             match *inst {
                 Inst::IConst { dst, ty, value } => {
@@ -520,6 +564,10 @@ fn dce_func(func: &mut Function) {
                 worklist.push((bi, ii));
             }
         }
+    }
+
+    if worklist.is_empty() {
+        return;
     }
 
     while let Some((bi, ii)) = worklist.pop() {
@@ -1407,6 +1455,217 @@ export fn @use_dyn(%n: u64, %af: ptr, %ff: ptr) -> u64 {
         assert!(
             ir_d.contains("call_indirect %af(") && ir_d.contains("call_indirect %ff("),
             "dynamic region hooks must include custom call_indirect path:\n{ir_d}"
+        );
+    }
+
+    #[test]
+    fn param_attrs_allow_noundef_noalias_inlining_and_tce_but_block_byval() {
+        let src = r#"
+fn @add_noundef(%x: i64 noundef, %y: i64 noundef) -> i64 {
+  entry:
+    %s = add %x, %y
+    ret %s
+}
+
+fn @load_noalias(%p: ptr noalias(readonly, nonnull)) -> u64 {
+  entry:
+    %v = load u64 %p [align=8]
+    ret %v
+}
+
+fn @mutate_byval(%s: ptr byval(16, 8)) -> i64 {
+  entry:
+    %one = iconst i64 1
+    store i64 %s, %one [align=8]
+    %v = load i64 %s [align=8]
+    ret %v
+}
+
+tail fn @sum_down(%n: u64 noundef, %acc: u64 noundef) -> u64 {
+  entry:
+    %z = iconst u64 0
+    %done = icmp eq %n, %z
+    br_if %done, exit(), step()
+  step:
+    %one = iconst u64 1
+    %n2 = sub %n, %one
+    %acc2 = add %acc, %n
+    tail_call @sum_down(%n2, %acc2)
+  exit:
+    ret %acc
+}
+
+export fn @caller(%a: i64, %p: ptr, %buf: ptr, %n: u64) -> i64 {
+  entry:
+    %r1 = call @add_noundef(%a, %a)
+    %r2 = call @load_noalias(%p)
+    %r3 = call @mutate_byval(%buf)
+    %z = iconst u64 0
+    %r4 = call @sum_down(%n, %z)
+    %r2i = bitcast i64 %r2
+    %r4i = bitcast i64 %r4
+    %t1 = add %r1, %r2i
+    %t2 = add %t1, %r3
+    %t3 = add %t2, %r4i
+    ret %t3
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module(&mut m, &OptConfig::default());
+        verify_module(&m).unwrap();
+        let ir = format_module(&m);
+        assert!(
+            !ir.contains("call @add_noundef"),
+            "noundef helper should be inlined:\n{ir}"
+        );
+        assert!(
+            !ir.contains("call @load_noalias"),
+            "noalias helper should be inlined:\n{ir}"
+        );
+        assert!(
+            ir.contains("call @mutate_byval"),
+            "byval helper must NOT be naively inlined:\n{ir}"
+        );
+        assert!(
+            !ir.contains("tail_call @sum_down"),
+            "noundef self-recursive tail fn should convert to SSA loop:\n{ir}"
+        );
+        assert!(
+            !ir.contains("tail fn @sum_down"),
+            "self-TCE'd local tail fn should be demoted to regular fn:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn soa_header_alias_region_stream_alignment_region_provenance_and_eq_ne_bce() {
+        // 1. SoA header gets its own disjoint alias_region & stream_soa clamps alignment safely.
+        let soa_src = r#"
+soa @Rec { tag: u8, val: u64 }
+
+fn @add_one(%x: u64 noundef) -> u64 {
+  entry:
+    %one = iconst u64 1
+    %r = add %x, %one
+    ret %r
+}
+
+fn @sum_step(%acc: u64 noundef, %x: u64 noundef) -> u64 {
+  entry:
+    %r = add %acc, %x
+    ret %r
+}
+
+export fn @run_soa(%t: soa<@Rec>, %n: u64) -> u64 {
+  entry:
+    %z = iconst u64 0
+    %k = iconst u8 7
+    %v0 = soa_load @Rec.val %t, %z
+    soa_store @Rec.val %t, %z, %v0
+    %st = stream_soa @Rec.tag %t, %n
+    %cnt = stream_count_eq %st, %k
+    %sv = stream_soa @Rec.val %t, %n
+    %sm = stream_map %sv, @add_one
+    %tot = stream_reduce %sm, %z, @sum_step
+    %out = add %cnt, %tot
+    ret %out
+}
+"#;
+        let mut ms = parse_module(soa_src).unwrap();
+        verify_module(&ms).unwrap();
+        optimize_module(&mut ms, &OptConfig::default());
+        verify_module(&ms).unwrap();
+        let ir_s = format_module(&ms);
+        assert!(
+            ir_s.contains("load ptr") && ir_s.contains("region=1000, align=8"),
+            "SoA header load must carry dedicated alias_region:\n{ir_s}"
+        );
+        assert!(
+            ir_s.contains("load v64u8") && ir_s.contains("align=64"),
+            "v64u8 SIMD stream_soa load should carry align=64:\n{ir_s}"
+        );
+        assert!(
+            ir_s.contains("load v16u8") && ir_s.contains("align=16"),
+            "v16u8 SIMD stream_soa load should carry align=16:\n{ir_s}"
+        );
+        assert!(
+            !ir_s.contains("load u64 %v")
+                || !ir_s.contains("load u64 %")
+                || !ir_s
+                    .lines()
+                    .any(|l| l.contains("load u64 ") && l.contains("align=64")),
+            "scalar u64 stream loop must clamp alignment to 8 (never align=64):\n{ir_s}"
+        );
+        assert!(
+            ir_s.lines()
+                .any(|l| l.contains("load u64 ") && l.contains("align=8")),
+            "scalar u64 stream_soa load should carry clamped align=8:\n{ir_s}"
+        );
+
+        // 2. region_alloc preserves pointer provenance (no int_to_ptr on fast or slow paths).
+        let reg_src = r#"
+export fn @alloc_reg(%n: u64) -> u64 {
+  entry:
+    %r = region_enter
+    %p = region_alloc %r, %n, align 16
+    store u64 %p, %n [align=8]
+    %v = load u64 %p [align=8]
+    region_exit %r
+    ret %v
+}
+"#;
+        let mut mr = parse_module(reg_src).unwrap();
+        verify_module(&mr).unwrap();
+        optimize_module(&mut mr, &OptConfig::default());
+        verify_module(&mr).unwrap();
+        let ir_r = format_module(&mr);
+        assert!(
+            !ir_r.contains("int_to_ptr"),
+            "region_alloc must preserve pointer provenance via ptr_add, not int_to_ptr:\n{ir_r}"
+        );
+
+        // 3. bounds.rs uses `len != 0` (from `trap_if (len == 0)`) and `x == c` to eliminate traps.
+        let bce_src = r#"
+export fn @check_eq_ne(%i: u64, %len: u64, %x: u64) -> u64 {
+  entry:
+    %z = iconst u64 0
+    %one = iconst u64 1
+    %c5 = iconst u64 5
+    %empty = icmp eq %len, %z
+    trap_if %empty, "empty"
+    %last = sub %len, %one
+    %in_range = icmp ult %i, %last
+    br_if %in_range, body(), exit()
+  body:
+    %ip1 = add %i, %one
+    %oob = icmp uge %ip1, %len
+    trap_if %oob, "redundant_oob"
+    %is5 = icmp eq %x, %c5
+    br_if %is5, eq_branch(), exit()
+  eq_branch:
+    %ne5 = icmp ne %x, %c5
+    trap_if %ne5, "redundant_ne"
+    ret %ip1
+  exit:
+    ret %z
+}
+"#;
+        let mut mb = parse_module(bce_src).unwrap();
+        verify_module(&mb).unwrap();
+        optimize_module(&mut mb, &OptConfig::default());
+        verify_module(&mb).unwrap();
+        let ir_b = format_module(&mb);
+        assert!(
+            ir_b.contains("\"empty\""),
+            "initial non-empty guard must remain:\n{ir_b}"
+        );
+        assert!(
+            !ir_b.contains("\"redundant_oob\""),
+            "len != 0 should prove len - 1 cannot underflow and eliminate i + 1 >= len trap:\n{ir_b}"
+        );
+        assert!(
+            !ir_b.contains("\"redundant_ne\""),
+            "x == 5 branch should eliminate redundant x != 5 trap:\n{ir_b}"
         );
     }
 }

@@ -12,6 +12,7 @@ enum Source {
         base: ValueId,
         len: ValueId,
         alias_region: Option<u32>,
+        align: Option<u32>,
     },
     Soa {
         schema: SoaId,
@@ -172,6 +173,7 @@ fn lower_pipelines_in_func(
                     base,
                     len,
                     alias_region,
+                    align,
                 },
                 Sink::CountEq { needle },
             ) = (&source, &sink)
@@ -187,6 +189,7 @@ fn lower_pipelines_in_func(
                     *needle,
                     *elem == StreamElem::I8,
                     *alias_region,
+                    *align,
                     tag,
                 );
                 continue;
@@ -199,6 +202,7 @@ fn lower_pipelines_in_func(
                     base,
                     len,
                     alias_region,
+                    align,
                 },
                 Sink::FindEq { needle },
             ) = (&source, &sink)
@@ -215,6 +219,7 @@ fn lower_pipelines_in_func(
                         *needle,
                         spec,
                         *alias_region,
+                        *align,
                         tag,
                     );
                     continue;
@@ -321,6 +326,7 @@ fn trace_pipeline(
                 base,
                 len,
                 alias_region,
+                align,
                 ..
             } => {
                 stages.reverse();
@@ -330,6 +336,7 @@ fn trace_pipeline(
                         base: *base,
                         len: *len,
                         alias_region: *alias_region,
+                        align: *align,
                     },
                     stages,
                 ));
@@ -439,6 +446,21 @@ fn attach_sink_loc_to_new_blocks(
     }
 }
 
+/// Clamps a slice base alignment to a loop step size (both powers of two) so element-stepped
+/// or vector-stepped loads never claim an alignment stricter than the loop stride guarantees.
+fn step_load_attrs(
+    alias_region: Option<u32>,
+    base_align: Option<u32>,
+    step_bytes: u32,
+) -> MemAttrs {
+    let align = base_align.map(|a| a.min(step_bytes)).filter(|&a| a > 1);
+    MemAttrs {
+        alias_region,
+        align,
+        ..MemAttrs::new()
+    }
+}
+
 /// Pure-IR widened 64-byte/iter (`v64u8`) + 16-byte + scalar tail auto-SIMD byte counter.
 #[allow(clippy::too_many_arguments)]
 fn lower_auto_simd_count_u8_widened(
@@ -452,6 +474,7 @@ fn lower_auto_simd_count_u8_widened(
     needle: ValueId,
     cast_from_i8: bool,
     alias_region: Option<u32>,
+    base_align: Option<u32>,
     tag: u32,
 ) {
     let (cont_id, sink_loc) = split_block_at_sink(func, used_block_names, bi, ii, dst, tag);
@@ -522,10 +545,9 @@ fn lower_auto_simd_count_u8_widened(
         args: vec![zero, zero],
     });
 
-    let load_attrs = MemAttrs {
-        alias_region,
-        ..MemAttrs::new()
-    };
+    let load_attrs_64 = step_load_attrs(alias_region, base_align, 64);
+    let load_attrs_16 = step_load_attrs(alias_region, base_align, 16);
+    let load_attrs_1 = step_load_attrs(alias_region, base_align, 1);
 
     // w64_loop(wi, whits): overflow-safe `(len - wi) >= 64`
     let wi = func.alloc_value(Type::U64, None);
@@ -587,7 +609,7 @@ fn lower_auto_simd_count_u8_widened(
                 dst: ch64,
                 ty: Type::V64U8,
                 addr: p0,
-                attrs: load_attrs,
+                attrs: load_attrs_64,
             },
             Inst::Icmp {
                 dst: cmp64,
@@ -685,7 +707,7 @@ fn lower_auto_simd_count_u8_widened(
                 dst: chunk,
                 ty: Type::V16U8,
                 addr: vaddr,
-                attrs: load_attrs,
+                attrs: load_attrs_16,
             },
             Inst::Icmp {
                 dst: cmp,
@@ -776,7 +798,7 @@ fn lower_auto_simd_count_u8_widened(
                 dst: byte,
                 ty: Type::U8,
                 addr: taddr,
-                attrs: load_attrs,
+                attrs: load_attrs_1,
             },
             Inst::Icmp {
                 dst: is_eq,
@@ -944,6 +966,7 @@ fn lower_auto_simd_find_typed(
     needle: ValueId,
     spec: FindSimdSpec,
     alias_region: Option<u32>,
+    base_align: Option<u32>,
     tag: u32,
 ) {
     let (cont_id, sink_loc) = split_block_at_sink(func, used_block_names, bi, ii, dst, tag);
@@ -1096,10 +1119,13 @@ fn lower_auto_simd_find_typed(
         args: vec![zero],
     });
 
-    let load_attrs = MemAttrs {
+    let wide_load_attrs = step_load_attrs(alias_region, base_align, wide_bytes as u32);
+    let narrow_load_attrs = step_load_attrs(
         alias_region,
-        ..MemAttrs::new()
-    };
+        base_align,
+        (spec.narrow_lanes * spec.elem_bytes).max(1) as u32,
+    );
+    let tail_load_attrs = step_load_attrs(alias_region, base_align, spec.elem_bytes as u32);
 
     // 1. unroll_loop(wi): overflow-safe `(len - wi) >= chunk_elems`
     let wi = func.alloc_value(Type::U64, None);
@@ -1160,7 +1186,7 @@ fn lower_auto_simd_find_typed(
             dst: c,
             ty: spec.wide_vec,
             addr: p,
-            attrs: load_attrs,
+            attrs: wide_load_attrs,
         });
         u_insts.push(Inst::Icmp {
             dst: eq,
@@ -1516,7 +1542,7 @@ fn lower_auto_simd_find_typed(
             dst: sc,
             ty: spec.wide_vec,
             addr: sp,
-            attrs: load_attrs,
+            attrs: wide_load_attrs,
         },
         Inst::Icmp {
             dst: seq,
@@ -1631,7 +1657,7 @@ fn lower_auto_simd_find_typed(
                 dst: nc,
                 ty: nvec,
                 addr: np,
-                attrs: load_attrs,
+                attrs: narrow_load_attrs,
             },
             Inst::Icmp {
                 dst: neq,
@@ -1729,7 +1755,7 @@ fn lower_auto_simd_find_typed(
             dst: telem,
             ty: spec.elem_ty,
             addr: taddr,
-            attrs: load_attrs,
+            attrs: tail_load_attrs,
         },
         Inst::Icmp {
             dst: teq,
@@ -1915,6 +1941,7 @@ fn lower_fused_loop(
             elem,
             base,
             alias_region,
+            align,
             ..
         } => {
             let ety = elem.to_type();
@@ -1950,10 +1977,7 @@ fn lower_fused_loop(
                 dst: loaded,
                 ty: ety,
                 addr,
-                attrs: MemAttrs {
-                    alias_region,
-                    ..MemAttrs::new()
-                },
+                attrs: step_load_attrs(alias_region, align, esz as u32),
             });
             loaded
         }

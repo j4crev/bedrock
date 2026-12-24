@@ -255,11 +255,13 @@ fn lower_regions_in_func(
 
     // 2. Lower every `RegionAlloc` and `RegionExit` by splitting blocks cleanly.
     let mut seq = 0u32;
+    let mut search_bi = 0usize;
     loop {
-        let next = find_next_region_op(func);
+        let next = find_next_region_op(func, search_bi);
         let Some((bi, ii, op)) = next else {
             break;
         };
+        search_bi = bi;
         let tag = seq;
         seq += 1;
 
@@ -327,8 +329,8 @@ enum RegionOp {
     },
 }
 
-fn find_next_region_op(func: &Function) -> Option<(usize, usize, RegionOp)> {
-    for (bi, b) in func.blocks.iter().enumerate() {
+fn find_next_region_op(func: &Function, start_bi: usize) -> Option<(usize, usize, RegionOp)> {
+    for (bi, b) in func.blocks.iter().enumerate().skip(start_bi) {
         for (ii, inst) in b.insts.iter().enumerate() {
             match *inst {
                 Inst::RegionAlloc {
@@ -412,6 +414,7 @@ fn lower_region_alloc(
     let no_ovf_both = func.alloc_value(Type::Bool, None);
     let in_bounds = func.alloc_value(Type::Bool, None);
     let fits = func.alloc_value(Type::Bool, None);
+    let align_delta = func.alloc_value(Type::U64, None);
     let aligned_p = func.alloc_value(Type::Ptr, None);
     let next_p = func.alloc_value(Type::Ptr, None);
 
@@ -523,14 +526,6 @@ fn lower_region_alloc(
             rhs: in_bounds,
             flags: IntFlags::NONE,
         },
-        Inst::IntToPtr {
-            dst: aligned_p,
-            val: aligned_i,
-        },
-        Inst::IntToPtr {
-            dst: next_p,
-            val: next_i,
-        },
     ];
     for inst in check_insts {
         func.blocks[bi].push_inst(inst, alloc_loc.clone());
@@ -559,17 +554,41 @@ fn lower_region_alloc(
         loop_hint: old_loop_hint,
     });
 
-    // fast_block: store bumped cursor and jump to cont_block(aligned_p)
-    func.blocks.push(Block {
-        name: fast_name,
-        params: vec![],
-        insts: vec![Inst::Store {
+    // fast_block: derive `aligned_p`/`next_p` via `ptr_add inbounds` (preserving provenance now
+    // that `fits` proves `cur <= aligned <= next <= end`), store bumped cursor, and jump to cont.
+    let fast_insts = vec![
+        Inst::IntBin {
+            dst: align_delta,
+            op: IntBinOp::Sub,
+            lhs: aligned_i,
+            rhs: cur_i,
+            flags: IntFlags::NUW,
+        },
+        Inst::PtrAdd {
+            dst: aligned_p,
+            base: cur,
+            offset: align_delta,
+            inbounds: true,
+        },
+        Inst::PtrAdd {
+            dst: next_p,
+            base: aligned_p,
+            offset: size,
+            inbounds: true,
+        },
+        Inst::Store {
             ty: Type::Ptr,
             addr: p_cur,
             val: next_p,
             attrs,
-        }],
-        inst_locs: vec![alloc_loc.clone()],
+        },
+    ];
+    let fast_locs = vec![alloc_loc.clone(); fast_insts.len()];
+    func.blocks.push(Block {
+        name: fast_name,
+        params: vec![],
+        insts: fast_insts,
+        inst_locs: fast_locs,
         term: Term::Br(BranchTarget {
             block: cont_id,
             args: vec![aligned_p],
@@ -594,6 +613,7 @@ fn lower_region_alloc(
     let data_plus = func.alloc_value(Type::U64, None);
     let res_i = func.alloc_value(Type::U64, None);
     let res_align_ovf = func.alloc_value(Type::Bool, None);
+    let res_delta = func.alloc_value(Type::U64, None);
     let res_p = func.alloc_value(Type::Ptr, None);
     let res_next = func.alloc_value(Type::Ptr, None);
     let chunk_end = func.alloc_value(Type::Ptr, None);
@@ -766,9 +786,18 @@ fn lower_region_alloc(
                 message: "region_alloc pointer alignment overflow".into(),
                 loc: alloc_loc.clone(),
             },
-            Inst::IntToPtr {
+            Inst::IntBin {
+                dst: res_delta,
+                op: IntBinOp::Sub,
+                lhs: res_i,
+                rhs: data_i,
+                flags: IntFlags::NUW,
+            },
+            Inst::PtrAdd {
                 dst: res_p,
-                val: res_i,
+                base: data_raw,
+                offset: res_delta,
+                inbounds: true,
             },
             Inst::PtrAdd {
                 dst: res_next,

@@ -747,7 +747,12 @@ pub(super) fn lex_recovering(src: &str) -> (Vec<Token>, Vec<ParseError>) {
                 }
                 let tok_len = col - start_col;
                 let slice = &src[start..i];
-                let clean: String = slice.chars().filter(|&c| c != '_').collect();
+                let clean_owned: Option<String> = if slice.contains('_') {
+                    Some(slice.chars().filter(|&c| c != '_').collect())
+                } else {
+                    None
+                };
+                let clean: &str = clean_owned.as_deref().unwrap_or(slice);
                 if is_float {
                     if clean.parse::<f64>().is_err() {
                         errors.push(
@@ -761,7 +766,7 @@ pub(super) fn lex_recovering(src: &str) -> (Vec<Token>, Vec<ParseError>) {
                         continue;
                     }
                     tokens.push(Token {
-                        kind: TokKind::Float(clean),
+                        kind: TokKind::Float(clean_owned.unwrap_or_else(|| slice.to_string())),
                         line,
                         col: start_col,
                         len: tok_len,

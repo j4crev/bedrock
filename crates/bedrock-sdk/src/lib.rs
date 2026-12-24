@@ -98,9 +98,12 @@ pub use diagnostics::{
 };
 pub use driver::{
     compile_and_link, compile_and_run_captured, compile_and_run_inherit, compile_modules_and_link,
-    compile_modules_and_run_captured, compile_modules_and_run_inherit, compile_modules_with_stats,
-    compile_to_object, emit_ir_text, emit_llvm_text, emit_llvm_text_with_config,
-    emit_opt_pass_dump, merge_pgo_profiles, parse_error_to_diagnostic, prepare_module,
+    compile_modules_and_run_captured, compile_modules_and_run_inherit,
+    compile_modules_and_run_inherit_preverified, compile_modules_with_stats,
+    compile_modules_with_stats_preverified, compile_to_object, emit_ir_text,
+    emit_ir_text_preverified, emit_llvm_text, emit_llvm_text_with_config,
+    emit_llvm_text_with_config_preverified, emit_opt_pass_dump, emit_opt_pass_dump_preverified,
+    merge_pgo_profiles, parse_error_to_diagnostic, prepare_module, prepare_module_preverified,
     verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans, BuildConfig, BuildStats,
     DriverError, LinkerKind, OutputKind,
 };

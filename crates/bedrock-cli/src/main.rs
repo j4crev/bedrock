@@ -11,8 +11,9 @@ use bedrock_sdk::backend::{
     clang_major_version, clang_version_string, find_clang, find_llvm_profdata,
 };
 use bedrock_sdk::{
-    compile_modules_and_run_inherit, compile_modules_with_stats, diagnostics_to_json, emit_ir_text,
-    emit_llvm_text_with_config, emit_opt_pass_dump, json_quote, parse_error_to_diagnostic,
+    compile_modules_and_run_inherit_preverified, compile_modules_with_stats_preverified,
+    diagnostics_to_json, emit_ir_text_preverified, emit_llvm_text_with_config_preverified,
+    emit_opt_pass_dump_preverified, json_quote, parse_error_to_diagnostic,
     verify_error_to_diagnostic, verify_error_to_diagnostic_with_spans, BuildConfig, Diagnostic,
     DriverError, LinkerKind, LtoMode, OptLevel, OutputKind, PgoMode, SourceMap, TargetSpec,
 };
@@ -323,7 +324,7 @@ fn verify_parsed_inputs(parsed: &[ParsedInput], sources: &SourceMap) -> Result<(
 fn run_emit(
     cmd_name: &str,
     args: &[String],
-    emit_fn: fn(&bedrock_ir::Module, bool) -> Result<String, DriverError>,
+    emit_fn: fn(bedrock_ir::Module, bool) -> Result<String, DriverError>,
 ) -> Result<(), CliError> {
     let mut input: Option<&str> = None;
     let mut no_opt = false;
@@ -354,7 +355,7 @@ fn run_emit(
     let mut sources = SourceMap::new();
     let parsed = parse_input(input, &mut sources)?;
     verify_parsed_inputs(std::slice::from_ref(&parsed), &sources)?;
-    let text = emit_fn(&parsed.module, !no_opt).map_err(|e| CliError::from_driver("E_EMIT", e))?;
+    let text = emit_fn(parsed.module, !no_opt).map_err(|e| CliError::from_driver("E_EMIT", e))?;
     print!("{text}");
     Ok(())
 }
@@ -656,8 +657,8 @@ fn run_emit_llvm(args: &[String]) -> Result<(), CliError> {
     let mut sources = SourceMap::new();
     let parsed = parse_input(input, &mut sources)?;
     verify_parsed_inputs(std::slice::from_ref(&parsed), &sources)?;
-    cfg.module_name = parsed.module_name.clone();
-    let text = emit_llvm_text_with_config(&parsed.module, &cfg)
+    cfg.module_name = parsed.module_name;
+    let text = emit_llvm_text_with_config_preverified(parsed.module, &cfg)
         .map_err(|e| CliError::from_driver("E_EMIT", e))?;
     print!("{text}");
     Ok(())
@@ -702,11 +703,14 @@ fn run_opt_cmd(cmd_name: &str, args: &[String]) -> Result<(), CliError> {
     let parsed = parse_input(input, &mut sources)?;
     verify_parsed_inputs(std::slice::from_ref(&parsed), &sources)?;
     let text = if no_opt {
-        emit_ir_text(&parsed.module, false).map_err(|e| CliError::from_driver("E_EMIT", e))?
+        emit_ir_text_preverified(parsed.module, false)
+            .map_err(|e| CliError::from_driver("E_EMIT", e))?
     } else if dump_passes {
-        emit_opt_pass_dump(&parsed.module).map_err(|e| CliError::from_driver("E_OPT", e))?
+        emit_opt_pass_dump_preverified(parsed.module)
+            .map_err(|e| CliError::from_driver("E_OPT", e))?
     } else {
-        emit_ir_text(&parsed.module, true).map_err(|e| CliError::from_driver("E_OPT", e))?
+        emit_ir_text_preverified(parsed.module, true)
+            .map_err(|e| CliError::from_driver("E_OPT", e))?
     };
     print!("{text}");
     Ok(())
@@ -832,7 +836,7 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
             if args.iter().any(|a| a == "--dump-passes") {
                 run_opt_cmd("emit-ir", args)
             } else {
-                run_emit("emit-ir", args, emit_ir_text)
+                run_emit("emit-ir", args, emit_ir_text_preverified)
             }
         }
         "emit-llvm" => {
@@ -1100,11 +1104,11 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
                 }
             });
 
-            let refs: Vec<(&str, &bedrock_ir::Module)> = parsed
-                .iter()
-                .map(|p| (p.module_name.as_str(), &p.module))
+            let owned: Vec<(String, bedrock_ir::Module)> = parsed
+                .into_iter()
+                .map(|p| (p.module_name, p.module))
                 .collect();
-            let stats = compile_modules_with_stats(&refs, &out_path, &cfg)
+            let stats = compile_modules_with_stats_preverified(owned, &out_path, &cfg)
                 .map_err(|e| CliError::from_driver("E_BUILD", e))?;
             let kind_str = match cfg.output_kind {
                 OutputKind::Executable => "executable",
@@ -1286,11 +1290,11 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
             let parsed = parse_and_verify_inputs_all(&input_refs, &mut sources)?;
 
             cfg.module_name = parsed[0].module_name.clone();
-            let refs: Vec<(&str, &bedrock_ir::Module)> = parsed
-                .iter()
-                .map(|p| (p.module_name.as_str(), &p.module))
+            let owned: Vec<(String, bedrock_ir::Module)> = parsed
+                .into_iter()
+                .map(|p| (p.module_name, p.module))
                 .collect();
-            let status = compile_modules_and_run_inherit(&refs, &cfg, &prog_args)
+            let status = compile_modules_and_run_inherit_preverified(owned, &cfg, &prog_args)
                 .map_err(|e| CliError::from_driver("E_RUN", e))?;
             if !status.success() {
                 process::exit(status.code().unwrap_or(1));

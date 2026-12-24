@@ -471,6 +471,7 @@ pub(super) fn verify_scoped_regions(
     live_in[0] = Some(Vec::new());
     let mut worklist = vec![0usize];
 
+    let mut reported_uaf: HashSet<(ValueId, ValueId)> = HashSet::new();
     while let Some(bi) = worklist.pop() {
         let mut active = live_in[bi].clone().unwrap();
         let block = &func.blocks[bi];
@@ -480,7 +481,7 @@ pub(super) fn verify_scoped_regions(
         for (ii, inst) in block.insts.iter().enumerate() {
             let inst_site = Some(VerifySite::Inst(fid, bid, ii));
             // Check every operand with region provenance refers ONLY to currently active regions.
-            let mut reported_uaf = HashSet::new();
+            reported_uaf.clear();
             inst.visit_uses(|u| {
                 for &r in &prov[u.0 as usize] {
                     if !active.contains(&r) && reported_uaf.insert((u, r)) {

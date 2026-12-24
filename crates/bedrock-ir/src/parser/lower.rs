@@ -1312,6 +1312,7 @@ pub(super) fn lower_raw_func_recovering(
                         base,
                         len,
                         alias_region,
+                        align,
                         line,
                         col,
                     } => {
@@ -1325,6 +1326,7 @@ pub(super) fn lower_raw_func_recovering(
                             base: base_id,
                             len: len_id,
                             alias_region,
+                            align,
                         });
                     }
                     RawInst::StreamSoa {

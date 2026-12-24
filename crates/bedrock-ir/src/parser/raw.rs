@@ -500,6 +500,7 @@ pub(super) enum RawInst {
         base: String,
         len: String,
         alias_region: Option<u32>,
+        align: Option<u32>,
         line: usize,
         col: usize,
     },

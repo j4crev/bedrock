@@ -1423,6 +1423,7 @@ where
             elem,
             base,
             len,
+            align,
             ..
         } => {
             let bty = check_use(*base, bi, pos)?;
@@ -1434,6 +1435,15 @@ where
                     block: bname.clone(),
                     detail: format!("`stream_slice {elem}` mismatch"),
                 });
+            }
+            if let Some(a) = *align {
+                if a == 0 || !a.is_power_of_two() {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!("`stream_slice` align `{a}` must be a power of two"),
+                    });
+                }
             }
         }
         Inst::StreamSoa {
@@ -1526,7 +1536,11 @@ where
                     detail: format!("`stream_map @{fname}` callback cannot be a `tail fn`"),
                 });
             }
-            if callee_fn.param_attrs.iter().any(Option::is_some) {
+            if callee_fn
+                .param_attrs
+                .iter()
+                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
+            {
                 return Err(VerifyError::TypeMismatch {
                             func: func.name.clone(),
                             block: bname.clone(),
@@ -1590,7 +1604,11 @@ where
                     detail: format!("`stream_filter @{fname}` predicate cannot be a `tail fn`"),
                 });
             }
-            if callee_fn.param_attrs.iter().any(Option::is_some) {
+            if callee_fn
+                .param_attrs
+                .iter()
+                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
+            {
                 return Err(VerifyError::TypeMismatch {
                             func: func.name.clone(),
                             block: bname.clone(),
@@ -1646,7 +1664,11 @@ where
                     detail: format!("`stream_reduce @{fname}` step callback cannot be a `tail fn`"),
                 });
             }
-            if callee_fn.param_attrs.iter().any(Option::is_some) {
+            if callee_fn
+                .param_attrs
+                .iter()
+                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
+            {
                 return Err(VerifyError::TypeMismatch {
                             func: func.name.clone(),
                             block: bname.clone(),
@@ -1901,7 +1923,9 @@ where
                                 ),
                             });
                         }
-                        if ext.param_attrs.iter().any(Option::is_some) {
+                        if ext.param_attrs.iter().any(|a| {
+                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
+                        }) {
                             return Err(VerifyError::TypeMismatch {
                                     func: func.name.clone(),
                                     block: bname.clone(),
@@ -1915,7 +1939,9 @@ where
                 }
                 Callee::Func(target_fid) => {
                     if let Some(target_fn) = module.functions.get(target_fid.0 as usize) {
-                        if target_fn.param_attrs.iter().any(Option::is_some) {
+                        if target_fn.param_attrs.iter().any(|a| {
+                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
+                        }) {
                             return Err(VerifyError::TypeMismatch {
                                     func: func.name.clone(),
                                     block: bname.clone(),

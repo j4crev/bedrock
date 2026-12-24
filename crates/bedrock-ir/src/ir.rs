@@ -1626,13 +1626,15 @@ pub enum Inst {
         index: ValueId,
         val: ValueId,
     },
-    /// High-IR Pipeline Producer: `%dst = stream_slice <elem_ty> %base, %len [region=N]`
+    /// High-IR Pipeline Producer: `%dst = stream_slice <elem_ty> %base, %len [region=N, align=A]`
     StreamSlice {
         dst: ValueId,
         elem: StreamElem,
         base: ValueId,
         len: ValueId,
         alias_region: Option<u32>,
+        /// Optional guaranteed byte alignment of `%base` (must be a non-zero power of two).
+        align: Option<u32>,
     },
     /// High-IR Pipeline Producer: `%dst = stream_soa @Schema.field %table, %len`
     StreamSoa {

@@ -188,38 +188,40 @@ impl Parser {
         block_name: &str,
         insts: &mut Vec<(RawInst, Option<SourceLoc>, TextLoc)>,
     ) -> Result<Option<ParsedTerm>, ParseError> {
+        if matches!(self.peek().kind, TokKind::Local(_)) {
+            let tok = self.bump();
+            let TokKind::Local(first_dst) = tok.kind else {
+                unreachable!()
+            };
+            let mut dsts = vec![first_dst];
+            while self.peek().kind == TokKind::Comma {
+                self.bump();
+                dsts.push(self.expect_dst_local()?.0);
+            }
+            self.expect(&TokKind::Eq)?;
+            let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
+            let span = self.span_from(tok.line, tok.col);
+            let loc = self.parse_opt_loc()?;
+            insts.push((raw_inst, loc, span));
+            return Ok(None);
+        }
+        if matches!(&self.peek().kind, TokKind::Ident(kw) if kw == "_")
+            && matches!(self.peek_at(1).kind, TokKind::Eq | TokKind::Comma)
+        {
+            let tok = self.bump();
+            let mut dsts = vec![DISCARD_DST.to_string()];
+            while self.peek().kind == TokKind::Comma {
+                self.bump();
+                dsts.push(self.expect_dst_local()?.0);
+            }
+            self.expect(&TokKind::Eq)?;
+            let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
+            let span = self.span_from(tok.line, tok.col);
+            let loc = self.parse_opt_loc()?;
+            insts.push((raw_inst, loc, span));
+            return Ok(None);
+        }
         match self.peek().kind.clone() {
-            TokKind::Local(first_dst) => {
-                let tok = self.bump();
-                let mut dsts = vec![first_dst];
-                while self.peek().kind == TokKind::Comma {
-                    self.bump();
-                    dsts.push(self.expect_dst_local()?.0);
-                }
-                self.expect(&TokKind::Eq)?;
-                let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
-                let span = self.span_from(tok.line, tok.col);
-                let loc = self.parse_opt_loc()?;
-                insts.push((raw_inst, loc, span));
-                Ok(None)
-            }
-            TokKind::Ident(ref kw)
-                if kw == "_"
-                    && matches!(self.peek_at(1).kind, TokKind::Eq | TokKind::Comma) =>
-            {
-                let tok = self.bump();
-                let mut dsts = vec![DISCARD_DST.to_string()];
-                while self.peek().kind == TokKind::Comma {
-                    self.bump();
-                    dsts.push(self.expect_dst_local()?.0);
-                }
-                self.expect(&TokKind::Eq)?;
-                let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
-                let span = self.span_from(tok.line, tok.col);
-                let loc = self.parse_opt_loc()?;
-                insts.push((raw_inst, loc, span));
-                Ok(None)
-            }
             TokKind::Ident(kw) => match kw.as_str() {
                 "store" => {
                     let tok = self.bump();
@@ -1511,18 +1513,23 @@ impl Parser {
                 let (base, _, _) = self.expect_local()?;
                 self.expect(&TokKind::Comma)?;
                 let (len, _, _) = self.expect_local()?;
-                let alias_region = if matches!(self.peek().kind, TokKind::LBracket) {
+                let (alias_region, align) = if matches!(self.peek().kind, TokKind::LBracket) {
                     let attrs = self.parse_mem_attrs()?;
-                    if attrs.readonly || attrs.volatile {
+                    if attrs.readonly
+                        || attrs.volatile
+                        || attrs.nonnull
+                        || attrs.range.is_some()
+                        || attrs.tbaa.is_some()
+                    {
                         return Err(ParseError::new(
                             line,
                             col,
-                            "`stream_slice` only accepts `[region=N]` attribute",
+                            "`stream_slice` only accepts `[region=N, align=A]` attributes",
                         ));
                     }
-                    attrs.alias_region
+                    (attrs.alias_region, attrs.align)
                 } else {
-                    None
+                    (None, None)
                 };
                 Ok(RawInst::StreamSlice {
                     dst,
@@ -1530,6 +1537,7 @@ impl Parser {
                     base,
                     len,
                     alias_region,
+                    align,
                     line,
                     col,
                 })

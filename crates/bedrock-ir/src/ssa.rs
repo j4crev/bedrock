@@ -35,7 +35,7 @@ pub struct SsaBuilder {
     var_types: Vec<Type>,
     var_names: Vec<Option<String>>,
     current_def: Vec<HashMap<BlockId, ValueId>>,
-    sealed_blocks: HashSet<BlockId>,
+    sealed_blocks: Vec<bool>,
     incomplete_phis: HashMap<BlockId, Vec<(VarId, ValueId)>>,
     phi_owner: HashMap<ValueId, BlockId>,
     replacements: HashMap<ValueId, ValueId>,
@@ -50,12 +50,22 @@ impl SsaBuilder {
             var_types: Vec::new(),
             var_names: Vec::new(),
             current_def: Vec::new(),
-            sealed_blocks: HashSet::new(),
+            sealed_blocks: Vec::new(),
             incomplete_phis: HashMap::new(),
             phi_owner: HashMap::new(),
             replacements: HashMap::new(),
             phi_seq: 0,
         }
+    }
+
+    fn mark_sealed(&mut self, block: BlockId) -> bool {
+        let idx = block.0 as usize;
+        if idx >= self.sealed_blocks.len() {
+            self.sealed_blocks.resize(idx + 1, false);
+        }
+        let was = self.sealed_blocks[idx];
+        self.sealed_blocks[idx] = true;
+        !was
     }
 
     /// Declares a new mutable local variable of type `ty`.
@@ -138,7 +148,7 @@ impl SsaBuilder {
     /// Resolves any incomplete block parameters created while `block` was unsealed and simplifies
     /// trivial parameters.
     pub fn seal_block(&mut self, mb: &mut ModuleBuilder, block: BlockId) -> Result<(), SsaError> {
-        if !self.sealed_blocks.insert(block) {
+        if !self.mark_sealed(block) {
             return Ok(());
         }
         let incompletes = self.incomplete_phis.remove(&block).unwrap_or_default();
@@ -157,13 +167,10 @@ impl SsaBuilder {
             }
         }
 
-        // Now simplify any trivial phis (which may cascade to dependent phis).
-        for &(_, phi) in &incompletes {
-            let phi = self.resolve_val(phi);
-            if let Some(&owner_bb) = self.phi_owner.get(&phi) {
-                self.try_remove_trivial_phi(mb, owner_bb, phi);
-            }
-        }
+        // Batch-simplify all trivial phis (and their cascading dependents) with a single
+        // function-wide rewrite pass at the end.
+        let seeds: Vec<ValueId> = incompletes.iter().map(|&(_, phi)| phi).collect();
+        self.simplify_trivial_phis(mb, seeds);
 
         Ok(())
     }
@@ -180,7 +187,10 @@ impl SsaBuilder {
 
     /// Returns true if `block` has already been sealed.
     pub fn is_sealed(&self, block: BlockId) -> bool {
-        self.sealed_blocks.contains(&block)
+        self.sealed_blocks
+            .get(block.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Resolves a `ValueId` through any trivial-phi replacements performed during `seal_block` /
@@ -225,7 +235,7 @@ impl SsaBuilder {
                 block: 0,
             });
         }
-        let val = if !self.sealed_blocks.contains(&block) {
+        let val = if !self.is_sealed(block) {
             // Incomplete CFG: allocate a placeholder block parameter to be filled at `seal_block`.
             let phi = self.alloc_phi_param(mb, block, var);
             self.incomplete_phis
@@ -311,119 +321,151 @@ impl SsaBuilder {
     fn try_remove_trivial_phi(
         &mut self,
         mb: &mut ModuleBuilder,
-        block: BlockId,
+        _block: BlockId,
         phi: ValueId,
     ) -> ValueId {
-        let phi = self.resolve_val(phi);
-        if !self.phi_owner.contains_key(&phi) {
-            return phi;
-        }
-        let Some(param_idx) = mb.func(self.func_id).blocks[block.0 as usize]
-            .params
-            .iter()
-            .position(|&p| p == phi)
-        else {
-            return phi;
-        };
+        self.simplify_trivial_phis(mb, vec![phi]);
+        self.resolve_val(phi)
+    }
 
-        let mut same: Option<ValueId> = None;
-        let func = mb.func(self.func_id);
-        for pred_block in &func.blocks {
+    /// Iteratively removes trivial phis from `seeds` and any sealed-block phis that depend on
+    /// them, deferring full-function operand rewriting to a single pass once the worklist drains.
+    fn simplify_trivial_phis(&mut self, mb: &mut ModuleBuilder, mut worklist: Vec<ValueId>) {
+        let mut any_removed = false;
+
+        while let Some(raw_phi) = worklist.pop() {
+            let phi = self.resolve_val(raw_phi);
+            let Some(&block) = self.phi_owner.get(&phi) else {
+                continue;
+            };
+            let Some(param_idx) = mb.func(self.func_id).blocks[block.0 as usize]
+                .params
+                .iter()
+                .position(|&p| p == phi)
+            else {
+                continue;
+            };
+
+            let mut same: Option<ValueId> = None;
             let mut non_trivial = false;
-            visit_targets(&pred_block.term, |target| {
-                if target.block == block {
-                    if let Some(&arg) = target.args.get(param_idx) {
-                        if arg == phi || Some(arg) == same {
+            {
+                let func = mb.func(self.func_id);
+                for pred_block in &func.blocks {
+                    visit_targets(&pred_block.term, |target| {
+                        if non_trivial || target.block != block {
                             return;
                         }
-                        if same.is_some() {
-                            non_trivial = true;
-                        } else {
-                            same = Some(arg);
+                        if let Some(&raw_arg) = target.args.get(param_idx) {
+                            let arg = self.resolve_val(raw_arg);
+                            if arg == phi || Some(arg) == same {
+                                return;
+                            }
+                            if same.is_some() {
+                                non_trivial = true;
+                            } else {
+                                same = Some(arg);
+                            }
                         }
+                    });
+                    if non_trivial {
+                        break;
                     }
                 }
-            });
+            }
             if non_trivial {
-                return phi;
+                continue;
             }
-        }
 
-        // Unreachable self-cycle with no external defining operand: leave intact.
-        let Some(same_val) = same else {
-            return phi;
-        };
-        let same_val = self.resolve_val(same_val);
+            // Unreachable self-cycle with no external defining operand: leave intact.
+            let Some(same_val) = same else {
+                continue;
+            };
+            let same_val = self.resolve_val(same_val);
 
-        // Guard unreachable multi-block phi cycles (e.g., dead_a <-> dead_b): if `same_val` is a
-        // phi in another block and `block` is not reachable from entry (`BlockId(0)`), replacing
-        // `phi` with `same_val` can break SSA dominance. Leave such unreachable phis intact.
-        if let Some(&owner_bb) = self.phi_owner.get(&same_val) {
-            if owner_bb != block && !block_reachable_from_entry(mb.func(self.func_id), block) {
-                return phi;
-            }
-        }
-
-        // Replace `phi` with `same_val` across the function and SsaBuilder tables.
-        self.phi_owner.remove(&phi);
-        self.replacements.insert(phi, same_val);
-        for defs in &mut self.current_def {
-            for v in defs.values_mut() {
-                if *v == phi {
-                    *v = same_val;
+            // Guard unreachable multi-block phi cycles (e.g., dead_a <-> dead_b): if `same_val` is a
+            // phi in another block and `block` is not reachable from entry (`BlockId(0)`), replacing
+            // `phi` with `same_val` can break SSA dominance. Leave such unreachable phis intact.
+            if let Some(&owner_bb) = self.phi_owner.get(&same_val) {
+                if owner_bb != block && !block_reachable_from_entry(mb.func(self.func_id), block) {
+                    continue;
                 }
             }
-        }
 
-        let mut recheck: Vec<(BlockId, ValueId)> = Vec::new();
-        let func = mb.func_mut(self.func_id);
+            self.phi_owner.remove(&phi);
+            self.replacements.insert(phi, same_val);
+            any_removed = true;
 
-        // Remove `phi` from `block.params` and strip its slot from every incoming edge.
-        func.blocks[block.0 as usize].params.remove(param_idx);
-        for b in &mut func.blocks {
-            visit_targets_mut(&mut b.term, |target| {
-                if target.block == block && param_idx < target.args.len() {
-                    target.args.remove(param_idx);
-                }
-            });
-        }
-
-        // Snapshot target block params so we can identify dependent phis while rewriting uses.
-        let block_params_snap: Vec<Vec<ValueId>> =
-            func.blocks.iter().map(|b| b.params.clone()).collect();
-
-        for b in &mut func.blocks {
-            for inst in &mut b.insts {
-                inst.visit_uses_mut(|u| {
-                    if *u == phi {
-                        *u = same_val;
+            let func = mb.func_mut(self.func_id);
+            func.blocks[block.0 as usize].params.remove(param_idx);
+            for b in &mut func.blocks {
+                visit_targets_mut(&mut b.term, |target| {
+                    if target.block == block && param_idx < target.args.len() {
+                        target.args.remove(param_idx);
                     }
                 });
             }
-            rewrite_term_uses(
-                &mut b.term,
-                phi,
-                same_val,
-                &block_params_snap,
-                &self.phi_owner,
-                &self.sealed_blocks,
-                &mut recheck,
-            );
+
+            // Collect dependent sealed-block phis whose incoming edge arg resolved to `phi`
+            // (without cloning `block_params_snap` or scanning instructions).
+            for b in &func.blocks {
+                visit_targets(&b.term, |target| {
+                    let tb = target.block;
+                    if !self.is_sealed(tb) {
+                        return;
+                    }
+                    let params = &func.blocks[tb.0 as usize].params;
+                    for (idx, &raw_arg) in target.args.iter().enumerate() {
+                        if raw_arg == phi || self.resolve_val(raw_arg) == same_val {
+                            if let Some(&q) = params.get(idx) {
+                                if self.phi_owner.contains_key(&q) {
+                                    worklist.push(q);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        if !any_removed {
+            return;
+        }
+
+        // Single batched pass to rewrite all replaced SSA values across `current_def`, instructions,
+        // terminators, and debug variable bindings.
+        for defs in &mut self.current_def {
+            for v in defs.values_mut() {
+                let mut cur = *v;
+                while let Some(&next) = self.replacements.get(&cur) {
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                *v = cur;
+            }
+        }
+
+        let func = mb.func_mut(self.func_id);
+        let resolve = |v: &mut ValueId| {
+            let mut cur = *v;
+            while let Some(&next) = self.replacements.get(&cur) {
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            *v = cur;
+        };
+        for b in &mut func.blocks {
+            for inst in &mut b.insts {
+                inst.visit_uses_mut(resolve);
+            }
+            b.term.visit_uses_mut(resolve);
         }
         for dv in &mut func.debug_vars {
-            if dv.value == phi {
-                dv.value = same_val;
-            }
+            resolve(&mut dv.value);
         }
-
-        for (_, q) in recheck {
-            let q = self.resolve_val(q);
-            if let Some(&owner_bb) = self.phi_owner.get(&q) {
-                self.try_remove_trivial_phi(mb, owner_bb, q);
-            }
-        }
-
-        self.resolve_val(same_val)
     }
 }
 
@@ -533,91 +575,6 @@ fn pad_incoming_edges(func: &mut Function, target_block: BlockId) {
                 }
             }
         });
-    }
-}
-
-fn rewrite_term_uses(
-    term: &mut Term,
-    old: ValueId,
-    new: ValueId,
-    block_params_snap: &[Vec<ValueId>],
-    phi_owner: &HashMap<ValueId, BlockId>,
-    sealed_blocks: &HashSet<BlockId>,
-    recheck: &mut Vec<(BlockId, ValueId)>,
-) {
-    let mut patch_target = |t: &mut crate::ir::BranchTarget| {
-        let tb = t.block;
-        let is_sealed = sealed_blocks.contains(&tb);
-        for (idx, a) in t.args.iter_mut().enumerate() {
-            if *a == old {
-                *a = new;
-                if is_sealed {
-                    if let Some(&q) = block_params_snap
-                        .get(tb.0 as usize)
-                        .and_then(|ps| ps.get(idx))
-                    {
-                        if phi_owner.contains_key(&q) {
-                            recheck.push((tb, q));
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    match term {
-        Term::Br(t) => patch_target(t),
-        Term::BrIf {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            if *cond == old {
-                *cond = new;
-            }
-            patch_target(then_target);
-            patch_target(else_target);
-        }
-        Term::Switch {
-            scrutinee,
-            default,
-            cases,
-        } => {
-            if *scrutinee == old {
-                *scrutinee = new;
-            }
-            patch_target(default);
-            for (_, t) in cases {
-                patch_target(t);
-            }
-        }
-        Term::Ret(vals) => {
-            for v in vals {
-                if *v == old {
-                    *v = new;
-                }
-            }
-        }
-        Term::TailCall { args, .. } => {
-            for a in args {
-                if *a == old {
-                    *a = new;
-                }
-            }
-        }
-        Term::TailCallIndirect {
-            callee_ptr, args, ..
-        } => {
-            if *callee_ptr == old {
-                *callee_ptr = new;
-            }
-            for a in args {
-                if *a == old {
-                    *a = new;
-                }
-            }
-        }
-        Term::Trap { .. } | Term::Unreachable | Term::Unterminated => {}
     }
 }
 

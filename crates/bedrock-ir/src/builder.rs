@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
@@ -14,6 +14,7 @@ use crate::ssa::{SsaBuilder, SsaError, VarId};
 pub struct ModuleBuilder {
     module: Module,
     interned_data: HashMap<Vec<u8>, DataId>,
+    data_names: HashSet<String>,
     intern_seq: u32,
 }
 
@@ -22,6 +23,7 @@ impl ModuleBuilder {
         Self {
             module: Module::new(),
             interned_data: HashMap::new(),
+            data_names: HashSet::new(),
             intern_seq: 0,
         }
     }
@@ -32,6 +34,8 @@ impl ModuleBuilder {
         bytes: Vec<u8>,
         writable: bool,
     ) -> DataId {
+        let name = name.into();
+        self.data_names.insert(name.clone());
         let id = DataId(self.module.data.len() as u32);
         self.module
             .data
@@ -48,6 +52,7 @@ impl ModuleBuilder {
         items: Vec<DataInit>,
     ) -> DataId {
         let name = name.into();
+        self.data_names.insert(name.clone());
         let symbol = DataDecl::default_symbol(&name, linkage);
         let id = DataId(self.module.data.len() as u32);
         self.module.data.push(DataDecl {
@@ -71,6 +76,7 @@ impl ModuleBuilder {
         items: Vec<DataInit>,
     ) -> DataId {
         let name = name.into();
+        self.data_names.insert(name.clone());
         let symbol = DataDecl::default_symbol(&name, linkage);
         let id = DataId(self.module.data.len() as u32);
         self.module.data.push(DataDecl {
@@ -91,9 +97,11 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
+        let name = name.into();
+        self.data_names.insert(name.clone());
         let id = DataId(self.module.data.len() as u32);
         self.module.data.push(DataDecl {
-            name: name.into(),
+            name,
             symbol: symbol.into(),
             linkage: DataLinkage::Extern,
             writable,
@@ -110,9 +118,11 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
+        let name = name.into();
+        self.data_names.insert(name.clone());
         let id = DataId(self.module.data.len() as u32);
         self.module.data.push(DataDecl {
-            name: name.into(),
+            name,
             symbol: symbol.into(),
             linkage: DataLinkage::Extern,
             writable,
@@ -131,12 +141,13 @@ impl ModuleBuilder {
         let name = loop {
             let candidate = format!("{prefix}_{}", self.intern_seq);
             self.intern_seq += 1;
-            if self.module.find_data(&candidate).is_none() {
+            if !self.data_names.contains(&candidate) {
                 break candidate;
             }
         };
-        let id = self.declare_data(name, bytes.to_vec(), false);
-        self.interned_data.insert(bytes.to_vec(), id);
+        let owned = bytes.to_vec();
+        let id = self.declare_data(name, owned.clone(), false);
+        self.interned_data.insert(owned, id);
         id
     }
 
@@ -1679,6 +1690,7 @@ impl FnBuilder {
             base,
             len,
             alias_region: None,
+            align: None,
         });
         dst
     }

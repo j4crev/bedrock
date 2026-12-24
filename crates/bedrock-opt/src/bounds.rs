@@ -22,18 +22,34 @@ pub fn eliminate_bounds_checks_module(module: &mut Module) {
     }
 }
 
-#[derive(Clone, Default)]
+enum FactUndo {
+    Ult(ValueId, ValueId),
+    Ule(ValueId, ValueId),
+    Slt(ValueId, ValueId),
+    Sle(ValueId, ValueId),
+    NonNeg(ValueId),
+}
+
+#[derive(Default)]
 struct FactSet {
     /// `(a, b)` means unsigned `a < b` is guaranteed true (canonicalized).
     ult: HashSet<(ValueId, ValueId)>,
+    ult_by_lhs: HashMap<ValueId, Vec<ValueId>>,
+    ult_by_rhs: HashMap<ValueId, Vec<ValueId>>,
     /// `(a, b)` means unsigned `a <= b` is guaranteed true (canonicalized).
     ule: HashSet<(ValueId, ValueId)>,
+    ule_by_lhs: HashMap<ValueId, Vec<ValueId>>,
+    ule_by_rhs: HashMap<ValueId, Vec<ValueId>>,
     /// `(a, b)` means signed `a <s b` is guaranteed true (canonicalized).
     slt: HashSet<(ValueId, ValueId)>,
+    slt_by_lhs: HashMap<ValueId, Vec<ValueId>>,
     /// `(a, b)` means signed `a <=s b` is guaranteed true (canonicalized).
     sle: HashSet<(ValueId, ValueId)>,
+    sle_by_lhs: HashMap<ValueId, Vec<ValueId>>,
     /// Values provably `>=s 0` (non-negative in signed interpretation, canonicalized).
     non_neg: HashSet<ValueId>,
+    /// Undo trail enabling zero-clone dominator-tree DFS scoping.
+    trail: Vec<FactUndo>,
 }
 
 struct ValueFacts {
@@ -45,8 +61,8 @@ struct ValueFacts {
     zext_of: HashMap<ValueId, (ValueId, Type)>,
     /// `dst -> (base, c, flags)` for `add base, const_c` (non-negative `c`).
     add_const: HashMap<ValueId, (ValueId, u64, IntFlags)>,
-    /// `dst -> (base, k)` for `sub base, const_k` (non-negative `k`).
-    sub_const: HashMap<ValueId, (ValueId, u64)>,
+    /// `canon(base) -> [(sub_dst, k)]` for `sub base, const_k` (non-negative `k`).
+    sub_const_by_base: HashMap<ValueId, Vec<(ValueId, u64)>>,
     /// `dst -> canonical_src` for same-width integer `bitcast` (`i64 <-> u64`, etc.).
     same_bits: HashMap<ValueId, ValueId>,
 }
@@ -66,6 +82,110 @@ impl ValueFacts {
 }
 
 impl FactSet {
+    fn checkpoint(&self) -> usize {
+        self.trail.len()
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            match self.trail.pop().unwrap() {
+                FactUndo::Ult(a, b) => {
+                    self.ult.remove(&(a, b));
+                    if let Some(v) = self.ult_by_lhs.get_mut(&a) {
+                        v.pop();
+                    }
+                    if let Some(v) = self.ult_by_rhs.get_mut(&b) {
+                        v.pop();
+                    }
+                }
+                FactUndo::Ule(a, b) => {
+                    self.ule.remove(&(a, b));
+                    if let Some(v) = self.ule_by_lhs.get_mut(&a) {
+                        v.pop();
+                    }
+                    if let Some(v) = self.ule_by_rhs.get_mut(&b) {
+                        v.pop();
+                    }
+                }
+                FactUndo::Slt(a, b) => {
+                    self.slt.remove(&(a, b));
+                    if let Some(v) = self.slt_by_lhs.get_mut(&a) {
+                        v.pop();
+                    }
+                }
+                FactUndo::Sle(a, b) => {
+                    self.sle.remove(&(a, b));
+                    if let Some(v) = self.sle_by_lhs.get_mut(&a) {
+                        v.pop();
+                    }
+                }
+                FactUndo::NonNeg(v) => {
+                    self.non_neg.remove(&v);
+                }
+            }
+        }
+    }
+
+    fn insert_ult(&mut self, a: ValueId, b: ValueId) {
+        if self.ult.insert((a, b)) {
+            self.ult_by_lhs.entry(a).or_default().push(b);
+            self.ult_by_rhs.entry(b).or_default().push(a);
+            self.trail.push(FactUndo::Ult(a, b));
+        }
+    }
+
+    fn insert_ule(&mut self, a: ValueId, b: ValueId) {
+        if self.ule.insert((a, b)) {
+            self.ule_by_lhs.entry(a).or_default().push(b);
+            self.ule_by_rhs.entry(b).or_default().push(a);
+            self.trail.push(FactUndo::Ule(a, b));
+        }
+    }
+
+    fn insert_slt(&mut self, a: ValueId, b: ValueId) {
+        if self.slt.insert((a, b)) {
+            self.slt_by_lhs.entry(a).or_default().push(b);
+            self.trail.push(FactUndo::Slt(a, b));
+        }
+    }
+
+    fn insert_sle(&mut self, a: ValueId, b: ValueId) {
+        if self.sle.insert((a, b)) {
+            self.sle_by_lhs.entry(a).or_default().push(b);
+            self.trail.push(FactUndo::Sle(a, b));
+        }
+    }
+
+    fn insert_non_neg(&mut self, v: ValueId) {
+        if self.non_neg.insert(v) {
+            self.trail.push(FactUndo::NonNeg(v));
+        }
+    }
+
+    fn ult_outs(&self, a: ValueId) -> &[ValueId] {
+        self.ult_by_lhs.get(&a).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn ule_outs(&self, a: ValueId) -> &[ValueId] {
+        self.ule_by_lhs.get(&a).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn ult_ins(&self, b: ValueId) -> &[ValueId] {
+        self.ult_by_rhs.get(&b).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn ule_ins(&self, b: ValueId) -> &[ValueId] {
+        self.ule_by_rhs.get(&b).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn slt_outs(&self, a: ValueId) -> &[ValueId] {
+        self.slt_by_lhs.get(&a).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn sle_outs(&self, a: ValueId) -> &[ValueId] {
+        self.sle_by_lhs.get(&a).map(Vec::as_slice).unwrap_or(&[])
+    }
+
     fn record_icmp(
         &mut self,
         op: IcmpOp,
@@ -79,48 +199,69 @@ impl FactSet {
         let effective = if is_true { op } else { invert_icmp(op) };
         match effective {
             IcmpOp::Ult => {
-                self.ult.insert((lhs, rhs));
-                self.ule.insert((lhs, rhs));
+                self.insert_ult(lhs, rhs);
+                self.insert_ule(lhs, rhs);
             }
             IcmpOp::Ule => {
-                self.ule.insert((lhs, rhs));
+                self.insert_ule(lhs, rhs);
             }
             IcmpOp::Ugt => {
-                self.ult.insert((rhs, lhs));
-                self.ule.insert((rhs, lhs));
+                self.insert_ult(rhs, lhs);
+                self.insert_ule(rhs, lhs);
             }
             IcmpOp::Uge => {
-                self.ule.insert((rhs, lhs));
+                self.insert_ule(rhs, lhs);
             }
             IcmpOp::Slt => {
-                self.slt.insert((lhs, rhs));
-                self.sle.insert((lhs, rhs));
+                self.insert_slt(lhs, rhs);
+                self.insert_sle(lhs, rhs);
                 // `0 <s rhs` or `-1 <s rhs` => `rhs >=s 0`
                 if vf.s_consts.get(&lhs).is_some_and(|&c| c >= -1) || self.is_non_neg(lhs, vf) {
-                    self.non_neg.insert(rhs);
+                    self.insert_non_neg(rhs);
                 }
             }
             IcmpOp::Sle => {
-                self.sle.insert((lhs, rhs));
+                self.insert_sle(lhs, rhs);
                 // `0 <=s rhs` => `rhs >=s 0`
                 if vf.s_consts.get(&lhs).is_some_and(|&c| c >= 0) || self.is_non_neg(lhs, vf) {
-                    self.non_neg.insert(rhs);
+                    self.insert_non_neg(rhs);
                 }
             }
             IcmpOp::Sgt => {
-                self.slt.insert((rhs, lhs));
-                self.sle.insert((rhs, lhs));
+                self.insert_slt(rhs, lhs);
+                self.insert_sle(rhs, lhs);
                 if vf.s_consts.get(&rhs).is_some_and(|&c| c >= -1) || self.is_non_neg(rhs, vf) {
-                    self.non_neg.insert(lhs);
+                    self.insert_non_neg(lhs);
                 }
             }
             IcmpOp::Sge => {
-                self.sle.insert((rhs, lhs));
+                self.insert_sle(rhs, lhs);
                 if vf.s_consts.get(&rhs).is_some_and(|&c| c >= 0) || self.is_non_neg(rhs, vf) {
-                    self.non_neg.insert(lhs);
+                    self.insert_non_neg(lhs);
                 }
             }
-            IcmpOp::Eq | IcmpOp::Ne => {}
+            IcmpOp::Eq => {
+                self.insert_ule(lhs, rhs);
+                self.insert_ule(rhs, lhs);
+                self.insert_sle(lhs, rhs);
+                self.insert_sle(rhs, lhs);
+                if self.is_non_neg(lhs, vf) {
+                    self.insert_non_neg(rhs);
+                }
+                if self.is_non_neg(rhs, vf) {
+                    self.insert_non_neg(lhs);
+                }
+            }
+            IcmpOp::Ne => {
+                if vf.u_consts.get(&lhs) == Some(&0) {
+                    self.insert_ult(lhs, rhs);
+                    self.insert_ule(lhs, rhs);
+                }
+                if vf.u_consts.get(&rhs) == Some(&0) {
+                    self.insert_ult(rhs, lhs);
+                    self.insert_ule(rhs, lhs);
+                }
+            }
         }
     }
 
@@ -165,44 +306,47 @@ impl FactSet {
         }
         // Constant comparison transitivity on unsigned facts: `a <u c` with `c <= bound`
         // or `a <=u c` with `c < bound`.
-        if let Some(&bound) = vf.u_consts.get(&b) {
-            for &(x, m) in &self.ult {
-                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
+        let bound_b = vf.u_consts.get(&b).copied();
+        if let Some(bound) = bound_b {
+            for &m in self.ult_outs(a) {
+                if vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
                     return true;
                 }
             }
-            for &(x, m) in &self.ule {
-                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c < bound) {
+            for &m in self.ule_outs(a) {
+                if vf.u_consts.get(&m).is_some_and(|&c| c < bound) {
                     return true;
                 }
             }
         }
         // 1-hop transitivity: `a <u m && m <=u b` or `a <=u m && m <u b`
-        for &(x, m) in &self.ult {
-            if x == a
-                && (self.ule.contains(&(m, b))
-                    || self.ult.contains(&(m, b))
-                    || vf.u_consts.get(&b).is_some_and(|&bound| {
-                        self.ule.iter().any(|&(y, c)| {
-                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
-                        }) || self.ult.iter().any(|&(y, c)| {
-                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
-                        })
-                    }))
+        for &m in self.ult_outs(a) {
+            if self.ule.contains(&(m, b))
+                || self.ult.contains(&(m, b))
+                || bound_b.is_some_and(|bound| {
+                    self.ule_outs(m)
+                        .iter()
+                        .any(|c| vf.u_consts.get(c).is_some_and(|&cv| cv <= bound))
+                        || self
+                            .ult_outs(m)
+                            .iter()
+                            .any(|c| vf.u_consts.get(c).is_some_and(|&cv| cv <= bound))
+                })
             {
                 return true;
             }
         }
-        for &(x, m) in &self.ule {
-            if x == a
-                && (self.ult.contains(&(m, b))
-                    || vf.u_consts.get(&b).is_some_and(|&bound| {
-                        self.ult.iter().any(|&(y, c)| {
-                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv <= bound)
-                        }) || self.ule.iter().any(|&(y, c)| {
-                            y == m && vf.u_consts.get(&c).is_some_and(|&cv| cv < bound)
-                        })
-                    }))
+        for &m in self.ule_outs(a) {
+            if self.ult.contains(&(m, b))
+                || bound_b.is_some_and(|bound| {
+                    self.ult_outs(m)
+                        .iter()
+                        .any(|c| vf.u_consts.get(c).is_some_and(|&cv| cv <= bound))
+                        || self
+                            .ule_outs(m)
+                            .iter()
+                            .any(|c| vf.u_consts.get(c).is_some_and(|&cv| cv < bound))
+                })
             {
                 return true;
             }
@@ -218,24 +362,27 @@ impl FactSet {
         // (2) `b` is a constant `bound >= c` and `i <u (bound - c)` (checked via `has_ult` / signed upper bound).
         if let Some(&(i, c, _)) = vf.add_const.get(&a) {
             let i = vf.canon(i);
-            for (&sub_v, &(base, k)) in &vf.sub_const {
-                if vf.canon(base) == b && c <= k && self.ult.contains(&(i, vf.canon(sub_v))) {
-                    // Verify `k <=u b` so `b - k` cannot wrap.
-                    let no_underflow = self.ule.iter().any(|&(lo, hi)| {
-                        hi == b && vf.u_consts.get(&lo).is_some_and(|&lv| lv >= k)
-                    }) || self.ult.iter().any(|&(lo, hi)| {
-                        hi == b
-                            && vf
-                                .u_consts
-                                .get(&lo)
-                                .is_some_and(|&lv| lv.saturating_add(1) >= k)
-                    }) || vf.u_consts.get(&b).is_some_and(|&bv| bv >= k);
-                    if no_underflow {
-                        return true;
+            if let Some(subs) = vf.sub_const_by_base.get(&b) {
+                for &(sub_v, k) in subs {
+                    if c <= k && self.ult.contains(&(i, vf.canon(sub_v))) {
+                        // Verify `k <=u b` so `b - k` cannot wrap.
+                        let no_underflow = self
+                            .ule_ins(b)
+                            .iter()
+                            .any(|lo| vf.u_consts.get(lo).is_some_and(|&lv| lv >= k))
+                            || self.ult_ins(b).iter().any(|lo| {
+                                vf.u_consts
+                                    .get(lo)
+                                    .is_some_and(|&lv| lv.saturating_add(1) >= k)
+                            })
+                            || bound_b.is_some_and(|bv| bv >= k);
+                        if no_underflow {
+                            return true;
+                        }
                     }
                 }
             }
-            if let Some(&bound) = vf.u_consts.get(&b) {
+            if let Some(bound) = bound_b {
                 if c <= bound && self.is_non_neg(i, vf) {
                     let max_i = (bound - c).min(i64::MAX as u64) as i64;
                     if self.has_slt_const(i, max_i, vf) {
@@ -262,14 +409,14 @@ impl FactSet {
             }
         }
         if let Some(&bound) = vf.u_consts.get(&b) {
-            for &(x, m) in &self.ule {
-                if x == a && vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
+            for &m in self.ule_outs(a) {
+                if vf.u_consts.get(&m).is_some_and(|&c| c <= bound) {
                     return true;
                 }
             }
         }
-        for &(x, m) in &self.ule {
-            if x == a && self.ule.contains(&(m, b)) {
+        for &m in self.ule_outs(a) {
+            if self.ule.contains(&(m, b)) {
                 return true;
             }
         }
@@ -287,37 +434,33 @@ impl FactSet {
         if vf.s_consts.get(&a).is_some_and(|&ca| ca < bound) {
             return true;
         }
-        for &(x, m) in &self.slt {
-            if x == a {
-                if vf.s_consts.get(&m).is_some_and(|&cm| cm <= bound) {
+        for &m in self.slt_outs(a) {
+            if vf.s_consts.get(&m).is_some_and(|&cm| cm <= bound) {
+                return true;
+            }
+            for &c in self.sle_outs(m) {
+                if vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
                     return true;
                 }
-                for &(y, c) in &self.sle {
-                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
-                        return true;
-                    }
-                }
-                for &(y, c) in &self.slt {
-                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
-                        return true;
-                    }
+            }
+            for &c in self.slt_outs(m) {
+                if vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
+                    return true;
                 }
             }
         }
-        for &(x, m) in &self.sle {
-            if x == a {
-                if vf.s_consts.get(&m).is_some_and(|&cm| cm < bound) {
+        for &m in self.sle_outs(a) {
+            if vf.s_consts.get(&m).is_some_and(|&cm| cm < bound) {
+                return true;
+            }
+            for &c in self.slt_outs(m) {
+                if vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
                     return true;
                 }
-                for &(y, c) in &self.slt {
-                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= bound) {
-                        return true;
-                    }
-                }
-                for &(y, c) in &self.sle {
-                    if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc < bound) {
-                        return true;
-                    }
+            }
+            for &c in self.sle_outs(m) {
+                if vf.s_consts.get(&c).is_some_and(|&cc| cc < bound) {
+                    return true;
                 }
             }
         }
@@ -335,13 +478,13 @@ impl FactSet {
                 return true;
             }
         }
-        for &(x, m) in &self.slt {
-            if x == a && (self.sle.contains(&(m, b)) || self.slt.contains(&(m, b))) {
+        for &m in self.slt_outs(a) {
+            if self.sle.contains(&(m, b)) || self.slt.contains(&(m, b)) {
                 return true;
             }
         }
-        for &(x, m) in &self.sle {
-            if x == a && self.slt.contains(&(m, b)) {
+        for &m in self.sle_outs(a) {
+            if self.slt.contains(&(m, b)) {
                 return true;
             }
         }
@@ -358,21 +501,19 @@ impl FactSet {
             if vf.s_consts.get(&a).is_some_and(|&ca| ca <= cb) {
                 return true;
             }
-            for &(x, m) in &self.sle {
-                if x == a {
-                    if vf.s_consts.get(&m).is_some_and(|&cm| cm <= cb) {
+            for &m in self.sle_outs(a) {
+                if vf.s_consts.get(&m).is_some_and(|&cm| cm <= cb) {
+                    return true;
+                }
+                for &c in self.sle_outs(m) {
+                    if vf.s_consts.get(&c).is_some_and(|&cc| cc <= cb) {
                         return true;
-                    }
-                    for &(y, c) in &self.sle {
-                        if y == m && vf.s_consts.get(&c).is_some_and(|&cc| cc <= cb) {
-                            return true;
-                        }
                     }
                 }
             }
         }
-        for &(x, m) in &self.sle {
-            if x == a && self.sle.contains(&(m, b)) {
+        for &m in self.sle_outs(a) {
+            if self.sle.contains(&(m, b)) {
                 return true;
             }
         }
@@ -415,7 +556,9 @@ impl FactSet {
                     || self.has_slt_direct_or_trans(lhs, rhs, vf)
                     || self.has_slt_direct_or_trans(rhs, lhs, vf)
             }
-            IcmpOp::Ne => false,
+            IcmpOp::Ne => {
+                lhs == rhs || (self.ule.contains(&(lhs, rhs)) && self.ule.contains(&(rhs, lhs)))
+            }
         }
     }
 }
@@ -548,7 +691,7 @@ fn back_edge_step_cannot_wrap(
     param_ty: Type,
     step: u64,
     flags: IntFlags,
-    hdr_facts: &FactSet,
+    hdr_facts: &mut FactSet,
     vf: &ValueFacts,
 ) -> bool {
     let Some(ty_max) = signed_type_max(param_ty) else {
@@ -581,16 +724,15 @@ fn back_edge_step_cannot_wrap(
             return false;
         };
         if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
-            let mut body_facts = hdr_facts.clone();
-            body_facts.record_icmp(op, lhs, rhs, is_true, vf);
+            let mark = hdr_facts.checkpoint();
+            hdr_facts.record_icmp(op, lhs, rhs, is_true, vf);
             let p = vf.canon(param);
-            if step == 1 && body_facts.slt.iter().any(|&(x, _)| x == p) {
-                return true;
-            }
-            let safe_limit = ty_max.saturating_sub(step as i64).saturating_add(1);
-            if body_facts.has_slt_const(p, safe_limit, vf) {
-                return true;
-            }
+            let safe = (step == 1 && !hdr_facts.slt_outs(p).is_empty()) || {
+                let safe_limit = ty_max.saturating_sub(step as i64).saturating_add(1);
+                hdr_facts.has_slt_const(p, safe_limit, vf)
+            };
+            hdr_facts.rollback(mark);
+            return safe;
         }
     }
     false
@@ -615,7 +757,7 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
         max_vals: HashMap::new(),
         zext_of: HashMap::new(),
         add_const: HashMap::new(),
-        sub_const: HashMap::new(),
+        sub_const_by_base: HashMap::new(),
         same_bits: HashMap::new(),
     };
 
@@ -714,7 +856,7 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     let l = vf.canon(lhs);
                     let r = vf.canon(rhs);
                     if let Some(&k) = vf.u_consts.get(&r) {
-                        vf.sub_const.insert(dst, (l, k));
+                        vf.sub_const_by_base.entry(l).or_default().push((dst, k));
                     }
                 }
                 _ => {}
@@ -734,40 +876,55 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
         }
     }
 
-    let mut out_facts: Vec<FactSet> = vec![FactSet::default(); n];
-    let mut stack = vec![0usize];
+    enum DfsStep {
+        Enter(usize),
+        Exit(usize),
+    }
 
-    while let Some(bi) = stack.pop() {
-        let mut facts = if bi == 0 {
-            FactSet::default()
-        } else if let Some(dom) = cfg.idom[bi] {
-            out_facts[dom].clone()
-        } else {
-            FactSet::default()
+    let mut facts = FactSet::default();
+    let mut stack = vec![DfsStep::Enter(0)];
+
+    while let Some(step) = stack.pop() {
+        let bi = match step {
+            DfsStep::Exit(mark) => {
+                facts.rollback(mark);
+                continue;
+            }
+            DfsStep::Enter(bi) => bi,
         };
+        let mark = facts.checkpoint();
+        stack.push(DfsStep::Exit(mark));
 
         // If non-entry block `bi` has a single reachable predecessor `pred`, inherit its branch condition.
         // Entry (`bi == 0`) has an implicit external function-entry edge, so a back-edge does not dominate it.
         if bi != 0 {
-            let reach_preds: Vec<usize> = cfg.preds[bi]
-                .iter()
-                .copied()
-                .filter(|&p| cfg.reachable[p])
-                .collect();
-            if reach_preds.len() == 1 {
-                let pred = reach_preds[0];
-                if let Term::BrIf {
-                    cond,
-                    then_target,
-                    else_target,
-                } = &func.blocks[pred].term
-                {
-                    if then_target.block != else_target.block {
-                        if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
-                            if then_target.block.0 as usize == bi {
-                                facts.record_icmp(op, lhs, rhs, true, &vf);
-                            } else if else_target.block.0 as usize == bi {
-                                facts.record_icmp(op, lhs, rhs, false, &vf);
+            let mut single_pred: Option<usize> = None;
+            let mut multi_pred = false;
+            for &p in &cfg.preds[bi] {
+                if cfg.reachable[p] {
+                    if single_pred.is_none() {
+                        single_pred = Some(p);
+                    } else {
+                        multi_pred = true;
+                        break;
+                    }
+                }
+            }
+            if !multi_pred {
+                if let Some(pred) = single_pred {
+                    if let Term::BrIf {
+                        cond,
+                        then_target,
+                        else_target,
+                    } = &func.blocks[pred].term
+                    {
+                        if then_target.block != else_target.block {
+                            if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
+                                if then_target.block.0 as usize == bi {
+                                    facts.record_icmp(op, lhs, rhs, true, &vf);
+                                } else if else_target.block.0 as usize == bi {
+                                    facts.record_icmp(op, lhs, rhs, false, &vf);
+                                }
                             }
                         }
                     }
@@ -796,8 +953,8 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                                 if let Some(&(base, c, flags)) = vf.add_const.get(&arg) {
                                     if vf.canon(base) == p_canon
                                         && back_edge_step_cannot_wrap(
-                                            func, &cfg, bi, *pred, param, pty, c, flags, &facts,
-                                            &vf,
+                                            func, &cfg, bi, *pred, param, pty, c, flags,
+                                            &mut facts, &vf,
                                         )
                                     {
                                         continue;
@@ -814,7 +971,7 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                             }
                         }
                         if ok && saw_entry {
-                            facts.non_neg.insert(p_canon);
+                            facts.insert_non_neg(p_canon);
                         }
                     }
                 }
@@ -840,10 +997,9 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
             kept_locs.push(loc);
         }
         func.blocks[bi].set_insts_with_locs(kept, kept_locs);
-        out_facts[bi] = facts;
 
         for &child in dom_children[bi].iter().rev() {
-            stack.push(child);
+            stack.push(DfsStep::Enter(child));
         }
     }
 }

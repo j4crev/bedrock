@@ -437,13 +437,19 @@ impl DwarfBuilder {
     }
 }
 
-pub(super) fn append_dbg_to_range(out: &mut String, start_len: usize, loc_id: usize) {
+pub(super) fn append_dbg_to_range(
+    out: &mut String,
+    start_len: usize,
+    loc_id: usize,
+    scratch: &mut String,
+) {
     if out.len() <= start_len {
         return;
     }
-    let tail = out[start_len..].to_string();
+    scratch.clear();
+    scratch.push_str(&out[start_len..]);
     out.truncate(start_len);
-    for line in tail.split_inclusive('\n') {
+    for line in scratch.split_inclusive('\n') {
         let trimmed = line.trim_end_matches('\n');
         let skip = trimmed.is_empty()
             || trimmed.ends_with(':')
@@ -466,22 +472,20 @@ pub(super) fn emit_ll_dbg_value(
     out: &mut String,
     use_dbg_records: bool,
     ll_ty: &str,
-    val: ValueId,
+    val: impl std::fmt::Display,
     var_id: usize,
     vloc: usize,
 ) {
     if use_dbg_records {
         writeln!(
             out,
-            "  #dbg_value({ll_ty} {}, !{var_id}, !DIExpression(), !{vloc})",
-            ll_val(val)
+            "  #dbg_value({ll_ty} {val}, !{var_id}, !DIExpression(), !{vloc})",
         )
         .unwrap();
     } else {
         writeln!(
             out,
-            "  call void @llvm.dbg.value(metadata {ll_ty} {}, metadata !{var_id}, metadata !DIExpression()), !dbg !{vloc}",
-            ll_val(val)
+            "  call void @llvm.dbg.value(metadata {ll_ty} {val}, metadata !{var_id}, metadata !DIExpression()), !dbg !{vloc}",
         )
         .unwrap();
     }

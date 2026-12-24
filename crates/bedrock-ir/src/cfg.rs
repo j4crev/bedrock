@@ -39,6 +39,7 @@ impl CfgInfo {
         let mut visited = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
         let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        let mut succs: Vec<usize> = Vec::with_capacity(4);
 
         while let Some((b, expanded)) = stack.pop() {
             if expanded {
@@ -51,17 +52,15 @@ impl CfgInfo {
             visited[b] = true;
             stack.push((b, true));
 
-            let mut succs = Vec::new();
+            succs.clear();
             func.blocks[b].term.visit_successors(|s| {
                 let si = s.0 as usize;
-                if si < n {
+                if si < n && !visited[si] {
                     succs.push(si);
                 }
             });
-            for s in succs.into_iter().rev() {
-                if !visited[s] {
-                    stack.push((s, false));
-                }
+            for &s in succs.iter().rev() {
+                stack.push((s, false));
             }
         }
 

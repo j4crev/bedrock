@@ -424,28 +424,45 @@ fn format_mem_attrs(module: &Module, attrs: MemAttrs, out: &mut String) {
 }
 
 fn compute_val_names(func: &Function) -> Vec<String> {
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut explicit_used: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut names = vec![String::new(); func.value_types.len()];
 
     // Reserve unique explicit names first so unnamed values never collide with them.
     for (idx, opt_name) in func.value_names.iter().enumerate() {
         if let Some(name) = opt_name {
-            if used.insert(name.clone()) {
-                names[idx] = format!("%{name}");
+            if explicit_used.insert(name.as_str()) {
+                let mut s = String::with_capacity(name.len() + 1);
+                s.push('%');
+                s.push_str(name);
+                names[idx] = s;
             }
         }
     }
+    let mut extra_used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (idx, slot) in names.iter_mut().enumerate() {
         if !slot.is_empty() {
             continue;
         }
-        let mut candidate = format!("v{idx}");
+        let candidate = format!("v{idx}");
+        if !explicit_used.contains(candidate.as_str()) && !extra_used.contains(&candidate) {
+            let mut s = String::with_capacity(candidate.len() + 1);
+            s.push('%');
+            s.push_str(&candidate);
+            *slot = s;
+            continue;
+        }
         let mut suffix = 0u32;
-        while !used.insert(candidate.clone()) {
-            candidate = format!("v{idx}_{suffix}");
+        loop {
+            let cand = format!("v{idx}_{suffix}");
+            if !explicit_used.contains(cand.as_str()) && extra_used.insert(cand.clone()) {
+                let mut s = String::with_capacity(cand.len() + 1);
+                s.push('%');
+                s.push_str(&cand);
+                *slot = s;
+                break;
+            }
             suffix += 1;
         }
-        *slot = format!("%{candidate}");
     }
     names
 }
@@ -1376,6 +1393,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     base,
                     len,
                     alias_region,
+                    align,
                 } => {
                     write!(
                         out,
@@ -1385,8 +1403,20 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *len)
                     )
                     .unwrap();
-                    if let Some(r) = alias_region {
-                        write!(out, " [region={r}]").unwrap();
+                    if alias_region.is_some() || align.is_some() {
+                        out.push_str(" [");
+                        let mut first = true;
+                        if let Some(r) = alias_region {
+                            write!(out, "region={r}").unwrap();
+                            first = false;
+                        }
+                        if let Some(a) = align {
+                            if !first {
+                                out.push_str(", ");
+                            }
+                            write!(out, "align={a}").unwrap();
+                        }
+                        out.push(']');
                     }
                     out.push('\n');
                 }

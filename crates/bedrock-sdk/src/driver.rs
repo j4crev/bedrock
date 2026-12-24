@@ -3,12 +3,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use bedrock_backend::{
     emit_llvm_ir_with_options, find_clang, find_llvm_profdata, sanitize_filename_component,
-    validate_target_spec, Backend, BackendError, CompileOptions, CompiledObject, LlvmBackend,
-    LtoMode, OptLevel, PgoMode, TargetSpec, TempDir,
+    validate_target_spec, BackendError, CompileOptions, CompiledObject, LlvmBackend, LtoMode,
+    OptLevel, PgoMode, TargetSpec, TempDir,
 };
 use bedrock_ir::{
     format_module, verify_module_all, verify_modules_link, LocatedVerifyError, Module, ParseError,
@@ -20,6 +21,9 @@ use thiserror::Error;
 use crate::diagnostics::{Diagnostic, SourceMap};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static CACHED_ARCHIVER: OnceLock<String> = OnceLock::new();
+static CACHED_HAS_LLD: OnceLock<bool> = OnceLock::new();
+static CACHED_NATIVE_CPU_ID: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Artifact type produced by the Bedrock build driver.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -204,18 +208,13 @@ impl DriverError {
     }
 }
 
-/// Verifies and runs `bedrock-opt` lowering/optimization passes on a `Module`.
-pub fn prepare_module(
+/// Runs `bedrock-opt` lowering/optimization passes on a `Module` that has already passed
+/// `verify_module_all` (skipping redundant pre-opt verification while still verifying post-opt IR).
+pub fn prepare_module_preverified(
     module: &mut Module,
     optimize: bool,
     force_lower_hir: bool,
 ) -> Result<(), DriverError> {
-    if let Err(errs) = verify_module_all(module) {
-        return Err(DriverError::from_verify_errors(
-            errs.into_iter().map(|e| e.error).collect(),
-            false,
-        ));
-    }
     if optimize || force_lower_hir {
         let opt_cfg = if optimize {
             OptConfig::default()
@@ -240,6 +239,21 @@ pub fn prepare_module(
         }
     }
     Ok(())
+}
+
+/// Verifies and runs `bedrock-opt` lowering/optimization passes on a `Module`.
+pub fn prepare_module(
+    module: &mut Module,
+    optimize: bool,
+    force_lower_hir: bool,
+) -> Result<(), DriverError> {
+    if let Err(errs) = verify_module_all(module) {
+        return Err(DriverError::from_verify_errors(
+            errs.into_iter().map(|e| e.error).collect(),
+            false,
+        ));
+    }
+    prepare_module_preverified(module, optimize, force_lower_hir)
 }
 
 /// Converts a [`VerifyError`] into a structured [`Diagnostic`] populated with a stable error code,
@@ -288,18 +302,11 @@ pub fn parse_error_to_diagnostic(
     diag
 }
 
-/// Verifies `module`, runs `bedrock-opt` capturing canonical `.brir` after every pass, verifies
-/// the final IR, and returns a human-readable pass-by-pass dump.
-pub fn emit_opt_pass_dump(module: &Module) -> Result<String, DriverError> {
-    if let Err(errs) = verify_module_all(module) {
-        return Err(DriverError::from_verify_errors(
-            errs.into_iter().map(|e| e.error).collect(),
-            false,
-        ));
-    }
-    let mut m = module.clone();
-    let trace = optimize_module_with_trace(&mut m, &OptConfig::default());
-    if let Err(errs) = verify_module_all(&m) {
+/// Runs `bedrock-opt` on a pre-verified owned `Module`, capturing canonical `.brir` after every
+/// pass, verifies the final IR, and returns a human-readable pass-by-pass dump.
+pub fn emit_opt_pass_dump_preverified(mut module: Module) -> Result<String, DriverError> {
+    let trace = optimize_module_with_trace(&mut module, &OptConfig::default());
+    if let Err(errs) = verify_module_all(&module) {
         return Err(DriverError::from_verify_errors(
             errs.into_iter().map(|e| e.error).collect(),
             true,
@@ -317,6 +324,24 @@ pub fn emit_opt_pass_dump(module: &Module) -> Result<String, DriverError> {
     Ok(out)
 }
 
+/// Verifies `module`, runs `bedrock-opt` capturing canonical `.brir` after every pass, verifies
+/// the final IR, and returns a human-readable pass-by-pass dump.
+pub fn emit_opt_pass_dump(module: &Module) -> Result<String, DriverError> {
+    if let Err(errs) = verify_module_all(module) {
+        return Err(DriverError::from_verify_errors(
+            errs.into_iter().map(|e| e.error).collect(),
+            false,
+        ));
+    }
+    emit_opt_pass_dump_preverified(module.clone())
+}
+
+/// Prepares a pre-verified owned `Module` and returns canonical `.brir` text.
+pub fn emit_ir_text_preverified(mut module: Module, optimize: bool) -> Result<String, DriverError> {
+    prepare_module_preverified(&mut module, optimize, false)?;
+    Ok(format_module(&module))
+}
+
 /// Prepares a module and returns canonical `.brir` text.
 pub fn emit_ir_text(module: &Module, optimize: bool) -> Result<String, DriverError> {
     let mut m = module.clone();
@@ -331,6 +356,17 @@ pub fn emit_llvm_text(module: &Module, optimize: bool) -> Result<String, DriverE
         ..BuildConfig::default()
     };
     emit_llvm_text_with_config(module, &cfg)
+}
+
+/// Prepares a pre-verified owned `Module` (lowering High IR) and returns modern LLVM `.ll` text
+/// honoring `cfg`.
+pub fn emit_llvm_text_with_config_preverified(
+    mut module: Module,
+    cfg: &BuildConfig,
+) -> Result<String, DriverError> {
+    prepare_module_preverified(&mut module, cfg.should_optimize(), true)?;
+    let opts = cfg.compile_options(&cfg.module_name);
+    Ok(emit_llvm_ir_with_options(&module, &opts)?)
 }
 
 /// Prepares a module (lowering High IR) and returns modern LLVM `.ll` text honoring `cfg`
@@ -351,34 +387,53 @@ pub fn compile_to_object(
     module: &Module,
     cfg: &BuildConfig,
 ) -> Result<CompiledObject, DriverError> {
-    let (obj, _) = compile_to_object_cached(module, cfg)?;
-    Ok(obj)
+    let pgo_digest = precompute_pgo_digest(&cfg.pgo);
+    let temp_dir =
+        TempDir::new("obj").map_err(|e| DriverError::Io(format!("creating temp dir: {e}")))?;
+    let safe_name = sanitize_filename_component(&cfg.module_name);
+    let fallback_path = temp_dir.path().join(format!("{safe_name}.o"));
+    let (obj_path, _) = compile_module_to_obj_path(
+        module.clone(),
+        false,
+        cfg,
+        &fallback_path,
+        pgo_digest.as_ref(),
+    )?;
+    let bytes = fs::read(&obj_path)
+        .map_err(|e| DriverError::Io(format!("reading `{}`: {e}", obj_path.display())))?;
+    Ok(CompiledObject { bytes })
 }
 
-fn compile_to_object_cached(
-    module: &Module,
+fn compile_module_to_obj_path(
+    mut module: Module,
+    preverified: bool,
     cfg: &BuildConfig,
-) -> Result<(CompiledObject, bool), DriverError> {
-    let mut lowered = module.clone();
-    prepare_module(&mut lowered, cfg.should_optimize(), true)?;
+    out_obj_path: &Path,
+    pgo_digest: Option<&[u8; 32]>,
+) -> Result<(PathBuf, bool), DriverError> {
+    if preverified {
+        prepare_module_preverified(&mut module, cfg.should_optimize(), true)?;
+    } else {
+        prepare_module(&mut module, cfg.should_optimize(), true)?;
+    }
 
     let opts = cfg.compile_options(&cfg.module_name);
     validate_target_spec(&opts.target)?;
 
+    let ll_text = emit_llvm_ir_with_options(&module, &opts)?;
+
     if let Some(ref cache_dir) = cfg.cache_dir {
-        let ll_text = emit_llvm_ir_with_options(&lowered, &opts)?;
-        let key = compute_cache_key(&ll_text, &opts);
+        let key = compute_cache_key(&ll_text, &opts, pgo_digest);
         let safe_name = sanitize_filename_component(&opts.module_name);
         let cache_path = cache_dir.join(format!("{safe_name}_{key}.o"));
-        if let Ok(bytes) = fs::read(&cache_path) {
-            return Ok((CompiledObject { bytes }, true));
+        if cache_path.is_file() {
+            return Ok((cache_path, true));
         }
 
-        let obj = LlvmBackend::new().compile_ll_text(&ll_text, &opts)?;
         fs::create_dir_all(cache_dir).map_err(|e| {
             DriverError::Io(format!("creating cache dir `{}`: {e}", cache_dir.display()))
         })?;
-        // Write to an exclusively created (`O_EXCL`) temp file to prevent symlink overwrites.
+        // Reserve an exclusively created (`O_EXCL`) temp path to prevent symlink overwrites.
         let mut tmp_path = None;
         for _ in 0..64 {
             let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -388,12 +443,7 @@ fn compile_to_object_cached(
                 .create_new(true)
                 .open(&cand)
             {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    if let Err(e) = f.write_all(&obj.bytes) {
-                        let _ = fs::remove_file(&cand);
-                        return Err(DriverError::Io(format!("writing cache temp file: {e}")));
-                    }
+                Ok(_) => {
                     tmp_path = Some(cand);
                     break;
                 }
@@ -404,17 +454,21 @@ fn compile_to_object_cached(
         let tmp_path = tmp_path.ok_or_else(|| {
             DriverError::Io("failed to create unique cache temp file after 64 attempts".into())
         })?;
+        if let Err(e) = LlvmBackend::new().compile_ll_text_to_path(&ll_text, &opts, &tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DriverError::Backend(e));
+        }
         if let Err(e) = fs::rename(&tmp_path, &cache_path) {
             let _ = fs::remove_file(&tmp_path);
-            if !cache_path.exists() {
+            if !cache_path.is_file() {
                 return Err(DriverError::Io(format!("committing cache object: {e}")));
             }
         }
-        return Ok((obj, false));
+        return Ok((cache_path, false));
     }
 
-    let obj = LlvmBackend::new().compile(&lowered, &opts)?;
-    Ok((obj, false))
+    LlvmBackend::new().compile_ll_text_to_path(&ll_text, &opts, out_obj_path)?;
+    Ok((out_obj_path.to_path_buf(), false))
 }
 
 fn find_archiver() -> String {
@@ -423,19 +477,23 @@ fn find_archiver() -> String {
             return explicit;
         }
     }
-    if Command::new("llvm-ar")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return "llvm-ar".to_string();
-    }
-    // Note: BSD/macOS `/usr/bin/ar` rejects `--version` with exit code 1, so only check spawnability.
-    if Command::new("ar").arg("-V").output().is_ok() {
-        return "ar".to_string();
-    }
-    "ar".to_string()
+    CACHED_ARCHIVER
+        .get_or_init(|| {
+            if Command::new("llvm-ar")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return "llvm-ar".to_string();
+            }
+            // Note: BSD/macOS `/usr/bin/ar` rejects `--version` with exit code 1, so only check spawnability.
+            if Command::new("ar").arg("-V").output().is_ok() {
+                return "ar".to_string();
+            }
+            "ar".to_string()
+        })
+        .clone()
 }
 
 fn safe_ar_path(path: &Path) -> std::ffi::OsString {
@@ -450,11 +508,13 @@ fn safe_ar_path(path: &Path) -> std::ffi::OsString {
 }
 
 fn has_lld_on_path() -> bool {
-    Command::new("ld.lld")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    *CACHED_HAS_LLD.get_or_init(|| {
+        Command::new("ld.lld")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }
 
 fn validate_linker_flag(linker: &LinkerKind) -> Result<Option<String>, DriverError> {
@@ -499,70 +559,153 @@ pub fn compile_modules_with_stats(
         }
     }
 
+    let owned: Vec<(String, Module)> = modules
+        .iter()
+        .map(|&(name, m)| (name.to_string(), m.clone()))
+        .collect();
+    compile_modules_owned(owned, false, output_path, cfg)
+}
+
+/// Compiles one or more already-verified owned Bedrock `Module`s (having passed both
+/// `verify_module_all` and `verify_modules_link`) without redundant verification or `Module::clone`.
+pub fn compile_modules_with_stats_preverified(
+    modules: Vec<(String, Module)>,
+    output_path: &Path,
+    cfg: &BuildConfig,
+) -> Result<BuildStats, DriverError> {
+    if modules.is_empty() {
+        return Err(DriverError::Config(
+            "at least one module is required".into(),
+        ));
+    }
+    validate_target_spec(&cfg.target)?;
+    compile_modules_owned(modules, true, output_path, cfg)
+}
+
+fn compile_modules_owned(
+    mut modules: Vec<(String, Module)>,
+    preverified: bool,
+    output_path: &Path,
+    cfg: &BuildConfig,
+) -> Result<BuildStats, DriverError> {
+    let pgo_digest = precompute_pgo_digest(&cfg.pgo);
+
     if cfg.output_kind == OutputKind::Object {
         if modules.len() != 1 {
             return Err(DriverError::Config(
                 "`OutputKind::Object` accepts a single module".into(),
             ));
         }
+        let (name, module) = modules.pop().unwrap();
         let mut mod_cfg = cfg.clone();
-        mod_cfg.module_name = modules[0].0.to_string();
-        let (obj, was_cached) = compile_to_object_cached(modules[0].1, &mod_cfg)?;
-        fs::write(output_path, &obj.bytes)
-            .map_err(|e| DriverError::Io(format!("writing `{}`: {e}", output_path.display())))?;
+        mod_cfg.module_name = name;
+        let (obj_path, was_cached) = compile_module_to_obj_path(
+            module,
+            preverified,
+            &mod_cfg,
+            output_path,
+            pgo_digest.as_ref(),
+        )?;
+        if obj_path != output_path {
+            fs::copy(&obj_path, output_path).map_err(|e| {
+                DriverError::Io(format!("writing `{}`: {e}", output_path.display()))
+            })?;
+        }
         return Ok(BuildStats {
             compiled: usize::from(!was_cached),
             cached: usize::from(was_cached),
         });
     }
 
-    // Compile modules (parallel via scoped threads when > 1 module).
-    let compiled_results: Vec<Result<(String, CompiledObject, bool), DriverError>> =
-        if modules.len() == 1 {
-            let mut mod_cfg = cfg.clone();
-            mod_cfg.module_name = modules[0].0.to_string();
-            vec![compile_to_object_cached(modules[0].1, &mod_cfg)
-                .map(|(obj, cached)| (modules[0].0.to_string(), obj, cached))]
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = modules
-                    .iter()
-                    .map(|&(name, module)| {
-                        let mut mod_cfg = cfg.clone();
-                        mod_cfg.module_name = name.to_string();
-                        s.spawn(move || {
-                            compile_to_object_cached(module, &mod_cfg)
-                                .map(|(obj, cached)| (name.to_string(), obj, cached))
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().map_err(|_| {
-                            DriverError::Io("worker compilation thread panicked".into())
-                        })?
-                    })
-                    .collect()
-            })
-        };
-
     let temp_dir =
         TempDir::new("link").map_err(|e| DriverError::Io(format!("creating temp dir: {e}")))?;
-    let mut obj_paths = Vec::with_capacity(modules.len());
+
+    // Compile modules directly to `.o` paths (bounded worker pool when > 1 module).
+    let n_mods = modules.len();
+    let compiled_results: Vec<Result<(PathBuf, bool), DriverError>> = if n_mods == 1 {
+        let (name, module) = modules.pop().unwrap();
+        let mut mod_cfg = cfg.clone();
+        mod_cfg.module_name = name.clone();
+        let safe_name = sanitize_filename_component(&name);
+        let out_obj = temp_dir.path().join(format!("mod_0_{safe_name}.o"));
+        vec![compile_module_to_obj_path(
+            module,
+            preverified,
+            &mod_cfg,
+            &out_obj,
+            pgo_digest.as_ref(),
+        )]
+    } else {
+        let slots: Vec<std::sync::Mutex<Option<(String, Module)>>> = modules
+            .into_iter()
+            .map(|item| std::sync::Mutex::new(Some(item)))
+            .collect();
+        let results: Vec<std::sync::Mutex<Option<Result<(PathBuf, bool), DriverError>>>> =
+            (0..n_mods).map(|_| std::sync::Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, n_mods);
+
+        let panicked = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..max_workers)
+                .map(|_| {
+                    let slots = &slots;
+                    let results = &results;
+                    let next_idx = &next_idx;
+                    let temp_path = temp_dir.path();
+                    let pgo_ref = pgo_digest.as_ref();
+                    s.spawn(move || loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_mods {
+                            break;
+                        }
+                        let (name, module) = slots[idx].lock().unwrap().take().unwrap();
+                        let mut mod_cfg = cfg.clone();
+                        mod_cfg.module_name = name.clone();
+                        let safe_name = sanitize_filename_component(&name);
+                        let out_obj = temp_path.join(format!("mod_{idx}_{safe_name}.o"));
+                        let res = compile_module_to_obj_path(
+                            module,
+                            preverified,
+                            &mod_cfg,
+                            &out_obj,
+                            pgo_ref,
+                        );
+                        *results[idx].lock().unwrap() = Some(res);
+                    })
+                })
+                .collect();
+
+            handles.into_iter().any(|h| h.join().is_err())
+        });
+        if panicked {
+            vec![Err(DriverError::Io(
+                "worker compilation thread panicked".into(),
+            ))]
+        } else {
+            results
+                .into_iter()
+                .map(|r| {
+                    r.into_inner()
+                        .unwrap()
+                        .unwrap_or_else(|| Err(DriverError::Io("missing worker result".into())))
+                })
+                .collect()
+        }
+    };
+
+    let mut obj_paths = Vec::with_capacity(n_mods);
     let mut stats = BuildStats::default();
 
-    for (idx, res) in compiled_results.into_iter().enumerate() {
-        let (name, obj, was_cached) = res?;
+    for res in compiled_results {
+        let (obj_path, was_cached) = res?;
         if was_cached {
             stats.cached += 1;
         } else {
             stats.compiled += 1;
         }
-        let safe_name = sanitize_filename_component(&name);
-        let obj_path = temp_dir.path().join(format!("mod_{idx}_{safe_name}.o"));
-        fs::write(&obj_path, &obj.bytes)
-            .map_err(|e| DriverError::Io(format!("writing object file: {e}")))?;
         obj_paths.push(obj_path);
     }
 
@@ -634,6 +777,16 @@ pub fn compile_modules_with_stats(
                 }
                 LtoMode::Full => {
                     cmd.arg("-flto=full");
+                }
+            }
+            if cfg.lto != LtoMode::None {
+                cmd.arg(cfg.effective_opt_level().clang_flag());
+                if let Some(ref cpu) = cfg.target.cpu {
+                    if cfg.target.is_x86() {
+                        cmd.arg(format!("-march={cpu}"));
+                    } else {
+                        cmd.arg(format!("-mcpu={cpu}"));
+                    }
                 }
             }
             match &cfg.pgo {
@@ -788,6 +941,26 @@ pub fn compile_modules_and_run_inherit(
     compile_modules_and_run_with(modules, cfg, args, Command::status)
 }
 
+/// Compiles multiple pre-verified owned Bedrock `Module`s into a temporary executable and runs it
+/// inheriting stdio without duplicate verification or `Module::clone`.
+pub fn compile_modules_and_run_inherit_preverified(
+    modules: Vec<(String, Module)>,
+    cfg: &BuildConfig,
+    args: &[String],
+) -> Result<std::process::ExitStatus, DriverError> {
+    let temp_dir =
+        TempDir::new("run").map_err(|e| DriverError::Io(format!("creating temp dir: {e}")))?;
+    let exe_path = temp_dir.path().join("bedrock_run_bin");
+    let mut exe_cfg = cfg.clone();
+    exe_cfg.output_kind = OutputKind::Executable;
+    compile_modules_with_stats_preverified(modules, &exe_path, &exe_cfg)?;
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(args);
+    cmd.status()
+        .map_err(|e| DriverError::Io(format!("failed to execute compiled binary: {e}")))
+}
+
 /// Merges one or more raw PGO `.profraw` profile files into an indexed `.profdata` file
 /// using `llvm-profdata merge`, ready to pass to `PgoMode::Use`.
 pub fn merge_pgo_profiles<P: AsRef<Path>>(inputs: &[P], output: &Path) -> Result<(), DriverError> {
@@ -823,7 +996,48 @@ pub fn merge_pgo_profiles<P: AsRef<Path>>(inputs: &[P], output: &Path) -> Result
 
 // --- Pure-Rust SHA-256 for zero-dependency incremental `.o` cache keying ---
 
-fn compute_cache_key(ll_text: &str, opts: &CompileOptions) -> String {
+fn precompute_pgo_digest(pgo: &PgoMode) -> Option<[u8; 32]> {
+    let PgoMode::Use(path) = pgo else {
+        return None;
+    };
+    let bytes = fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(h.finalize())
+}
+
+fn host_native_cpu_fingerprint() -> &'static [u8] {
+    CACHED_NATIVE_CPU_ID
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            out.extend_from_slice(std::env::consts::ARCH.as_bytes());
+            if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+                if let Some(flags_line) = cpuinfo
+                    .lines()
+                    .find(|l| l.starts_with("flags") || l.starts_with("Features"))
+                {
+                    out.extend_from_slice(flags_line.as_bytes());
+                }
+            } else if cfg!(target_os = "macos") {
+                if let Ok(cmd_out) = Command::new("sysctl")
+                    .args(["-n", "machdep.cpu.brand_string"])
+                    .output()
+                {
+                    if cmd_out.status.success() {
+                        out.extend_from_slice(&cmd_out.stdout);
+                    }
+                }
+            }
+            out
+        })
+        .as_slice()
+}
+
+fn compute_cache_key(
+    ll_text: &str,
+    opts: &CompileOptions,
+    pgo_digest: Option<&[u8; 32]>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"bedrock-obj-cache-v4\0");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -848,7 +1062,9 @@ fn compute_cache_key(ll_text: &str, opts: &CompileOptions) -> String {
             hasher.update(b"pgouse:");
             hasher.update(path.to_string_lossy().as_bytes());
             hasher.update(b":");
-            if let Ok(bytes) = fs::read(path) {
+            if let Some(digest) = pgo_digest {
+                hasher.update(digest);
+            } else if let Ok(bytes) = fs::read(path) {
                 hasher.update(&bytes);
             }
             hasher.update(b"\0");
@@ -869,24 +1085,7 @@ fn compute_cache_key(ll_text: &str, opts: &CompileOptions) -> String {
         if c == "native" {
             // Mix host CPU identity so shared cache directories never mix `--cpu=native` objects across machines.
             hasher.update(b":");
-            hasher.update(std::env::consts::ARCH.as_bytes());
-            if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
-                if let Some(flags_line) = cpuinfo
-                    .lines()
-                    .find(|l| l.starts_with("flags") || l.starts_with("Features"))
-                {
-                    hasher.update(flags_line.as_bytes());
-                }
-            } else if cfg!(target_os = "macos") {
-                if let Ok(out) = Command::new("sysctl")
-                    .args(["-n", "machdep.cpu.brand_string"])
-                    .output()
-                {
-                    if out.status.success() {
-                        hasher.update(&out.stdout);
-                    }
-                }
-            }
+            hasher.update(host_native_cpu_fingerprint());
         }
     }
     hasher.update(b"\0");

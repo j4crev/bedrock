@@ -194,9 +194,12 @@ pub fn lower_soa_module(module: &mut Module) {
         }
     }
 
-    // Map each live (SoaId, field) -> (header_slot_index, disjoint_alias_region_id).
+    // Map each live (SoaId, field) -> (header_slot_index, disjoint_alias_region_id), and assign
+    // each schema's header pointer table its own disjoint alias_region so column writes cannot
+    // alias header pointer loads in cross-function loops.
     let mut live_lists: HashMap<SoaId, Vec<u32>> = HashMap::new();
     let mut col_meta: HashMap<(SoaId, u32), (usize, Option<u32>)> = HashMap::new();
+    let mut hdr_regions: HashMap<SoaId, Option<u32>> = HashMap::new();
     let mut used_regions = existing_regions(module);
     let mut region_cursor = SOA_REGION_BASE;
 
@@ -206,6 +209,10 @@ pub fn lower_soa_module(module: &mut Module) {
             .get(&sid)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
+        if !list.is_empty() {
+            let hdr_rid = alloc_fresh_region(&mut used_regions, &mut region_cursor);
+            hdr_regions.insert(sid, hdr_rid);
+        }
         for (slot, &field_idx) in list.iter().enumerate() {
             let rid = alloc_fresh_region(&mut used_regions, &mut region_cursor);
             col_meta.insert((sid, field_idx), (slot, rid));
@@ -272,7 +279,8 @@ pub fn lower_soa_module(module: &mut Module) {
         None
     };
 
-    let schemas = module.soas.clone();
+    // Take ownership of SoA schemas directly instead of cloning and later clearing.
+    let schemas = std::mem::take(&mut module.soas);
 
     // Step 3: Rewrite each function's SoA instructions into flat columnar pointer ops.
     for func in &mut module.functions {
@@ -635,7 +643,11 @@ pub fn lower_soa_module(module: &mut Module) {
                                 ty: Type::Ptr,
                                 addr: hdr_slot,
                                 val: col_ptr,
-                                attrs: MemAttrs::new().with_align(8),
+                                attrs: MemAttrs {
+                                    alias_region: hdr_regions.get(&schema).copied().flatten(),
+                                    align: Some(8),
+                                    ..MemAttrs::new()
+                                },
                             });
 
                             local_cols.insert((dst, field_idx), col_ptr);
@@ -804,8 +816,16 @@ pub fn lower_soa_module(module: &mut Module) {
                         let fty = schemas[schema.0 as usize].fields[field as usize].ty;
                         let elem_sz = fty.byte_size().unwrap() as i64;
 
-                        let col_ptr =
-                            resolve_col_ptr(func, &local_cols, table, field, slot, &mut new_insts);
+                        let hdr_rid = hdr_regions.get(&schema).copied().flatten();
+                        let col_ptr = resolve_col_ptr(
+                            func,
+                            &local_cols,
+                            table,
+                            field,
+                            slot,
+                            hdr_rid,
+                            &mut new_insts,
+                        );
                         let addr = emit_elem_addr(func, col_ptr, index, elem_sz, &mut new_insts);
                         new_insts.push(Inst::Store {
                             ty: fty,
@@ -831,8 +851,16 @@ pub fn lower_soa_module(module: &mut Module) {
                         let fty = schemas[schema.0 as usize].fields[field as usize].ty;
                         let elem_sz = fty.byte_size().unwrap() as i64;
 
-                        let col_ptr =
-                            resolve_col_ptr(func, &local_cols, table, field, slot, &mut new_insts);
+                        let hdr_rid = hdr_regions.get(&schema).copied().flatten();
+                        let col_ptr = resolve_col_ptr(
+                            func,
+                            &local_cols,
+                            table,
+                            field,
+                            slot,
+                            hdr_rid,
+                            &mut new_insts,
+                        );
                         let addr = emit_elem_addr(func, col_ptr, index, elem_sz, &mut new_insts);
                         new_insts.push(Inst::Load {
                             dst,
@@ -858,14 +886,23 @@ pub fn lower_soa_module(module: &mut Module) {
                         let fty = schemas[schema.0 as usize].fields[field as usize].ty;
                         let elem = StreamElem::from_type(fty)
                             .expect("verified StreamSoa field must be streamable");
-                        let col_ptr =
-                            resolve_col_ptr(func, &local_cols, table, field, slot, &mut new_insts);
+                        let hdr_rid = hdr_regions.get(&schema).copied().flatten();
+                        let col_ptr = resolve_col_ptr(
+                            func,
+                            &local_cols,
+                            table,
+                            field,
+                            slot,
+                            hdr_rid,
+                            &mut new_insts,
+                        );
                         new_insts.push(Inst::StreamSlice {
                             dst,
                             elem,
                             base: col_ptr,
                             len,
                             alias_region: region_id,
+                            align: Some(64),
                         });
                     }
                     mut other => {
@@ -932,8 +969,7 @@ pub fn lower_soa_module(module: &mut Module) {
         }
     }
 
-    // All SoA schemas have been lowered away into flat Low IR.
-    module.soas.clear();
+    // All SoA schemas were taken via `std::mem::take` and lowered into flat Low IR.
 }
 
 fn resolve_col_ptr(
@@ -942,6 +978,7 @@ fn resolve_col_ptr(
     table: ValueId,
     field: u32,
     slot: usize,
+    hdr_region: Option<u32>,
     out: &mut Vec<Inst>,
 ) -> ValueId {
     if let Some(&ptr) = local_cols.get(&(table, field)) {
@@ -965,7 +1002,11 @@ fn resolve_col_ptr(
         dst: col_ptr,
         ty: Type::Ptr,
         addr: hdr_slot,
-        attrs: MemAttrs::new().with_align(8),
+        attrs: MemAttrs {
+            alias_region: hdr_region,
+            align: Some(8),
+            ..MemAttrs::new()
+        },
     });
     col_ptr
 }

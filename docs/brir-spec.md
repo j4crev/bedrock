@@ -217,7 +217,7 @@ Orderings: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`. Atomics operat
 | `soa_free %t[, %free_fn]` | Free SoA table (optional `(ptr) -> void` deallocator fn ptr; libc `free` fallback if omitted/null) |
 | `%v = soa_load @Schema.field %t, %idx` | Load column element |
 | `soa_store @Schema.field %t, %idx, %val` | Store column element |
-| `%s = stream_slice <T> %base, %len [region=N]` | Lazy stream over contiguous slice (optional `[region=N]` alias scope) |
+| `%s = stream_slice <T> %base, %len [region=N, align=A]` | Lazy stream over contiguous slice (optional `[region=N, align=A]` alias scope / base alignment) |
 | `%s = stream_soa @Schema.field %t, %len` | Lazy stream over SoA column |
 | `%s = stream_range %start, %end` | Lazy `u64` range stream `[start, end)` |
 | `%s2 = stream_map %s, @fn[(%env...)]` | Fused map stage calling `@fn(%elem, %env...) -> Out` |
