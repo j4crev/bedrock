@@ -4,6 +4,9 @@ pub struct LlvmEmitOptions {
     pub module_name: str = "bedrock_module"
     pub target_triple: Option<str> = .None
     pub debug_info: bool = false
+    pub x86_bf16_dot: bool = false
+    pub x86_bf16_dot_vl: bool = false
+    pub arm_bf16_dot: bool = false
 }
 
 priv struct IncomingEdge {
@@ -31,6 +34,9 @@ priv struct LlvmEmitter {
     empty_md_id: u64
     // DWARF state
     debug_info: bool
+    x86_bf16_dot: bool
+    x86_bf16_dot_vl: bool
+    arm_bf16_dot: bool
     cu_id: u64
     default_file_id: u64
     file_ids: Map<str, u64>
@@ -302,6 +308,9 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         trap_weights_id: .None,
         empty_md_id: 0,
         debug_info: opts.debug_info,
+        x86_bf16_dot: opts.x86_bf16_dot,
+        x86_bf16_dot_vl: opts.x86_bf16_dot_vl,
+        arm_bf16_dot: opts.arm_bf16_dot,
         cu_id: 0,
         default_file_id: 0,
         file_ids: Map.new(),
@@ -672,6 +681,75 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         let fmf_sp = if fmf_s.is_empty() { "" } else { " $fmf_s" }
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call$fmf_sp $lty @$iname($lty ")
                         push_val_op(mut body, inline_vals, a); body.push_str(", $lty "); push_val_op(mut body, inline_vals, b); body.push_str(", $lty "); push_val_op(mut body, inline_vals, c); body.push_str(")$dbg_sfx\n")
+                    }
+                    .Bf16Dot { dst, acc, a, b } => {
+                        let ty = f.value_types[dst.id.to_u64()]
+                        let (nf, byt_lt, bf_lt, f32_lt) = match ty {
+                            .V16F32 => (16u64, "<64 x i8>", "<32 x bfloat>", "<16 x float>")
+                            .V8F32 => (8u64, "<32 x i8>", "<16 x bfloat>", "<8 x float>")
+                            _ => (4u64, "<16 x i8>", "<8 x bfloat>", "<4 x float>")
+                        }
+                        if e.x86_bf16_dot && (ty is .V16F32) {
+                            let ab = e.fresh_tmp(); let bb = e.fresh_tmp()
+                            body.push_str("  $ab = bitcast $byt_lt "); push_val_op(mut body, inline_vals, a); body.push_str(" to $bf_lt\n")
+                            body.push_str("  $bb = bitcast $byt_lt "); push_val_op(mut body, inline_vals, b); body.push_str(" to $bf_lt\n")
+                            e.ensure_intrinsic("llvm.x86.avx512bf16.dpbf16ps.512", "declare <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>, <32 x bfloat>, <32 x bfloat>)")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float> ")
+                            push_val_op(mut body, inline_vals, acc); body.push_str(", <32 x bfloat> $ab, <32 x bfloat> $bb)$dbg_sfx\n")
+                        } else if e.x86_bf16_dot && e.x86_bf16_dot_vl && (ty is .V8F32) {
+                            let ab = e.fresh_tmp(); let bb = e.fresh_tmp()
+                            body.push_str("  $ab = bitcast $byt_lt "); push_val_op(mut body, inline_vals, a); body.push_str(" to $bf_lt\n")
+                            body.push_str("  $bb = bitcast $byt_lt "); push_val_op(mut body, inline_vals, b); body.push_str(" to $bf_lt\n")
+                            e.ensure_intrinsic("llvm.x86.avx512bf16.dpbf16ps.256", "declare <8 x float> @llvm.x86.avx512bf16.dpbf16ps.256(<8 x float>, <16 x bfloat>, <16 x bfloat>)")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call <8 x float> @llvm.x86.avx512bf16.dpbf16ps.256(<8 x float> ")
+                            push_val_op(mut body, inline_vals, acc); body.push_str(", <16 x bfloat> $ab, <16 x bfloat> $bb)$dbg_sfx\n")
+                        } else if e.x86_bf16_dot && e.x86_bf16_dot_vl && (ty is .V4F32) {
+                            let ab = e.fresh_tmp(); let bb = e.fresh_tmp()
+                            body.push_str("  $ab = bitcast $byt_lt "); push_val_op(mut body, inline_vals, a); body.push_str(" to $bf_lt\n")
+                            body.push_str("  $bb = bitcast $byt_lt "); push_val_op(mut body, inline_vals, b); body.push_str(" to $bf_lt\n")
+                            e.ensure_intrinsic("llvm.x86.avx512bf16.dpbf16ps.128", "declare <4 x float> @llvm.x86.avx512bf16.dpbf16ps.128(<4 x float>, <8 x bfloat>, <8 x bfloat>)")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call <4 x float> @llvm.x86.avx512bf16.dpbf16ps.128(<4 x float> ")
+                            push_val_op(mut body, inline_vals, acc); body.push_str(", <8 x bfloat> $ab, <8 x bfloat> $bb)$dbg_sfx\n")
+                        } else if e.arm_bf16_dot && (ty is .V4F32) {
+                            let ab = e.fresh_tmp(); let bb = e.fresh_tmp()
+                            body.push_str("  $ab = bitcast $byt_lt "); push_val_op(mut body, inline_vals, a); body.push_str(" to $bf_lt\n")
+                            body.push_str("  $bb = bitcast $byt_lt "); push_val_op(mut body, inline_vals, b); body.push_str(" to $bf_lt\n")
+                            e.ensure_intrinsic("llvm.aarch64.neon.bfdot.v4f32.v8bf16", "declare <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>, <8 x bfloat>, <8 x bfloat>)")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float> ")
+                            push_val_op(mut body, inline_vals, acc); body.push_str(", <8 x bfloat> $ab, <8 x bfloat> $bb)$dbg_sfx\n")
+                        } else {
+                            let i32_lt = "<$nf x i32>"
+                            let sh16_v = match ty {
+                                .V16F32 => "<i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>"
+                                .V8F32 => "<i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>"
+                                _ => "<i32 16, i32 16, i32 16, i32 16>"
+                            }
+                            let hi_v = match ty {
+                                .V16F32 => "<i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536>"
+                                .V8F32 => "<i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536, i32 -65536>"
+                                _ => "<i32 -65536, i32 -65536, i32 -65536, i32 -65536>"
+                            }
+                            let aw = e.fresh_tmp(); let bw = e.fresh_tmp()
+                            let a_ev_i = e.fresh_tmp(); let a_od_i = e.fresh_tmp()
+                            let b_ev_i = e.fresh_tmp(); let b_od_i = e.fresh_tmp()
+                            let fa_ev = e.fresh_tmp(); let fa_od = e.fresh_tmp()
+                            let fb_ev = e.fresh_tmp(); let fb_od = e.fresh_tmp()
+                            let m0 = e.fresh_tmp(); let p0 = e.fresh_tmp(); let m1 = e.fresh_tmp()
+                            body.push_str("  $aw = bitcast $byt_lt "); push_val_op(mut body, inline_vals, a); body.push_str(" to $i32_lt\n")
+                            body.push_str("  $bw = bitcast $byt_lt "); push_val_op(mut body, inline_vals, b); body.push_str(" to $i32_lt\n")
+                            body.push_str("  $a_ev_i = shl $i32_lt $aw, $sh16_v\n")
+                            body.push_str("  $a_od_i = and $i32_lt $aw, $hi_v\n")
+                            body.push_str("  $b_ev_i = shl $i32_lt $bw, $sh16_v\n")
+                            body.push_str("  $b_od_i = and $i32_lt $bw, $hi_v\n")
+                            body.push_str("  $fa_ev = bitcast $i32_lt $a_ev_i to $f32_lt\n")
+                            body.push_str("  $fa_od = bitcast $i32_lt $a_od_i to $f32_lt\n")
+                            body.push_str("  $fb_ev = bitcast $i32_lt $b_ev_i to $f32_lt\n")
+                            body.push_str("  $fb_od = bitcast $i32_lt $b_od_i to $f32_lt\n")
+                            body.push_str("  $m0 = fmul contract $f32_lt $fa_ev, $fb_ev\n")
+                            body.push_str("  $p0 = fadd contract $f32_lt "); push_val_op(mut body, inline_vals, acc); body.push_str(", $m0\n")
+                            body.push_str("  $m1 = fmul contract $f32_lt $fa_od, $fb_od\n")
+                            body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = fadd contract $f32_lt $p0, $m1$dbg_sfx\n")
+                        }
                     }
                     .VReduceAdd { dst, val, fmf } => {
                         let vty = f.value_types[val.id.to_u64()]

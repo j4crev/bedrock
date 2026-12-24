@@ -507,6 +507,21 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
                         let dt = check_val_type(f, dst, mut errs, ctx)
                         if !lt.is_float_or_float_vec() || lt != rt || lt != dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: float bin type error") }
                     }
+                    .Bf16Dot { dst, acc, a, b } => {
+                        let acct = check_val_type(f, acc, mut errs, ctx)
+                        let at = check_val_type(f, a, mut errs, ctx)
+                        let bt = check_val_type(f, b, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        let ok = match acct {
+                            .V16F32 => (at is .V64U8) && (bt is .V64U8)
+                            .V8F32 => (at is .V32U8) && (bt is .V32U8)
+                            .V4F32 => (at is .V16U8) && (bt is .V16U8)
+                            _ => false
+                        }
+                        if !ok || dt != acct {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: bf16_dot requires (v16f32,v64u8,v64u8), (v8f32,v32u8,v32u8), or (v4f32,v16u8,v16u8)")
+                        }
+                    }
                     .Icmp { dst, lhs, rhs, .. } => {
                         let lt = check_val_type(f, lhs, mut errs, ctx)
                         let rt = check_val_type(f, rhs, mut errs, ctx)

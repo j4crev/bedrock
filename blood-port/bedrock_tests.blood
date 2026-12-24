@@ -333,3 +333,61 @@ test "loop-invariant 32-bit div/rem strength reduction optimizes and runs accura
         assert out.status is std.sys.Exit.Code { code: 0 }
     }
 }
+
+test "bf16_dot parses, verifies, emits portable and native LLVM, and computes exact dot product" {
+    provide { std.sys.Host } {
+        let src = """
+        export fn @main() -> i32 {
+          entry:
+            %a_buf = stack_alloc 64, align 64
+            %b_buf = stack_alloc 64, align 64
+            %z = iconst u64 0
+            %one = iconst u64 1
+            %two = iconst u64 2
+            %c32 = iconst u64 32
+            %bf_a = iconst u16 16320
+            %bf_b = iconst u16 16384
+            br fill(%z)
+          fill(%i: u64):
+            %ok = icmp ult %i, %c32
+            br_if %ok, fill_body(), test_dot()
+          fill_body:
+            %off = mul nuw %i, %two
+            %pa = ptr_add inbounds %a_buf, %off
+            %pb = ptr_add inbounds %b_buf, %off
+            store u16 %pa, %bf_a [align=2]
+            store u16 %pb, %bf_b [align=2]
+            %ni = add nuw %i, %one
+            br fill(%ni)
+          test_dot:
+            %f1 = fconst f32 1.0
+            %acc = vsplat v16f32 %f1
+            %a = load v64u8 %a_buf [align=64]
+            %b = load v64u8 %b_buf [align=64]
+            %d = bf16_dot %acc, %a, %b
+            %s = vreduce_add %d
+            %exp = fconst f32 112.0
+            %is_eq = fcmp eq %s, %exp
+            %z32 = iconst i32 0
+            %o32 = iconst i32 1
+            %rc = select %is_eq, %z32, %o32
+            ret %rc
+        }
+        """
+        let m = parse_module(src)?
+        verify_module(m)?
+        assert format_module(m).contains("bf16_dot ")
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-bf16dot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exe_port = std.path.join(tmp.path(), "bf16_port")
+        build_native(src, exe_port, BuildOptions { module_name: "bf16_port", optimize: true })?
+        let out_p = std.sys.Process.run_status(std.sys.command(exe_port))?
+        assert out_p.status is std.sys.Exit.Code { code: 0 }
+
+        let exe_nat = std.path.join(tmp.path(), "bf16_nat")
+        build_native(src, exe_nat, BuildOptions { module_name: "bf16_nat", optimize: true, cpu: .Some("native") })?
+        let out_n = std.sys.Process.run_status(std.sys.command(exe_nat))?
+        assert out_n.status is std.sys.Exit.Code { code: 0 }
+    }
+}

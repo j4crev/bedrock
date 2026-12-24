@@ -23,6 +23,7 @@ priv fn remap_inst(vmap: Map<ValueId, ValueId>, inst: Inst) -> Inst {
         .FloatUnary { dst, op, val, fmf } => .FloatUnary { dst: remap_val(vmap, dst), op, val: remap_val(vmap, val), fmf }
         .FloatBin { dst, op, lhs, rhs, fmf } => .FloatBin { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), fmf }
         .Fma { dst, a, b, c, fmf } => .Fma { dst: remap_val(vmap, dst), a: remap_val(vmap, a), b: remap_val(vmap, b), c: remap_val(vmap, c), fmf }
+        .Bf16Dot { dst, acc, a, b } => .Bf16Dot { dst: remap_val(vmap, dst), acc: remap_val(vmap, acc), a: remap_val(vmap, a), b: remap_val(vmap, b) }
         .VReduceAdd { dst, val, fmf } => .VReduceAdd { dst: remap_val(vmap, dst), val: remap_val(vmap, val), fmf }
         .HalfConvert { dst, op, val } => .HalfConvert { dst: remap_val(vmap, dst), op, val: remap_val(vmap, val) }
         .Icmp { dst, op, lhs, rhs } => .Icmp { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs) }

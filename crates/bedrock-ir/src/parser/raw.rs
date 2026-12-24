@@ -130,6 +130,14 @@ pub(super) enum RawInst {
         line: usize,
         col: usize,
     },
+    Bf16Dot {
+        dst: String,
+        acc: String,
+        a: String,
+        b: String,
+        line: usize,
+        col: usize,
+    },
     VReduceAdd {
         dst: String,
         val: String,
@@ -641,6 +649,7 @@ impl RawInst {
             | RawInst::FloatUnary { dst, .. }
             | RawInst::FloatBin { dst, .. }
             | RawInst::Fma { dst, .. }
+            | RawInst::Bf16Dot { dst, .. }
             | RawInst::VReduceAdd { dst, .. }
             | RawInst::HalfConvert { dst, .. }
             | RawInst::Icmp { dst, .. }

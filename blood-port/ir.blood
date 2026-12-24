@@ -837,6 +837,7 @@ pub enum Inst {
     FloatUnary { dst: ValueId, op: FloatUnaryOp, val: ValueId, fmf: FastMathFlags }
     FloatBin { dst: ValueId, op: FloatBinOp, lhs: ValueId, rhs: ValueId, fmf: FastMathFlags }
     Fma { dst: ValueId, a: ValueId, b: ValueId, c: ValueId, fmf: FastMathFlags }
+    Bf16Dot { dst: ValueId, acc: ValueId, a: ValueId, b: ValueId }
     VReduceAdd { dst: ValueId, val: ValueId, fmf: FastMathFlags }
     HalfConvert { dst: ValueId, op: HalfConvertOp, val: ValueId }
     Icmp { dst: ValueId, op: IcmpOp, lhs: ValueId, rhs: ValueId }
@@ -1027,7 +1028,7 @@ pub fn inst_results(inst: Inst) -> Vec<ValueId> {
     match inst {
         .IConst { dst, .. } | .FConst { dst, .. } | .IntBin { dst, .. }
         | .FloatUnary { dst, .. } | .FloatBin { dst, .. } | .Fma { dst, .. }
-        | .VReduceAdd { dst, .. } | .HalfConvert { dst, .. } | .Icmp { dst, .. }
+        | .Bf16Dot { dst, .. } | .VReduceAdd { dst, .. } | .HalfConvert { dst, .. } | .Icmp { dst, .. }
         | .Fcmp { dst, .. } | .Select { dst, .. } | .IntCast { dst, .. }
         | .IntToFloat { dst, .. } | .FloatToInt { dst, .. } | .FpExt { dst, .. }
         | .FpTrunc { dst, .. } | .Bitcast { dst, .. } | .PtrToInt { dst, .. }
@@ -1061,6 +1062,7 @@ pub fn inst_uses(inst: Inst) -> Vec<ValueId> {
         .FloatUnary { val, .. } | .VReduceAdd { val, .. } | .HalfConvert { val, .. }
         | .VSplat { val, .. } | .VBitmask { val, .. } => [val]
         .Fma { a, b, c, .. } => [a, b, c]
+        .Bf16Dot { acc, a, b, .. } => [acc, a, b]
         .Select { cond, on_true, on_false, .. } => [cond, on_true, on_false]
         .IntCast { src, .. } | .IntToFloat { src, .. } | .FloatToInt { src, .. }
         | .FpExt { src, .. } | .FpTrunc { src, .. } | .Bitcast { src, .. }

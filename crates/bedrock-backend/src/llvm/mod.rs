@@ -264,6 +264,93 @@ pub fn find_llvm_profdata() -> Option<String> {
         .clone()
 }
 
+static CACHED_HOST_BF16_CAPS: OnceLock<(bool, bool)> = OnceLock::new();
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Bf16DotMode {
+    Portable,
+    X86Avx512Bf16 { has_vl: bool },
+    AArch64Bf16,
+}
+
+fn host_x86_bf16_caps() -> (bool, bool) {
+    *CACHED_HOST_BF16_CAPS.get_or_init(|| {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            if let Ok(info) = fs::read_to_string("/proc/cpuinfo") {
+                if let Some(line) = info.lines().find(|l| l.starts_with("flags")) {
+                    let mut has_bf16 = false;
+                    let mut has_vl = false;
+                    for tok in line.split_whitespace() {
+                        if tok == "avx512_bf16" {
+                            has_bf16 = true;
+                        } else if tok == "avx512vl" {
+                            has_vl = true;
+                        }
+                    }
+                    return (has_bf16, has_vl);
+                }
+            }
+        }
+        (false, false)
+    })
+}
+
+fn resolve_bf16_dot_mode(target: &crate::TargetSpec) -> Bf16DotMode {
+    if target.is_x86() {
+        let mut explicit_bf16: Option<bool> = None;
+        let mut explicit_vl: Option<bool> = None;
+        for feat in &target.features {
+            match feat.as_str() {
+                "avx512bf16" | "+avx512bf16" => explicit_bf16 = Some(true),
+                "-avx512bf16" => explicit_bf16 = Some(false),
+                "avx512vl" | "+avx512vl" => explicit_vl = Some(true),
+                "-avx512vl" => explicit_vl = Some(false),
+                _ => {}
+            }
+        }
+        if explicit_bf16 == Some(false) {
+            return Bf16DotMode::Portable;
+        }
+        let is_native = target.cpu.as_deref() == Some("native")
+            && target
+                .triple
+                .as_deref()
+                .is_none_or(|t| t.starts_with("x86_64") || t.starts_with("amd64"));
+        let (host_bf16, host_vl) = if is_native {
+            host_x86_bf16_caps()
+        } else {
+            (false, false)
+        };
+        if explicit_bf16 == Some(true) || host_bf16 {
+            let has_vl = explicit_vl.unwrap_or(host_vl);
+            return Bf16DotMode::X86Avx512Bf16 { has_vl };
+        }
+        Bf16DotMode::Portable
+    } else {
+        let is_aarch64 = match target.triple.as_deref() {
+            Some(t) => t.starts_with("aarch64") || t.starts_with("arm64"),
+            None => cfg!(target_arch = "aarch64"),
+        };
+        if !is_aarch64 {
+            return Bf16DotMode::Portable;
+        }
+        let mut explicit_bf16: Option<bool> = None;
+        for feat in &target.features {
+            match feat.as_str() {
+                "bf16" | "+bf16" => explicit_bf16 = Some(true),
+                "-bf16" => explicit_bf16 = Some(false),
+                _ => {}
+            }
+        }
+        if explicit_bf16 == Some(true) {
+            Bf16DotMode::AArch64Bf16
+        } else {
+            Bf16DotMode::Portable
+        }
+    }
+}
+
 /// Returns the first line of `<clang> --version` for cache keying and LLVM version detection.
 pub fn clang_version_string() -> Option<String> {
     let clang = find_clang()?;
@@ -440,6 +527,7 @@ pub fn emit_llvm_ir_with_options(
             intern_trap_raw(&formatted, false);
         }
     };
+    let bf16_dot_mode = resolve_bf16_dot_mode(&opts.target);
     let mut func_regions: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); module.functions.len()];
 
     for (fi, func) in module.functions.iter().enumerate() {
@@ -533,6 +621,39 @@ pub fn emit_llvm_ir_with_options(
                         let sfx = ll_float_intrinsic_suffix(ty);
                         intrinsics
                             .insert(format!("declare {lt} @llvm.fma.{sfx}({lt}, {lt}, {lt})"));
+                    }
+                    Inst::Bf16Dot { acc, .. } => {
+                        let ty = func.value_type(*acc).unwrap();
+                        match (bf16_dot_mode, ty) {
+                            (Bf16DotMode::X86Avx512Bf16 { .. }, Type::V16F32) => {
+                                intrinsics.insert(
+                                    "declare <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>, <32 x bfloat>, <32 x bfloat>)"
+                                        .to_string(),
+                                );
+                            }
+                            (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V8F32) => {
+                                intrinsics.insert(
+                                    "declare <8 x float> @llvm.x86.avx512bf16.dpbf16ps.256(<8 x float>, <16 x bfloat>, <16 x bfloat>)"
+                                        .to_string(),
+                                );
+                            }
+                            (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V4F32) => {
+                                intrinsics.insert(
+                                    "declare <4 x float> @llvm.x86.avx512bf16.dpbf16ps.128(<4 x float>, <8 x bfloat>, <8 x bfloat>)"
+                                        .to_string(),
+                                );
+                            }
+                            (Bf16DotMode::AArch64Bf16, Type::V4F32) => {
+                                intrinsics.insert(
+                                    "declare <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>, <8 x bfloat>, <8 x bfloat>)"
+                                        .to_string(),
+                                );
+                            }
+                            _ => {
+                                // Portable fallback uses pure inline `fpext` + `fmul` + `fadd`
+                                // (no `@llvm.fma` libcall overhead on non-FMA generic x86-64).
+                            }
+                        }
                     }
                     Inst::VReduceAdd { val, .. } => {
                         let ty = func.value_type(*val).unwrap();
@@ -1186,6 +1307,7 @@ pub fn emit_llvm_ir_with_options(
             trap_prof_md,
             use_dbg_records,
             has_target_attr_group,
+            bf16_dot_mode,
             dwarf.as_mut(),
             &mut out,
         )?;

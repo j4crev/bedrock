@@ -269,6 +269,41 @@ priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64
 
 /// Compiles one or more `(module_name, brir_source)` modules with cross-module verification,
 /// optional content-hashed incremental `.o` caching, LTO/PGO/linker flags, and parallel `clang`.
+priv fn resolve_bf16_dot_caps(opts: BuildOptions, host_is_arm64: bool) -> (bool, bool, bool) needs { std.sys.Fs } {
+    let is_arm64 = if opts.target_triple is .Some(tr) {
+        tr.contains("aarch64") || tr.contains("arm64")
+    } else {
+        host_is_arm64
+    }
+    if is_arm64 {
+        let arm_bf16 = false
+        for feat in opts.features {
+            if feat == "bf16" || feat == "+bf16" { arm_bf16 = true }
+            else if feat == "-bf16" { arm_bf16 = false }
+        }
+        return (false, false, arm_bf16)
+    }
+    let exp_bf16: Option<bool> = .None
+    let exp_vl: Option<bool> = .None
+    for feat in opts.features {
+        if feat == "avx512bf16" || feat == "+avx512bf16" { exp_bf16 = .Some(true) }
+        else if feat == "-avx512bf16" { exp_bf16 = .Some(false) }
+        else if feat == "avx512vl" || feat == "+avx512vl" { exp_vl = .Some(true) }
+        else if feat == "-avx512vl" { exp_vl = .Some(false) }
+    }
+    if exp_bf16 is .Some(false) { return (false, false, false) }
+    let host_bf16 = false
+    let host_vl = false
+    if (opts.cpu is .Some(cv)) && cv == "native" && std.os.linux() {
+        let info = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "none" }
+        if info.contains("avx512_bf16") { host_bf16 = true }
+        if info.contains("avx512vl") { host_vl = true }
+    }
+    let use_bf16 = if exp_bf16 is .Some(v) { v } else { host_bf16 }
+    let use_vl = if exp_vl is .Some(v) { v } else { host_vl }
+    (use_bf16, use_vl, false)
+}
+
 pub fn build_modules_native(
     inputs: Vec<(str, str)>,
     output_path: str,
@@ -291,7 +326,11 @@ pub fn build_modules_native(
         if !lerrs.is_empty() { fail lerrs[0].clone() }
     }
 
+    let clang = find_clang()?
+    let (clang_ver, host_is_arm64) = probe_clang_info(clang)
+
     // 2. Optimize/lower and emit `.ll` for each module.
+    let (x86_bf16_dot, x86_bf16_dot_vl, arm_bf16_dot) = resolve_bf16_dot_caps(opts, host_is_arm64)
     let ll_texts: Vec<(str, str)> = []
     for i in 0..parsed_mods.len() {
         let (mname, _) = inputs[i]
@@ -302,12 +341,13 @@ pub fn build_modules_native(
             module_name: mname.clone(),
             target_triple: opts.target_triple.clone(),
             debug_info: opts.debug_info,
+            x86_bf16_dot,
+            x86_bf16_dot_vl,
+            arm_bf16_dot,
         })
         ll_texts.push((mname.clone(), ll))
     }
 
-    let clang = find_clang()?
-    let (clang_ver, host_is_arm64) = probe_clang_info(clang)
     let tmp = try { std.r#test.TempDir.with_prefix("bedrock-blood")? } catch {
         std.sys.IoError { .. } => fail DriverError { code: "E_IO", message: "failed to create temp directory" }
     }

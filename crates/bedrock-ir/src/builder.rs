@@ -722,6 +722,23 @@ impl FnBuilder {
         dst
     }
 
+    pub fn bf16_dot(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        acc: ValueId,
+        a: ValueId,
+        b: ValueId,
+    ) -> ValueId {
+        let f = mb.func_mut(self.func_id);
+        let ty = f.value_type(acc).expect("acc value must exist");
+        let dst = f.alloc_value(ty, None);
+        f.blocks[block.0 as usize]
+            .insts
+            .push(Inst::Bf16Dot { dst, acc, a, b });
+        dst
+    }
+
     pub fn vreduce_add(
         &self,
         mb: &mut ModuleBuilder,
@@ -2587,6 +2604,13 @@ impl<'m> IrBuilder<'m> {
     ) -> ValueId {
         let bb = self.bb();
         let v = self.fb.float_bin_fmf(self.mb, bb, op, lhs, rhs, fmf);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    pub fn bf16_dot(&mut self, acc: ValueId, a: ValueId, b: ValueId) -> ValueId {
+        let bb = self.bb();
+        let v = self.fb.bf16_dot(self.mb, bb, acc, a, b);
         self.attach_last_loc(bb);
         v
     }

@@ -176,8 +176,10 @@ def main():
 
         # Benchmark 5: CSV Column Aggregation
         b_csv = tmp / "br_csv_llvm"
+        b_csv_simd = tmp / "br_csv_simd_llvm"
         c_csv = tmp / "c_csv_sum"
         run_cmd([str(bedrock), "build", "--cpu=native", str(BENCH / "bedrock_csv_sum.brir"), "-o", str(b_csv)])
+        run_cmd([str(bedrock), "build", "--cpu=native", str(BENCH / "bedrock_csv_sum_simd.brir"), "-o", str(b_csv_simd)])
         run_cmd([clang, "-O3", cpu_flag, str(BENCH / "c_csv_sum.c"), "-o", str(c_csv)])
 
         csv_file = tmp / "bench_2.5m.csv"
@@ -197,7 +199,8 @@ def main():
         csv_cases = [("C mmap CSV scanner (clang -O3 native)", [str(c_csv), str(csv_file)], None)]
         if shutil.which("awk"):
             csv_cases.append(("System awk -F, (LC_ALL=C)", ["awk", "-F,", "$3>=21{s+=$4}END{printf \"%.0f\\n\",s}", str(csv_file)], c_env))
-        csv_cases.append(("Bedrock CSV sum (LLVM -O3 native)", [str(b_csv), str(csv_file)], None))
+        csv_cases.append(("Bedrock scalar CSV sum (LLVM -O3 native)", [str(b_csv), str(csv_file)], None))
+        csv_cases.append(("Bedrock 64B SIMD bitmask CSV (LLVM -O3 native)", [str(b_csv_simd), str(csv_file)], None))
 
         expected_csv = None
         for label, cmd, env in csv_cases:
@@ -251,6 +254,27 @@ def main():
             else:
                 assert ans_int == expected_bf, f"bf16 MatVec sum mismatch for {label}: {ans_int} != {expected_bf}"
             gflops = (2.0 * 16384 * 1024 * 20 / 1e9) / best_s
+            print(f"  {label:46s}: {best_s*1000:7.2f} ms  ({gflops:6.2f} GFLOP/s)  sum={ans_int}")
+
+        # Benchmark 8: Compute-Bound bf16 GEMM (`bf16_dot` hardware vdpbf16ps / bfdot)
+        b_gemm = tmp / "br_bf16_gemm"
+        c_gemm = tmp / "c_bf16_gemm"
+        run_cmd([str(bedrock), "build", "--cpu=native", str(BENCH / "bedrock_bf16_gemm.brir"), "-o", str(b_gemm)])
+        run_cmd([clang, "-O3", "-ffast-math", cpu_flag, str(BENCH / "c_bf16_gemm.c"), "-o", str(c_gemm)])
+
+        print("\n=== Benchmark 8: bf16 GEMM (512x512x1024 x 10 iters, 5.37 GFLOPs; best of 5) ===")
+        expected_gemm = None
+        for label, cmd in [
+            ("C bf16 GEMM (clang -O3 -ffast-math native)", [str(c_gemm)]),
+            ("Bedrock bf16_dot GEMM (LLVM -O3 native)", [str(b_gemm)]),
+        ]:
+            best_s, out = time_runs(cmd, runs=5)
+            ans_int = int(out.strip())
+            if expected_gemm is None:
+                expected_gemm = ans_int
+            else:
+                assert ans_int == expected_gemm, f"bf16 GEMM sum mismatch for {label}: {ans_int} != {expected_gemm}"
+            gflops = (2.0 * 512 * 512 * 1024 * 10 / 1e9) / best_s
             print(f"  {label:46s}: {best_s*1000:7.2f} ms  ({gflops:6.2f} GFLOP/s)  sum={ans_int}")
 
     finally:

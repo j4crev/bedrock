@@ -1340,6 +1340,18 @@ pub enum Inst {
         c: ValueId,
         fmf: FastMathFlags,
     },
+    /// `%dst = bf16_dot %acc, %a, %b`
+    /// Pairwise bfloat16 dot-product accumulating into `f32` lanes:
+    /// `dst[i] = acc[i] + f32(a[2i]) * f32(b[2i]) + f32(a[2i+1]) * f32(b[2i+1])`.
+    /// Supports `(v16f32, v64u8, v64u8)`, `(v8f32, v32u8, v32u8)`, and `(v4f32, v16u8, v16u8)`.
+    /// Lowers to hardware `vdpbf16ps` (x86 AVX-512 BF16) or `bfdot` (ARMv8.6-BF16) when the
+    /// target enables it, and to a portable `bfloat` `fpext` + `fma` fallback everywhere else.
+    Bf16Dot {
+        dst: ValueId,
+        acc: ValueId,
+        a: ValueId,
+        b: ValueId,
+    },
     /// `%dst = vreduce_add [fmf...] %vec` (horizontal sum of SIMD vector)
     VReduceAdd {
         dst: ValueId,
@@ -1714,6 +1726,7 @@ impl Inst {
             | Inst::FloatUnary { dst, .. }
             | Inst::FloatBin { dst, .. }
             | Inst::Fma { dst, .. }
+            | Inst::Bf16Dot { dst, .. }
             | Inst::VReduceAdd { dst, .. }
             | Inst::HalfConvert { dst, .. }
             | Inst::Icmp { dst, .. }
@@ -1816,6 +1829,11 @@ impl Inst {
                 f(*a);
                 f(*b);
                 f(*c);
+            }
+            Inst::Bf16Dot { acc, a, b, .. } => {
+                f(*acc);
+                f(*a);
+                f(*b);
             }
             Inst::FloatUnary { val, .. }
             | Inst::VReduceAdd { val, .. }
@@ -2019,6 +2037,11 @@ impl Inst {
                 f(b);
                 f(c);
             }
+            Inst::Bf16Dot { acc, a, b, .. } => {
+                f(acc);
+                f(a);
+                f(b);
+            }
             Inst::FloatUnary { val, .. }
             | Inst::VReduceAdd { val, .. }
             | Inst::HalfConvert { val, .. } => f(val),
@@ -2195,6 +2218,7 @@ impl Inst {
             | Inst::FloatUnary { dst, .. }
             | Inst::FloatBin { dst, .. }
             | Inst::Fma { dst, .. }
+            | Inst::Bf16Dot { dst, .. }
             | Inst::VReduceAdd { dst, .. }
             | Inst::HalfConvert { dst, .. }
             | Inst::Icmp { dst, .. }

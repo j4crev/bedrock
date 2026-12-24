@@ -758,6 +758,17 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
+                Inst::Bf16Dot { dst, acc, a, b } => {
+                    writeln!(
+                        out,
+                        "{} = bf16_dot {}, {}, {}",
+                        val_name(&names, *dst),
+                        val_name(&names, *acc),
+                        val_name(&names, *a),
+                        val_name(&names, *b)
+                    )
+                    .unwrap();
+                }
                 Inst::VReduceAdd { dst, val, fmf } => {
                     write!(out, "{} = vreduce_add", val_name(&names, *dst)).unwrap();
                     format_fmf_suffix(*fmf, out);

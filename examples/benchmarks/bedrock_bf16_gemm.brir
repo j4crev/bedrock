@@ -1,0 +1,264 @@
+; Compute-Bound Half-Precision (`bf16`) GEMM Benchmark (`C = A @ B^T`, M=512, N=512, K=1024, 536.9M FLOPs)
+; Uses Bedrock's portable `bf16_dot` instruction (4-row × 2-col register-blocked `v16f32` accumulators):
+;   - Lowers to single-instruction hardware `vdpbf16ps` on x86 AVX-512 BF16 (Zen 4/5, Sapphire Rapids+)
+;   - Lowers to `bfdot` on ARMv8.6-BF16 (Graviton3/4, Apple M2+)
+;   - Lowers to portable `<2N x bfloat>` `fpext` + `fma` everywhere else (zero SIGILL risk)
+
+tbaa @root
+tbaa @bf16 : @root
+tbaa @f32 : @root
+
+extern fn @aligned_alloc(u64, u64) -> ptr
+extern fn @free(ptr) -> void
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64 noundef) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+; Compute C[M, N] = A[M, K] @ B[N, K]^T where A and B are bf16 (u16), M=512, N=512, K=1024.
+; 4-row × 2-col register blocking reuses every loaded B tile 4× and every A tile 2× with `bf16_dot`.
+fn @bf16_gemm(
+    %a: ptr noalias(readonly, nonnull),
+    %b: ptr noalias(readonly, nonnull),
+    %c: ptr noalias(nonnull),
+    %m: u64 noundef,
+    %n: u64 noundef,
+    %k: u64 noundef
+) -> void [argmem_readwrite, willreturn] {
+  entry:
+    %zero = iconst u64 0
+    %two = iconst u64 2
+    %four = iconst u64 4
+    %b64 = iconst u64 64
+    %row_bytes = mul nuw %k, %two
+    %row_bytes2 = add nuw %row_bytes, %row_bytes
+    %row_bytes3 = add nuw %row_bytes2, %row_bytes
+    %c_row_bytes = mul nuw %n, %four
+    %c_row_bytes2 = add nuw %c_row_bytes, %c_row_bytes
+    %c_row_bytes3 = add nuw %c_row_bytes2, %c_row_bytes
+    %fz = fconst f32 0.0
+    %vz = vsplat v16f32 %fz
+    br i_loop(%zero)
+
+  i_loop(%i: u64):
+    %ihas = icmp ult %i, %m
+    br_if %ihas, i_body(), done()
+
+  i_body:
+    %aoff0 = mul nuw %i, %row_bytes
+    %ap0 = ptr_add inbounds %a, %aoff0
+    %ap1 = ptr_add inbounds %ap0, %row_bytes
+    %ap2 = ptr_add inbounds %ap0, %row_bytes2
+    %ap3 = ptr_add inbounds %ap0, %row_bytes3
+    %coff0 = mul nuw %i, %c_row_bytes
+    %cp0 = ptr_add inbounds %c, %coff0
+    %cp1 = ptr_add inbounds %cp0, %c_row_bytes
+    %cp2 = ptr_add inbounds %cp0, %c_row_bytes2
+    %cp3 = ptr_add inbounds %cp0, %c_row_bytes3
+    br j_loop(%zero)
+
+  j_loop(%j: u64):
+    %jhas = icmp ult %j, %n
+    br_if %jhas, j_init(), i_next()
+
+  j_init:
+    %boff0 = mul nuw %j, %row_bytes
+    %bp0 = ptr_add inbounds %b, %boff0
+    %bp1 = ptr_add inbounds %bp0, %row_bytes
+    br k_loop(%zero, %vz, %vz, %vz, %vz, %vz, %vz, %vz, %vz)
+
+  k_loop(%koff: u64, %c00: v16f32, %c01: v16f32, %c10: v16f32, %c11: v16f32, %c20: v16f32, %c21: v16f32, %c30: v16f32, %c31: v16f32):
+    %khas = icmp ult %koff, %row_bytes
+    br_if %khas, k_body(), j_store()
+
+  k_body:
+    %pa0 = ptr_add inbounds %ap0, %koff
+    %pa1 = ptr_add inbounds %ap1, %koff
+    %pa2 = ptr_add inbounds %ap2, %koff
+    %pa3 = ptr_add inbounds %ap3, %koff
+    %pb0 = ptr_add inbounds %bp0, %koff
+    %pb1 = ptr_add inbounds %bp1, %koff
+
+    %va0 = load v64u8 %pa0 [region=1, readonly, align=64, tbaa=@bf16]
+    %va1 = load v64u8 %pa1 [region=1, readonly, align=64, tbaa=@bf16]
+    %va2 = load v64u8 %pa2 [region=1, readonly, align=64, tbaa=@bf16]
+    %va3 = load v64u8 %pa3 [region=1, readonly, align=64, tbaa=@bf16]
+    %vb0 = load v64u8 %pb0 [region=2, readonly, align=64, tbaa=@bf16]
+    %vb1 = load v64u8 %pb1 [region=2, readonly, align=64, tbaa=@bf16]
+
+    %nc00 = bf16_dot %c00, %va0, %vb0
+    %nc01 = bf16_dot %c01, %va0, %vb1
+    %nc10 = bf16_dot %c10, %va1, %vb0
+    %nc11 = bf16_dot %c11, %va1, %vb1
+    %nc20 = bf16_dot %c20, %va2, %vb0
+    %nc21 = bf16_dot %c21, %va2, %vb1
+    %nc30 = bf16_dot %c30, %va3, %vb0
+    %nc31 = bf16_dot %c31, %va3, %vb1
+
+    %nkoff = add nuw %koff, %b64
+    br k_loop(%nkoff, %nc00, %nc01, %nc10, %nc11, %nc20, %nc21, %nc30, %nc31)
+
+  j_store:
+    %s00 = vreduce_add fast %c00
+    %s01 = vreduce_add fast %c01
+    %s10 = vreduce_add fast %c10
+    %s11 = vreduce_add fast %c11
+    %s20 = vreduce_add fast %c20
+    %s21 = vreduce_add fast %c21
+    %s30 = vreduce_add fast %c30
+    %s31 = vreduce_add fast %c31
+
+    %joff0 = mul nuw %j, %four
+    %joff1 = add nuw %joff0, %four
+
+    %dst00 = ptr_add inbounds %cp0, %joff0
+    %dst01 = ptr_add inbounds %cp0, %joff1
+    %dst10 = ptr_add inbounds %cp1, %joff0
+    %dst11 = ptr_add inbounds %cp1, %joff1
+    %dst20 = ptr_add inbounds %cp2, %joff0
+    %dst21 = ptr_add inbounds %cp2, %joff1
+    %dst30 = ptr_add inbounds %cp3, %joff0
+    %dst31 = ptr_add inbounds %cp3, %joff1
+
+    store f32 %dst00, %s00 [region=3, align=4, tbaa=@f32]
+    store f32 %dst01, %s01 [region=3, align=4, tbaa=@f32]
+    store f32 %dst10, %s10 [region=3, align=4, tbaa=@f32]
+    store f32 %dst11, %s11 [region=3, align=4, tbaa=@f32]
+    store f32 %dst20, %s20 [region=3, align=4, tbaa=@f32]
+    store f32 %dst21, %s21 [region=3, align=4, tbaa=@f32]
+    store f32 %dst30, %s30 [region=3, align=4, tbaa=@f32]
+    store f32 %dst31, %s31 [region=3, align=4, tbaa=@f32]
+
+    %nj = add nuw %j, %two
+    br j_loop(%nj)
+
+  i_next:
+    %ni = add nuw %i, %four
+    br i_loop(%ni)
+
+  done:
+    ret
+}
+
+export fn @main() -> i32 {
+  entry:
+    %m = iconst u64 512
+    %n = iconst u64 512
+    %k = iconst u64 1024
+    %a64 = iconst u64 64
+    %two = iconst u64 2
+    %four = iconst u64 4
+    %ab_elems = mul nuw %m, %k
+    %ab_bytes = mul nuw %ab_elems, %two
+    %c_elems = mul nuw %m, %n
+    %c_bytes = mul nuw %c_elems, %four
+
+    %a = call @aligned_alloc(%a64, %ab_bytes)
+    %b = call @aligned_alloc(%a64, %ab_bytes)
+    %c = call @aligned_alloc(%a64, %c_bytes)
+
+    ; Fill A and B with exact bf16 constants:
+    ; A[idx] = ((idx & 3) == 0 ? 1.0 : 0.5) -> bf16 0x3f80 / 0x3f00
+    ; B[idx] = ((idx & 3) == 1 ? 1.0 : 0.5) -> bf16 0x3f80 / 0x3f00
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %m3 = iconst u64 3
+    %bf_half = iconst u16 16128
+    %bf_one = iconst u16 16256
+    br init_loop(%zero)
+
+  init_loop(%idx: u64):
+    %in_init = icmp ult %idx, %ab_elems
+    br_if %in_init, init_body(), run_iters(%zero)
+
+  init_body:
+    %low = and %idx, %m3
+    %is0 = icmp eq %low, %zero
+    %is1 = icmp eq %low, %one
+    %va = select %is0, %bf_one, %bf_half
+    %vb = select %is1, %bf_one, %bf_half
+    %off = mul nuw %idx, %two
+    %pa = ptr_add inbounds %a, %off
+    %pb = ptr_add inbounds %b, %off
+    store u16 %pa, %va [align=2]
+    store u16 %pb, %vb [align=2]
+    %nidx = add nuw %idx, %one
+    br init_loop(%nidx)
+
+  ; Run 10 GEMM iterations (~5.37 GFLOPs total) so timing is cleanly measurable.
+  run_iters(%it: u64):
+    %iters = iconst u64 10
+    %more = icmp ult %it, %iters
+    br_if %more, iter_body(), sum_init()
+
+  iter_body:
+    call @bf16_gemm(%a, %b, %c, %m, %n, %k)
+    %nit = add nuw %it, %one
+    br run_iters(%nit)
+
+  sum_init:
+    %fz = fconst f64 0.0
+    br sum_loop(%zero, %fz)
+
+  sum_loop(%si: u64, %sacc: f64):
+    %smore = icmp ult %si, %c_elems
+    br_if %smore, sum_body(), finish(%sacc)
+
+  sum_body:
+    %soff = mul nuw %si, %four
+    %sp = ptr_add inbounds %c, %soff
+    %fv = load f32 %sp [align=4]
+    %dv = fpext f64 %fv
+    %nsacc = fadd %sacc, %dv
+    %nsi = add nuw %si, %one
+    br sum_loop(%nsi, %nsacc)
+
+  finish(%tot: f64):
+    %ans = fptoui u64 %tot
+    call @print_u64(%ans)
+    call @free(%a)
+    call @free(%b)
+    call @free(%c)
+    %rc = iconst i32 0
+    ret %rc
+}

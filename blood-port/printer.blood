@@ -499,6 +499,10 @@ pub fn format_module(m: Module) -> str {
                         push_val(mut out, dst); out.push_str(" = fma"); push_fmf(mut out, fmf)
                         out.push_byte(' '); push_val(mut out, a); out.push_str(", "); push_val(mut out, b); out.push_str(", "); push_val(mut out, c)
                     }
+                    .Bf16Dot { dst, acc, a, b } => {
+                        push_val(mut out, dst); out.push_str(" = bf16_dot ")
+                        push_val(mut out, acc); out.push_str(", "); push_val(mut out, a); out.push_str(", "); push_val(mut out, b)
+                    }
                     .VReduceAdd { dst, val, fmf } => {
                         push_val(mut out, dst); out.push_str(" = vreduce_add"); push_fmf(mut out, fmf)
                         out.push_byte(' '); push_val(mut out, val)

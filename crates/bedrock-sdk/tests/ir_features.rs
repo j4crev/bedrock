@@ -1217,3 +1217,112 @@ export fn @main() -> i32 {
         );
     }
 }
+
+#[test]
+fn bf16_dot_native_and_portable_match_exact_pairwise_math() {
+    use bedrock_sdk::backend::TargetSpec;
+
+    // Test all three widths (v16f32/v64u8, v8f32/v32u8, v4f32/v16u8):
+    // Fill a with bf16(1.5) = 0x3fc0 and b with bf16(2.0) = 0x4000, initial acc = 1.0.
+    // Each f32 lane accumulates 1.0 + 1.5*2.0 + 1.5*2.0 = 7.0.
+    // Sums: v16f32 -> 16*7 = 112, v8f32 -> 8*7 = 56, v4f32 -> 4*7 = 28 -> total = 196.
+    let src = r#"
+export fn @main() -> i32 {
+  entry:
+    %a_buf = stack_alloc 64, align 64
+    %b_buf = stack_alloc 64, align 64
+    %z = iconst u64 0
+    %one = iconst u64 1
+    %two = iconst u64 2
+    %c32 = iconst u64 32
+    %bf_a = iconst u16 16320
+    %bf_b = iconst u16 16384
+    br fill(%z)
+
+  fill(%i: u64):
+    %ok = icmp ult %i, %c32
+    br_if %ok, fill_body(), test_dots()
+
+  fill_body:
+    %off = mul nuw %i, %two
+    %pa = ptr_add inbounds %a_buf, %off
+    %pb = ptr_add inbounds %b_buf, %off
+    store u16 %pa, %bf_a [align=2]
+    store u16 %pb, %bf_b [align=2]
+    %ni = add nuw %i, %one
+    br fill(%ni)
+
+  test_dots:
+    %f1 = fconst f32 1.0
+
+    %acc16 = vsplat v16f32 %f1
+    %a64 = load v64u8 %a_buf [align=64]
+    %b64 = load v64u8 %b_buf [align=64]
+    %d16 = bf16_dot %acc16, %a64, %b64
+    %s16 = vreduce_add %d16
+
+    %acc8 = vsplat v8f32 %f1
+    %a32 = load v32u8 %a_buf [align=32]
+    %b32 = load v32u8 %b_buf [align=32]
+    %d8 = bf16_dot %acc8, %a32, %b32
+    %s8 = vreduce_add %d8
+
+    %acc4 = vsplat v4f32 %f1
+    %a16 = load v16u8 %a_buf [align=16]
+    %b16 = load v16u8 %b_buf [align=16]
+    %d4 = bf16_dot %acc4, %a16, %b16
+    %s4 = vreduce_add %d4
+
+    %t1 = fadd %s16, %s8
+    %tot = fadd %t1, %s4
+    %exp = fconst f32 196.0
+    %bad = fcmp ne %tot, %exp
+    trap_if %bad, "bf16_dot sum mismatch"
+
+    %rc = iconst i32 0
+    ret %rc
+}
+"#;
+
+    let module = parse_module(src).unwrap();
+    module.verify().unwrap();
+
+    // Verify canonical round-trip formatting & re-parsing of `bf16_dot`.
+    let printed = module.to_string();
+    assert!(printed.contains("bf16_dot "), "printed IR:\n{printed}");
+    let reparsed = parse_module(&printed).unwrap();
+    reparsed.verify().unwrap();
+
+    // Test both portable fallback (default generic target) and `--cpu=native` (hardware vdpbf16ps when supported).
+    for cpu in [None, Some("native".to_string())] {
+        let cfg = BuildConfig {
+            optimize: true,
+            target: TargetSpec {
+                cpu,
+                ..TargetSpec::default()
+            },
+            ..BuildConfig::default()
+        };
+        let out = compile_and_run_captured(&module, &cfg, &[]).expect("run bf16_dot binary");
+        assert!(
+            out.status.success(),
+            "bf16_dot failed for target {:?}: {}",
+            cfg.target.cpu,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify type checker rejects mismatched bf16_dot operand widths.
+    let bad_src = r#"
+export fn @bad(%acc: v16f32, %a: v32u8, %b: v32u8) -> v16f32 {
+  entry:
+    %r = bf16_dot %acc, %a, %b
+    ret %r
+}
+"#;
+    let bad_mod = parse_module(bad_src).unwrap();
+    assert!(
+        bad_mod.verify().is_err(),
+        "mismatched bf16_dot types must fail verification"
+    );
+}

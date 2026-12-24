@@ -485,6 +485,12 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
                 let c = p.expect_local()?
                 insts.push(.Fma { dst, a, b, c, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
             }
+            if op == "bf16_dot" {
+                let acc = p.expect_local()?; p.expect_comma()?
+                let a = p.expect_local()?; p.expect_comma()?
+                let b = p.expect_local()?
+                insts.push(.Bf16Dot { dst, acc, a, b, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
             if op == "vreduce_add" {
                 let fmf = p.parse_fmf()
                 let val = p.expect_local()?
@@ -1160,6 +1166,11 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                         let av = resolve_val(val_map, a, span)?; let bv = resolve_val(val_map, b, span)?; let cv = resolve_val(val_map, c, span)?
                         let d = define_val(mut val_map, mut value_types, dst, value_types[av.id.to_u64()], span)?
                         insts.push(.Fma { dst: d, a: av, b: bv, c: cv, fmf })
+                    }
+                    .Bf16Dot { dst, acc, a, b, span } => {
+                        let accv = resolve_val(val_map, acc, span)?; let av = resolve_val(val_map, a, span)?; let bv = resolve_val(val_map, b, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[accv.id.to_u64()], span)?
+                        insts.push(.Bf16Dot { dst: d, acc: accv, a: av, b: bv })
                     }
                     .VReduceAdd { dst, val, fmf, span } => {
                         let vv = resolve_val(val_map, val, span)?

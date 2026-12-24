@@ -56,6 +56,7 @@ pub enum RawInst {
     FloatUnary { dst: str, op: FloatUnaryOp, val: str, fmf: FastMathFlags, span: Span }
     FloatBin { dst: str, op: FloatBinOp, lhs: str, rhs: str, fmf: FastMathFlags, span: Span }
     Fma { dst: str, a: str, b: str, c: str, fmf: FastMathFlags, span: Span }
+    Bf16Dot { dst: str, acc: str, a: str, b: str, span: Span }
     VReduceAdd { dst: str, val: str, fmf: FastMathFlags, span: Span }
     HalfConvert { dst: str, op: HalfConvertOp, val: str, span: Span }
     Icmp { dst: str, op: IcmpOp, lhs: str, rhs: str, span: Span }

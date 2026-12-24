@@ -162,6 +162,27 @@ where
                         });
             }
         }
+        Inst::Bf16Dot { dst, acc, a, b } => {
+            let accty = check_use(*acc, bi, pos)?;
+            let aty = check_use(*a, bi, pos)?;
+            let bty = check_use(*b, bi, pos)?;
+            let dty = func.value_type(*dst).unwrap();
+            let valid = matches!(
+                (accty, aty, bty),
+                (Type::V16F32, Type::V64U8, Type::V64U8)
+                    | (Type::V8F32, Type::V32U8, Type::V32U8)
+                    | (Type::V4F32, Type::V16U8, Type::V16U8)
+            ) && dty == accty;
+            if !valid {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`bf16_dot` requires `(v16f32, v64u8, v64u8)`, `(v8f32, v32u8, v32u8)`, or `(v4f32, v16u8, v16u8)` with matching dst (got `{accty}`, `{aty}`, `{bty}` -> `{dty}`)"
+                    ),
+                });
+            }
+        }
         Inst::VReduceAdd { dst, val, fmf } => {
             let vty = check_use(*val, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();

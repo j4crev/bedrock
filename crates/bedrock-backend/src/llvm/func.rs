@@ -12,6 +12,7 @@ use super::{
     format_ll_fn_attrs, format_ll_param_attrs, format_trap_line, ll_atomic_rmw_op, ll_block,
     ll_float_intrinsic_suffix, ll_fmf_infix, ll_fmf_prefix, ll_int_vec_intrinsic_suffix,
     ll_mem_order, ll_overflow_name, ll_ret_attr, ll_ret_type, ll_type, ll_val, write_ll_cbytes,
+    Bf16DotMode,
 };
 use crate::BackendError;
 
@@ -281,6 +282,7 @@ pub(super) fn emit_llvm_function(
     trap_prof_md: Option<usize>,
     use_dbg_records: bool,
     has_target_attr_group: bool,
+    bf16_dot_mode: Bf16DotMode,
     mut dwarf: Option<&mut DwarfBuilder>,
     out: &mut String,
 ) -> Result<(), BackendError> {
@@ -942,6 +944,119 @@ pub(super) fn emit_llvm_function(
                         op_val(*c)
                     )
                     .unwrap();
+                }
+                Inst::Bf16Dot { dst, acc, a, b } => {
+                    let ty = func.value_type(*dst).unwrap();
+                    let (n_f32, byte_lt, bf_lt, f32_lt) = match ty {
+                        Type::V16F32 => (16usize, "<64 x i8>", "<32 x bfloat>", "<16 x float>"),
+                        Type::V8F32 => (8, "<32 x i8>", "<16 x bfloat>", "<8 x float>"),
+                        Type::V4F32 => (4, "<16 x i8>", "<8 x bfloat>", "<4 x float>"),
+                        _ => unreachable!(),
+                    };
+                    let ab = next_tmp();
+                    let bb = next_tmp();
+                    writeln!(out, "  {ab} = bitcast {byte_lt} {} to {bf_lt}", op_val(*a)).unwrap();
+                    writeln!(out, "  {bb} = bitcast {byte_lt} {} to {bf_lt}", op_val(*b)).unwrap();
+                    match (bf16_dot_mode, ty) {
+                        (Bf16DotMode::X86Avx512Bf16 { .. }, Type::V16F32) => {
+                            writeln!(
+                                out,
+                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.512({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
+                                ll_val(*dst),
+                                op_val(*acc)
+                            )
+                            .unwrap();
+                        }
+                        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V8F32) => {
+                            writeln!(
+                                out,
+                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.256({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
+                                ll_val(*dst),
+                                op_val(*acc)
+                            )
+                            .unwrap();
+                        }
+                        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V4F32) => {
+                            writeln!(
+                                out,
+                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.128({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
+                                ll_val(*dst),
+                                op_val(*acc)
+                            )
+                            .unwrap();
+                        }
+                        (Bf16DotMode::AArch64Bf16, Type::V4F32) => {
+                            writeln!(
+                                out,
+                                "  {} = call {f32_lt} @llvm.aarch64.neon.bfdot.v4f32.v8bf16({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
+                                ll_val(*dst),
+                                op_val(*acc)
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            // Little-endian bit-exact widening without `bfloat` legalization overhead:
+                            // each i32 packs `(odd_bf16 << 16) | even_bf16`, so `shl 16` yields exact
+                            // `f32(even_bf16)` and `and 0xffff0000` yields exact `f32(odd_bf16)`.
+                            let i32_lt = format!("<{n_f32} x i32>");
+                            let sh16_vec = format!(
+                                "<{}>",
+                                (0..n_f32).map(|_| "i32 16").collect::<Vec<_>>().join(", ")
+                            );
+                            let hi_mask_vec = format!(
+                                "<{}>",
+                                (0..n_f32)
+                                    .map(|_| "i32 -65536")
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            let aw = next_tmp();
+                            let bw = next_tmp();
+                            let a_ev_i = next_tmp();
+                            let a_od_i = next_tmp();
+                            let b_ev_i = next_tmp();
+                            let b_od_i = next_tmp();
+                            let fa_ev = next_tmp();
+                            let fa_od = next_tmp();
+                            let fb_ev = next_tmp();
+                            let fb_od = next_tmp();
+                            let m0 = next_tmp();
+                            let p0 = next_tmp();
+                            let m1 = next_tmp();
+                            writeln!(out, "  {aw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*a))
+                                .unwrap();
+                            writeln!(out, "  {bw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*b))
+                                .unwrap();
+                            writeln!(out, "  {a_ev_i} = shl {i32_lt} {aw}, {sh16_vec}").unwrap();
+                            writeln!(out, "  {a_od_i} = and {i32_lt} {aw}, {hi_mask_vec}").unwrap();
+                            writeln!(out, "  {b_ev_i} = shl {i32_lt} {bw}, {sh16_vec}").unwrap();
+                            writeln!(out, "  {b_od_i} = and {i32_lt} {bw}, {hi_mask_vec}").unwrap();
+                            writeln!(out, "  {fa_ev} = bitcast {i32_lt} {a_ev_i} to {f32_lt}")
+                                .unwrap();
+                            writeln!(out, "  {fa_od} = bitcast {i32_lt} {a_od_i} to {f32_lt}")
+                                .unwrap();
+                            writeln!(out, "  {fb_ev} = bitcast {i32_lt} {b_ev_i} to {f32_lt}")
+                                .unwrap();
+                            writeln!(out, "  {fb_od} = bitcast {i32_lt} {b_od_i} to {f32_lt}")
+                                .unwrap();
+                            writeln!(out, "  {m0} = fmul contract {f32_lt} {fa_ev}, {fb_ev}")
+                                .unwrap();
+                            writeln!(
+                                out,
+                                "  {p0} = fadd contract {f32_lt} {}, {m0}",
+                                op_val(*acc)
+                            )
+                            .unwrap();
+                            writeln!(out, "  {m1} = fmul contract {f32_lt} {fa_od}, {fb_od}")
+                                .unwrap();
+                            writeln!(
+                                out,
+                                "  {} = fadd contract {f32_lt} {p0}, {m1}",
+                                ll_val(*dst)
+                            )
+                            .unwrap();
+                        }
+                    }
                 }
                 Inst::VReduceAdd { dst, val, fmf } => {
                     let vty = func.value_type(*val).unwrap();

@@ -52,7 +52,7 @@ priv fn is_pure_inst(inst: Inst) -> bool {
         | .VSplat { .. } | .VScale { .. } | .VBitmask { .. }
         | .VExtract { .. } | .VInsert { .. } | .VShuffle { .. } | .VSelect { .. }
         | .DataAddr { .. } | .FuncAddr { .. } | .TailFuncAddr { .. } | .PtrAdd { .. }
-        | .FloatUnary { .. } | .FloatBin { .. } | .Fma { .. } | .VReduceAdd { .. }
+        | .FloatUnary { .. } | .FloatBin { .. } | .Fma { .. } | .Bf16Dot { .. } | .VReduceAdd { .. }
         | .HalfConvert { .. } => true
         .IntBin { op, .. } => match op {
             .SDiv | .UDiv | .SRem | .URem | .Shl | .UShr | .SShr => false

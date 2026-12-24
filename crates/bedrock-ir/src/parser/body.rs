@@ -971,6 +971,21 @@ impl Parser {
                     col,
                 })
             }
+            "bf16_dot" => {
+                let (acc, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (a, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (b, _, _) = self.expect_local()?;
+                Ok(RawInst::Bf16Dot {
+                    dst,
+                    acc,
+                    a,
+                    b,
+                    line,
+                    col,
+                })
+            }
             "vreduce_add" => {
                 let fmf = self.parse_opt_fmf();
                 let (val, _, _) = self.expect_local()?;

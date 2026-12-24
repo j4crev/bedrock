@@ -1,0 +1,499 @@
+; 64-Byte SIMD Delimiter-Bitmask CSV Column Aggregator in Bedrock IR (.brir):
+; Memory-maps `id,region,age,amount,tag\n` rows via POSIX libc, filtering `age >= 21`
+; and summing `amount` with zero heap allocations.
+;
+; Hot path loads 64 bytes (`v64u8`), extracts comma (`,`) and newline (`\n`) bitmasks
+; via `vbitmask`, steps through multiple rows per chunk using `ctz` + `m & (m - 1)` (`blsr`),
+; and parses delimited fields directly without per-byte delimiter branching.
+; Rows >= 64 bytes and the final <64-byte tail fall back cleanly to the exact scalar parser
+; with zero out-of-bounds reads and zero shift-by-64 UB.
+
+tbaa @root
+tbaa @bytes : @root
+tbaa @ptrs : @root
+
+extern fn @open(ptr, i32) -> i32
+extern fn @lseek(i32, i64, i32) -> i64
+extern fn @mmap(ptr, u64, i32, i32, i32, i64) -> ptr
+extern fn @munmap(ptr, u64) -> i32
+extern fn @close(i32) -> i32
+extern fn @write(i32, ptr, u64) -> i64
+
+fn @print_u64(%val: u64 noundef) -> void {
+  entry:
+    %buf = stack_alloc 32, align 1
+    %c31 = iconst u64 31
+    %c32 = iconst u64 32
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %zero = iconst u64 0
+    %nl = iconst u8 10
+    %asc0 = iconst u8 48
+    %end_p = ptr_add %buf, %c31
+    store u8 %end_p, %nl
+    %is_z = icmp eq %val, %zero
+    br_if %is_z, emit_zero(), digit_loop(%val, %c31)
+
+  emit_zero:
+    %p0 = sub %c31, %one
+    %zp = ptr_add %buf, %p0
+    store u8 %zp, %asc0
+    br flush(%p0)
+
+  digit_loop(%cur: u64, %pos: u64):
+    %done = icmp eq %cur, %zero
+    br_if %done, flush(%pos), next_digit()
+
+  next_digit:
+    %rem = urem %cur, %ten
+    %q = udiv %cur, %ten
+    %d8 = trunc u8 %rem
+    %ch = add %d8, %asc0
+    %npos = sub %pos, %one
+    %dp = ptr_add %buf, %npos
+    store u8 %dp, %ch
+    br digit_loop(%q, %npos)
+
+  flush(%start: u64):
+    %fd = iconst i32 1
+    %ptr = ptr_add %buf, %start
+    %len = sub %c32, %start
+    %ignored = call @write(%fd, %ptr, %len)
+    ret
+}
+
+; Parse decimal digits in `[ptr, ptr + len)` (ignoring any non-digit bytes, matching scalar behavior).
+; Marked `[alwaysinline]` with fast unrolled paths for 1..4-digit spans (99%+ of tabular integers).
+fn @parse_u64_span(%ptr: ptr noalias(readonly, nonnull), %len: u64 noundef) -> u64 [argmem_read, willreturn, noundef, alwaysinline] {
+  entry:
+    %z = iconst u64 0
+    %one = iconst u64 1
+    %two = iconst u64 2
+    %three = iconst u64 3
+    %four = iconst u64 4
+    %ten = iconst u64 10
+    %c100 = iconst u64 100
+    %c1000 = iconst u64 1000
+    %ch0 = iconst u8 48
+    %nine = iconst u8 9
+    %is2 = icmp eq %len, %two
+    br_if %is2, fast2(), chk4()
+
+  fast2:
+    %b20 = load u8 %ptr [region=1, readonly, align=1, tbaa=@bytes]
+    %p21 = ptr_add inbounds %ptr, %one
+    %b21 = load u8 %p21 [region=1, readonly, align=1, tbaa=@bytes]
+    %d20 = sub %b20, %ch0
+    %d21 = sub %b21, %ch0
+    %ok20 = icmp ule %d20, %nine
+    %ok21 = icmp ule %d21, %nine
+    %ok2 = and %ok20, %ok21
+    br_if %ok2, ret2(), loop(%z, %z)
+
+  ret2:
+    %v20 = zext u64 %d20
+    %v21 = zext u64 %d21
+    %t20 = mul nuw %v20, %ten
+    %r2 = add nuw %t20, %v21
+    ret %r2
+
+  chk4:
+    %is4 = icmp eq %len, %four
+    br_if %is4, fast4(), chk3()
+
+  fast4:
+    %b40 = load u8 %ptr [region=1, readonly, align=1, tbaa=@bytes]
+    %p41 = ptr_add inbounds %ptr, %one
+    %b41 = load u8 %p41 [region=1, readonly, align=1, tbaa=@bytes]
+    %p42 = ptr_add inbounds %ptr, %two
+    %b42 = load u8 %p42 [region=1, readonly, align=1, tbaa=@bytes]
+    %p43 = ptr_add inbounds %ptr, %three
+    %b43 = load u8 %p43 [region=1, readonly, align=1, tbaa=@bytes]
+    %d40 = sub %b40, %ch0
+    %d41 = sub %b41, %ch0
+    %d42 = sub %b42, %ch0
+    %d43 = sub %b43, %ch0
+    %ok40 = icmp ule %d40, %nine
+    %ok41 = icmp ule %d41, %nine
+    %ok42 = icmp ule %d42, %nine
+    %ok43 = icmp ule %d43, %nine
+    %ok4a = and %ok40, %ok41
+    %ok4b = and %ok42, %ok43
+    %ok4 = and %ok4a, %ok4b
+    br_if %ok4, ret4(), loop(%z, %z)
+
+  ret4:
+    %v40 = zext u64 %d40
+    %v41 = zext u64 %d41
+    %v42 = zext u64 %d42
+    %v43 = zext u64 %d43
+    %t40 = mul nuw %v40, %c1000
+    %t41 = mul nuw %v41, %c100
+    %t42 = mul nuw %v42, %ten
+    %s401 = add nuw %t40, %t41
+    %s423 = add nuw %t42, %v43
+    %r4 = add nuw %s401, %s423
+    ret %r4
+
+  chk3:
+    %is3 = icmp eq %len, %three
+    br_if %is3, fast3(), loop(%z, %z)
+
+  fast3:
+    %b30 = load u8 %ptr [region=1, readonly, align=1, tbaa=@bytes]
+    %p31 = ptr_add inbounds %ptr, %one
+    %b31 = load u8 %p31 [region=1, readonly, align=1, tbaa=@bytes]
+    %p32 = ptr_add inbounds %ptr, %two
+    %b32 = load u8 %p32 [region=1, readonly, align=1, tbaa=@bytes]
+    %d30 = sub %b30, %ch0
+    %d31 = sub %b31, %ch0
+    %d32 = sub %b32, %ch0
+    %ok30 = icmp ule %d30, %nine
+    %ok31 = icmp ule %d31, %nine
+    %ok32 = icmp ule %d32, %nine
+    %ok3a = and %ok30, %ok31
+    %ok3 = and %ok3a, %ok32
+    br_if %ok3, ret3(), loop(%z, %z)
+
+  ret3:
+    %v30 = zext u64 %d30
+    %v31 = zext u64 %d31
+    %v32 = zext u64 %d32
+    %t30 = mul nuw %v30, %c100
+    %t31 = mul nuw %v31, %ten
+    %s301 = add nuw %t30, %t31
+    %r3 = add nuw %s301, %v32
+    ret %r3
+
+  loop(%i: u64, %acc: u64):
+    %ok = icmp ult %i, %len
+    br_if %ok, step(), done(%acc)
+
+  step:
+    %p = ptr_add inbounds %ptr, %i
+    %b = load u8 %p [region=1, readonly, align=1, tbaa=@bytes]
+    %d = sub %b, %ch0
+    %is_dig = icmp ule %d, %nine
+    %ni = add nuw %i, %one
+    br_if %is_dig, accum(%d, %ni), loop(%ni, %acc)
+
+  accum(%dv: u8, %nidx: u64):
+    %d64 = zext u64 %dv
+    %t10 = mul %acc, %ten
+    %nacc = add %t10, %d64
+    br loop(%nidx, %nacc)
+
+  done(%res: u64):
+    ret %res
+}
+
+; Exact scalar fallback for a single row (for lines >= 64B or final <64B tail).
+; Returns `(next_pos, amount_to_add)`.
+fn @parse_one_row_scalar(%base: ptr noalias(readonly, nonnull), %start: u64 noundef, %end: u64 noundef) -> (u64, u64) [argmem_read, willreturn] {
+  entry:
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %ten = iconst u64 10
+    %min_age = iconst u64 21
+    %comma = iconst u8 44
+    %nl = iconst u8 10
+    %ch0 = iconst u8 48
+    %nine8 = iconst u8 9
+    br skip_c1(%start)
+
+  skip_c1(%p1: u64):
+    %ok1 = icmp ult %p1, %end
+    br_if %ok1, read_c1(%p1), done(%p1, %zero)
+
+  read_c1(%r1: u64):
+    %ptr1 = ptr_add inbounds %base, %r1
+    %b1 = load u8 %ptr1 [region=1, readonly, align=1, tbaa=@bytes]
+    %n1 = add nuw %r1, %one
+    %is_c1 = icmp eq %b1, %comma
+    br_if %is_c1, skip_c2(%n1), check_nl1(%b1, %n1)
+
+  check_nl1(%cb1: u8, %cn1: u64):
+    %is_nl1 = icmp eq %cb1, %nl
+    br_if %is_nl1, done(%cn1, %zero), skip_c1(%cn1)
+
+  skip_c2(%p2: u64):
+    %ok2 = icmp ult %p2, %end
+    br_if %ok2, read_c2(%p2), done(%p2, %zero)
+
+  read_c2(%r2: u64):
+    %ptr2 = ptr_add inbounds %base, %r2
+    %b2 = load u8 %ptr2 [region=1, readonly, align=1, tbaa=@bytes]
+    %n2 = add nuw %r2, %one
+    %is_c2 = icmp eq %b2, %comma
+    br_if %is_c2, parse_age(%n2, %zero), check_nl2(%b2, %n2)
+
+  check_nl2(%cb2: u8, %cn2: u64):
+    %is_nl2 = icmp eq %cb2, %nl
+    br_if %is_nl2, done(%cn2, %zero), skip_c2(%cn2)
+
+  parse_age(%pa: u64, %age: u64):
+    %oka = icmp ult %pa, %end
+    br_if %oka, read_age(%pa, %age), done(%pa, %zero)
+
+  read_age(%ra: u64, %cur_age: u64):
+    %ptra = ptr_add inbounds %base, %ra
+    %ba = load u8 %ptra [region=1, readonly, align=1, tbaa=@bytes]
+    %na = add nuw %ra, %one
+    %is_ca = icmp eq %ba, %comma
+    br_if %is_ca, check_age(%na, %cur_age), check_age_nl(%ba, %na, %cur_age)
+
+  check_age_nl(%dba: u8, %dna: u64, %d_age: u64):
+    %is_nla = icmp eq %dba, %nl
+    br_if %is_nla, done(%dna, %zero), age_dig(%dba, %dna, %d_age)
+
+  age_dig(%aba: u8, %ana: u64, %a_age: u64):
+    %d8 = sub %aba, %ch0
+    %is_dig = icmp ule %d8, %nine8
+    br_if %is_dig, age_acc(%d8, %ana, %a_age), parse_age(%ana, %a_age)
+
+  age_acc(%xd8: u8, %xna: u64, %x_age: u64):
+    %d64 = zext u64 %xd8
+    %t10 = mul %x_age, %ten
+    %new_age = add %t10, %d64
+    br parse_age(%xna, %new_age)
+
+  check_age(%p_amt: u64, %final_age: u64):
+    %pass = icmp uge %final_age, %min_age
+    br_if %pass, parse_amt(%p_amt, %zero), skip_to_nl(%p_amt, %zero)
+
+  parse_amt(%pm: u64, %amt: u64):
+    %okm = icmp ult %pm, %end
+    br_if %okm, read_amt(%pm, %amt), done(%pm, %amt)
+
+  read_amt(%rm: u64, %cur_amt: u64):
+    %ptrm = ptr_add inbounds %base, %rm
+    %bm = load u8 %ptrm [region=1, readonly, align=1, tbaa=@bytes]
+    %nm = add nuw %rm, %one
+    %is_cm = icmp eq %bm, %comma
+    br_if %is_cm, skip_to_nl(%nm, %cur_amt), check_amt_nl(%bm, %nm, %cur_amt)
+
+  check_amt_nl(%nbm: u8, %nnm: u64, %n_amt: u64):
+    %is_nlm = icmp eq %nbm, %nl
+    br_if %is_nlm, done(%nnm, %n_amt), amt_dig(%nbm, %nnm, %n_amt)
+
+  amt_dig(%abm: u8, %anm: u64, %a_amt: u64):
+    %md8 = sub %abm, %ch0
+    %mis_dig = icmp ule %md8, %nine8
+    br_if %mis_dig, amt_acc(%md8, %anm, %a_amt), parse_amt(%anm, %a_amt)
+
+  amt_acc(%xmd8: u8, %xnm: u64, %x_amt: u64):
+    %md64 = zext u64 %xmd8
+    %mt10 = mul %x_amt, %ten
+    %new_amt = add %mt10, %md64
+    br parse_amt(%xnm, %new_amt)
+
+  skip_to_nl(%ps: u64, %out_v: u64):
+    %oks = icmp ult %ps, %end
+    br_if %oks, read_skip(%ps, %out_v), done(%ps, %out_v)
+
+  read_skip(%rs: u64, %rv: u64):
+    %ptrs = ptr_add inbounds %base, %rs
+    %bs = load u8 %ptrs [region=1, readonly, align=1, tbaa=@bytes]
+    %ns = add nuw %rs, %one
+    %is_nls = icmp eq %bs, %nl
+    br_if %is_nls, done(%ns, %rv), skip_to_nl(%ns, %rv)
+
+  done(%end_p: u64, %add_v: u64):
+    ret %end_p, %add_v
+}
+
+fn @csv_sum_simd(%base: ptr noalias(readonly, nonnull), %len: u64 noundef) -> u64 [argmem_read, willreturn, noundef] {
+  entry:
+    %zero = iconst u64 0
+    %one = iconst u64 1
+    %c64 = iconst u64 64
+    %min_age = iconst u64 21
+    %comma = iconst u8 44
+    %nl = iconst u8 10
+    %vcomma = vsplat v64u8 %comma
+    %vnl = vsplat v64u8 %nl
+    %has64 = icmp uge %len, %c64
+    br_if %has64, simd_prep(), tail_loop(%zero, %zero)
+
+  simd_prep:
+    %limit = sub nuw %len, %c64
+    br chunk_loop(%zero, %zero)
+
+  chunk_loop(%pos: u64, %acc: u64):
+    %in_simd = icmp ule %pos, %limit
+    br_if %in_simd, chunk_load(), tail_loop(%pos, %acc)
+
+  chunk_load:
+    %cptr = ptr_add inbounds %base, %pos
+    %v = load v64u8 %cptr [region=1, readonly, align=1, tbaa=@bytes]
+    %ceq = icmp eq %v, %vcomma
+    %neq = icmp eq %v, %vnl
+    %cm0 = vbitmask %ceq
+    %nm0 = vbitmask %neq
+    br row_in_chunk(%pos, %acc, %cm0, %nm0)
+
+  ; Process every complete row whose `\n` falls inside the loaded 64-byte chunk.
+  row_in_chunk(%rpos: u64, %racc: u64, %cm: u64, %nm: u64):
+    %has_nl = icmp ne %nm, %zero
+    br_if %has_nl, parse_row(), chunk_done(%rpos, %racc)
+
+  parse_row:
+    %nl_rel = ctz %nm
+    ; Find comma 1
+    %has_c1 = icmp ne %cm, %zero
+    br_if %has_c1, chk_c1(), advance_row(%racc, %nl_rel)
+
+  chk_c1:
+    %c1 = ctz %cm
+    %c1_ok = icmp ult %c1, %nl_rel
+    br_if %c1_ok, find_c2(), advance_row(%racc, %nl_rel)
+
+  find_c2:
+    %cm_m1 = sub %cm, %one
+    %cm1 = and %cm, %cm_m1
+    %has_c2 = icmp ne %cm1, %zero
+    br_if %has_c2, chk_c2(%cm1), advance_row(%racc, %nl_rel)
+
+  chk_c2(%m1: u64):
+    %c2 = ctz %m1
+    %c2_ok = icmp ult %c2, %nl_rel
+    br_if %c2_ok, find_c3(%m1, %c2), advance_row(%racc, %nl_rel)
+
+  find_c3(%m1b: u64, %c2b: u64):
+    %m1_m1 = sub %m1b, %one
+    %cm2 = and %m1b, %m1_m1
+    %has_c3 = icmp ne %cm2, %zero
+    br_if %has_c3, chk_c3(%cm2, %c2b), advance_row(%racc, %nl_rel)
+
+  chk_c3(%m2: u64, %c2c: u64):
+    %c3 = ctz %m2
+    %c3_ok = icmp ult %c3, %nl_rel
+    br_if %c3_ok, eval_age(%m2, %c2c, %c3), advance_row(%racc, %nl_rel)
+
+  eval_age(%m2b: u64, %c2d: u64, %c3b: u64):
+    %age_off = add nuw %c2d, %one
+    %age_len = sub nuw %c3b, %age_off
+    %age_abs = add nuw %rpos, %age_off
+    %age_ptr = ptr_add inbounds %base, %age_abs
+    %age = call @parse_u64_span(%age_ptr, %age_len)
+    %age_ok = icmp uge %age, %min_age
+    br_if %age_ok, eval_amt(%m2b, %c3b), advance_row(%racc, %nl_rel)
+
+  eval_amt(%m2c: u64, %c3c: u64):
+    %m2_m1 = sub %m2c, %one
+    %cm3 = and %m2c, %m2_m1
+    %has_c4 = icmp ne %cm3, %zero
+    br_if %has_c4, pick_c4(%cm3, %c3c), parse_amt_end(%c3c, %nl_rel)
+
+  pick_c4(%m3: u64, %c3d: u64):
+    %c4 = ctz %m3
+    %c4_in = icmp ult %c4, %nl_rel
+    %amt_end = select %c4_in, %c4, %nl_rel
+    br parse_amt_end(%c3d, %amt_end)
+
+  parse_amt_end(%c3e: u64, %aend: u64):
+    %amt_off = add nuw %c3e, %one
+    %amt_len = sub nuw %aend, %amt_off
+    %amt_abs = add nuw %rpos, %amt_off
+    %amt_ptr = ptr_add inbounds %base, %amt_abs
+    %amt = call @parse_u64_span(%amt_ptr, %amt_len)
+    %nacc = add %racc, %amt
+    br advance_row(%nacc, %nl_rel)
+
+  advance_row(%new_acc: u64, %nl_idx: u64):
+    %adv = add nuw %nl_idx, %one
+    %next_rpos = add nuw %rpos, %adv
+    ; Guard against shift-by-64 UB when `nl_idx == 63` (exact chunk boundary).
+    %can_shift = icmp ult %adv, %c64
+    br_if %can_shift, shift_masks(%next_rpos, %new_acc, %adv), chunk_loop(%next_rpos, %new_acc)
+
+  shift_masks(%srpos: u64, %sacc: u64, %sh: u64):
+    %ncm = ushr %cm, %sh
+    %nnm = ushr %nm, %sh
+    br row_in_chunk(%srpos, %sacc, %ncm, %nnm)
+
+  chunk_done(%cpos: u64, %cacc: u64):
+    ; If at least one row was consumed, reload next 64B window at `cpos`.
+    ; Otherwise (a single row >= 64 bytes), parse that one long row with the scalar fallback.
+    %progressed = icmp ugt %cpos, %pos
+    br_if %progressed, chunk_loop(%cpos, %cacc), long_row(%cpos, %cacc)
+
+  long_row(%lpos: u64, %lacc: u64):
+    %l_next, %l_add = call @parse_one_row_scalar(%base, %lpos, %len)
+    %l_nacc = add %lacc, %l_add
+    br chunk_loop(%l_next, %l_nacc)
+
+  tail_loop(%tpos: u64, %tacc: u64):
+    %more = icmp ult %tpos, %len
+    br_if %more, tail_step(), finish(%tacc)
+
+  tail_step:
+    %t_next, %t_add = call @parse_one_row_scalar(%base, %tpos, %len)
+    %t_nacc = add %tacc, %t_add
+    br tail_loop(%t_next, %t_nacc)
+
+  finish(%total: u64):
+    ret %total
+}
+
+fn @main(%argc: i32, %argv: ptr) -> i32 {
+  entry:
+    %two = iconst i32 2
+    %too_few = icmp slt %argc, %two
+    br_if %too_few, err(), open_file()
+
+  err:
+    %rc1 = iconst i32 1
+    ret %rc1
+
+  open_file:
+    %o8 = iconst u64 8
+    %arg1_p = ptr_add inbounds %argv, %o8
+    %path = load ptr %arg1_p [align=8, nonnull, tbaa=@ptrs]
+    %o_rdonly = iconst i32 0
+    %fd = call @open(%path, %o_rdonly)
+    %z32 = iconst i32 0
+    %bad_fd = icmp slt %fd, %z32
+    br_if %bad_fd, err(), get_size(%fd)
+
+  get_size(%f: i32):
+    %z64 = iconst i64 0
+    %seek_end = iconst i32 2
+    %sz = call @lseek(%f, %z64, %seek_end)
+    %bad_sz = icmp slt %sz, %z64
+    br_if %bad_sz, close_err(%f), check_empty(%f, %sz)
+
+  close_err(%cf: i32):
+    %c0 = call @close(%cf)
+    br err()
+
+  check_empty(%ef: i32, %esz: i64):
+    %is_empty = icmp eq %esz, %z64
+    br_if %is_empty, empty_done(%ef), do_mmap(%ef, %esz)
+
+  empty_done(%df: i32):
+    %c1 = call @close(%df)
+    %zu = iconst u64 0
+    call @print_u64(%zu)
+    %ok0 = iconst i32 0
+    ret %ok0
+
+  do_mmap(%mf: i32, %msz: i64):
+    %flen = bitcast u64 %msz
+    %null = iconst ptr 0
+    %prot_read = iconst i32 1
+    %map_private = iconst i32 2
+    %base = call @mmap(%null, %flen, %prot_read, %map_private, %mf, %z64)
+    %c2 = call @close(%mf)
+    %map_failed_i = iconst i64 -1
+    %map_failed = int_to_ptr %map_failed_i
+    %bad_map = icmp eq %base, %map_failed
+    br_if %bad_map, err(), run(%base, %flen)
+
+  run(%mbase: ptr, %mlen: u64):
+    %total = call @csv_sum_simd(%mbase, %mlen)
+    call @print_u64(%total)
+    %u = call @munmap(%mbase, %mlen)
+    %ok = iconst i32 0
+    ret %ok
+}

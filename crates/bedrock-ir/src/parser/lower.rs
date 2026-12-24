@@ -374,6 +374,26 @@ pub(super) fn lower_raw_func_recovering(
                             fmf,
                         });
                     }
+                    RawInst::Bf16Dot {
+                        dst,
+                        acc,
+                        a,
+                        b,
+                        line,
+                        col,
+                    } => {
+                        let acc_id = resolve_val(&vals, &acc, line, col)?;
+                        let a_id = resolve_val(&vals, &a, line, col)?;
+                        let b_id = resolve_val(&vals, &b, line, col)?;
+                        let ty = func.value_type(acc_id).unwrap();
+                        let id = define_val(&mut func, &mut vals, dst, ty, line, col)?;
+                        insts.push(Inst::Bf16Dot {
+                            dst: id,
+                            acc: acc_id,
+                            a: a_id,
+                            b: b_id,
+                        });
+                    }
                     RawInst::VReduceAdd {
                         dst,
                         val,

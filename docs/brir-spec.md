@@ -146,6 +146,7 @@ dbg_type @ValUnion = union size 8 align 8 { as_i: i64 offset 0, as_f: f64 offset
 | `%d = <fneg\|fabs\|fsqrt> [fmf...] %x` | Unary float / float-SIMD op (`fmf`: `fast`, or granular `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`, `reassoc`) |
 | `%d = <fadd\|fsub\|fmul\|fdiv\|fmin\|fmax> [fmf...] %a, %b` | Binary float / float-SIMD op |
 | `%d = fma [fmf...] %a, %b, %c` | Fused multiply-add (`a * b + c`) |
+| `%d = bf16_dot %acc, %a, %b` | Pairwise `bfloat16` dot-product (`dst[i] = acc[i] + a[2i]*b[2i] + a[2i+1]*b[2i+1]`) for `(v16f32, v64u8, v64u8)`, `(v8f32, v32u8, v32u8)`, or `(v4f32, v16u8, v16u8)`; lowers to `vdpbf16ps` (x86 AVX-512 BF16) / `bfdot` (ARMv8.6-BF16) when target-enabled, or portable `bfloat` `fpext` + `fma` fallback otherwise |
 | `%d = vreduce_add [fmf...] %v` | Horizontal sum of fixed or scalable SIMD vector (`v*f32`/`nxv*f32` → `f32`, `v*f64`/`nxv*f64` → `f64`, int SIMD → element scalar; fast-math flags valid on float SIMD only) |
 | `%d = <f16_to_f32\|f32_to_f16\|bf16_to_f32\|f32_to_bf16> %x` | Half/bf16 conversions (`u16`↔`f32`; `bf16_to_f32` also supports `v16u8`/`v8u16`→`v8f32`, `v32u8`→`v16f32`; `f32_to_bf16` also supports `v8f32`→`v8u16`, `v16f32`→`v32u8`) |
 
