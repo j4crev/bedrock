@@ -1,0 +1,204 @@
+namespace bedrock
+
+/// Programmatic Bedrock IR builder (Blood-idiomatic counterpart to Rust `ModuleBuilder` + `IrBuilder`).
+/// Since Blood forbids mutable-borrow struct fields (`&mut`), `ModuleBuilder` owns the `Module`
+/// and helper methods take `mut mb: ModuleBuilder` directly, with `FnCursor` holding `(func, block)`.
+pub struct ModuleBuilder {
+    pub module: Module
+}
+
+@derive(Copy, Eq, Show)
+pub struct FnCursor {
+    pub func: FuncId
+    pub block: BlockId
+}
+
+pub fn ModuleBuilder.new() -> ModuleBuilder {
+    ModuleBuilder { module: Module.new() }
+}
+
+pub fn ModuleBuilder.finish(move mb: ModuleBuilder) -> Module {
+    mb.module
+}
+
+pub fn ModuleBuilder.declare_extern(
+    mut mb: ModuleBuilder,
+    name: str,
+    symbol: str,
+    params: Vec<IrType>,
+    param_attrs: Vec<Option<ParamAttr>>,
+    rets: Vec<IrType>,
+    variadic: bool,
+) -> ExternId {
+    let id = ExternId { id: mb.module.externs.len().to_u32() }
+    mb.module.externs.push(ExternDecl {
+        name: name.clone(),
+        symbol: symbol.clone(),
+        params: params.clone(),
+        param_attrs: param_attrs.clone(),
+        rets: rets.clone(),
+        variadic,
+        attrs: FnAttrs {},
+    })
+    id
+}
+
+pub fn ModuleBuilder.ensure_extern(
+    mut mb: ModuleBuilder,
+    sym: str,
+    params: Vec<IrType>,
+    rets: Vec<IrType>,
+) -> ExternId {
+    for i in 0..mb.module.externs.len() {
+        if mb.module.externs[i].symbol == sym {
+            return ExternId { id: i.to_u32() }
+        }
+    }
+    let attrs: Vec<Option<ParamAttr>> = []
+    for _ in 0..params.len() { attrs.push(.None) }
+    mb.declare_extern(sym, sym, params, attrs, rets, false)
+}
+
+pub fn ModuleBuilder.declare_function(
+    mut mb: ModuleBuilder,
+    name: str,
+    linkage: FnLinkage,
+    param_tys: Vec<IrType>,
+    param_attrs: Vec<Option<ParamAttr>>,
+    rets: Vec<IrType>,
+) -> FuncId {
+    let id = FuncId { id: mb.module.functions.len().to_u32() }
+    let params: Vec<ValueId> = []
+    let value_types: Vec<IrType> = []
+    for pt in param_tys {
+        params.push(ValueId { id: value_types.len().to_u32() })
+        value_types.push(pt)
+    }
+    mb.module.functions.push(Function {
+        name: name.clone(),
+        linkage,
+        is_tail: false,
+        params: move params,
+        param_attrs: param_attrs.clone(),
+        rets: rets.clone(),
+        attrs: FnAttrs {},
+        loc: .None,
+        debug_vars: [],
+        value_types: move value_types,
+        blocks: [],
+    })
+    id
+}
+
+pub fn ModuleBuilder.add_block(mut mb: ModuleBuilder, func: FuncId, name: str) -> BlockId {
+    mb.module.functions[func.id.to_u64()].add_block(name)
+}
+
+pub fn ModuleBuilder.add_block_param(mut mb: ModuleBuilder, cur: FnCursor, ty: IrType) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let v = mb.module.functions[fi].alloc_value(ty)
+    mb.module.functions[fi].blocks[cur.block.id.to_u64()].params.push(v)
+    v
+}
+
+pub fn ModuleBuilder.iconst(mut mb: ModuleBuilder, cur: FnCursor, ty: IrType, value: Int128) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let dst = mb.module.functions[fi].alloc_value(ty)
+    mb.module.functions[fi].push_inst(cur.block, .IConst { dst, ty, value })
+    dst
+}
+
+pub fn ModuleBuilder.iconst_u64(mut mb: ModuleBuilder, cur: FnCursor, v: u64) -> ValueId {
+    mb.iconst(cur, .U64, Int128.from_u64(v))
+}
+
+pub fn ModuleBuilder.int_bin(mut mb: ModuleBuilder, cur: FnCursor, op: IntBinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let ty = mb.module.functions[fi].value_types[lhs.id.to_u64()]
+    let dst = mb.module.functions[fi].alloc_value(ty)
+    mb.module.functions[fi].push_inst(cur.block, .IntBin { dst, op, lhs, rhs, flags: IntFlags {} })
+    dst
+}
+
+pub fn ModuleBuilder.icmp(mut mb: ModuleBuilder, cur: FnCursor, op: IcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let dst = mb.module.functions[fi].alloc_value(.Bool)
+    mb.module.functions[fi].push_inst(cur.block, .Icmp { dst, op, lhs, rhs })
+    dst
+}
+
+pub fn ModuleBuilder.stack_alloc(mut mb: ModuleBuilder, cur: FnCursor, size: u64, align: u32) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let dst = mb.module.functions[fi].alloc_value(.Ptr)
+    mb.module.functions[fi].push_inst(cur.block, .StackAlloc { dst, size, align })
+    dst
+}
+
+pub fn ModuleBuilder.ptr_add(mut mb: ModuleBuilder, cur: FnCursor, base: ValueId, offset: ValueId) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let dst = mb.module.functions[fi].alloc_value(.Ptr)
+    mb.module.functions[fi].push_inst(cur.block, .PtrAdd { dst, base, offset, inbounds: false })
+    dst
+}
+
+pub fn ModuleBuilder.load(mut mb: ModuleBuilder, cur: FnCursor, ty: IrType, addr: ValueId, attrs: MemAttrs) -> ValueId {
+    let fi = cur.func.id.to_u64()
+    let dst = mb.module.functions[fi].alloc_value(ty)
+    mb.module.functions[fi].push_inst(cur.block, .Load { dst, ty, addr, attrs })
+    dst
+}
+
+pub fn ModuleBuilder.store(mut mb: ModuleBuilder, cur: FnCursor, ty: IrType, addr: ValueId, val: ValueId, attrs: MemAttrs) {
+    let fi = cur.func.id.to_u64()
+    mb.module.functions[fi].push_inst(cur.block, .Store { ty, addr, val, attrs })
+}
+
+pub fn ModuleBuilder.call(
+    mut mb: ModuleBuilder,
+    cur: FnCursor,
+    callee: Callee,
+    args: Vec<ValueId>,
+    arg_attrs: Vec<Option<ParamAttr>>,
+) -> Vec<ValueId> {
+    let fi = cur.func.id.to_u64()
+    let rets: Vec<IrType> = match callee {
+        .Func { id } => mb.module.functions[id.id.to_u64()].rets.clone()
+        .Extern { id } => mb.module.externs[id.id.to_u64()].rets.clone()
+    }
+    let dsts: Vec<ValueId> = []
+    for rty in rets {
+        if !(rty is .Void) {
+            dsts.push(mb.module.functions[fi].alloc_value(rty))
+        }
+    }
+    mb.module.functions[fi].push_inst(cur.block, .Call { dsts: dsts.clone(), callee, args: args.clone(), arg_attrs: arg_attrs.clone() })
+    dsts
+}
+
+pub fn ModuleBuilder.ret(mut mb: ModuleBuilder, cur: FnCursor, values: Vec<ValueId>) {
+    mb.module.functions[cur.func.id.to_u64()].set_term(cur.block, .Ret { values: values.clone() })
+}
+
+pub fn ModuleBuilder.br(mut mb: ModuleBuilder, cur: FnCursor, target: BlockId, args: Vec<ValueId>) {
+    mb.module.functions[cur.func.id.to_u64()].set_term(cur.block, .Br {
+        target: BranchTarget { block: target, args: args.clone() },
+        loop_hint: LoopHint {},
+    })
+}
+
+pub fn ModuleBuilder.br_if(
+    mut mb: ModuleBuilder,
+    cur: FnCursor,
+    cond: ValueId,
+    then_block: BlockId,
+    then_args: Vec<ValueId>,
+    else_block: BlockId,
+    else_args: Vec<ValueId>,
+) {
+    mb.module.functions[cur.func.id.to_u64()].set_term(cur.block, .BrIf {
+        cond,
+        then_target: BranchTarget { block: then_block, args: then_args.clone() },
+        else_target: BranchTarget { block: else_block, args: else_args.clone() },
+        loop_hint: LoopHint {},
+    })
+}

@@ -1,0 +1,457 @@
+namespace bedrock
+
+/// Target C ABI selector (matches `enum BedrockCAbi` in `bedrock.h`).
+@derive(Copy, Eq, Hash, Show)
+pub enum CAbi {
+    SysV64
+    Aapcs64
+    Aapcs64Darwin
+}
+
+pub fn CAbi.host() -> CAbi {
+    if std.os.target() is .MacOs {
+        // Apple Silicon macOS uses Darwin AAPCS64.
+        .Aapcs64Darwin
+    } else {
+        .SysV64
+    }
+}
+
+pub fn CAbi.is_aapcs64(abi: CAbi) -> bool {
+    (abi is .Aapcs64) || (abi is .Aapcs64Darwin)
+}
+
+/// Recursive aggregate & scalar type description for `LayoutEngine`.
+@derive(Eq)
+pub enum LayoutType {
+    Scalar { ty: IrType }
+    Struct { fields: Vec<LayoutType> }
+    PackedStruct { fields: Vec<LayoutType> }
+    Union { fields: Vec<LayoutType> }
+    Aligned { inner: Box<LayoutType>, align: u32 }
+    Array { elem: Box<LayoutType>, len: u32 }
+    Enum { tag: Option<IrType>, variants: Vec<Vec<LayoutType>> }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LayoutInfo {
+    pub size: u32
+    pub align: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldLayout {
+    pub offset: u32
+    pub size: u32
+    pub align: u32
+}
+
+pub struct StructLayout {
+    pub size: u32
+    pub align: u32
+    pub fields: Vec<FieldLayout>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArrayLayout {
+    pub elem_size: u32
+    pub stride: u32
+    pub align: u32
+    pub len: u32
+    pub size: u32
+}
+
+pub struct UnionLayout {
+    pub size: u32
+    pub align: u32
+    pub fields: Vec<FieldLayout>
+}
+
+pub struct EnumLayout {
+    pub size: u32
+    pub align: u32
+    pub tag_type: IrType
+    pub tag_offset: u32
+    pub payload_offset: u32
+    pub variants: Vec<StructLayout>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayoutEngine {
+    pub abi: CAbi
+}
+
+pub fn LayoutEngine.new(abi: CAbi) -> LayoutEngine { LayoutEngine { abi } }
+pub fn LayoutEngine.host() -> LayoutEngine { LayoutEngine { abi: CAbi.host() } }
+
+priv fn checked_align_up_u32(offset: u32, align: u32) -> u32 fails { IrError } {
+    let off = offset.to_u64()
+    let al = align.to_u64()
+    if al == 0 || (al & (al - 1u64)) != 0 {
+        fail IrError { code: "E_LAYOUT", message: "alignment $align is not a power of two", span: .None }
+    }
+    let aligned = (off + (al - 1u64)) & ~(al - 1u64)
+    if aligned > 0xffff_ffffu64 {
+        fail IrError { code: "E_LAYOUT", message: "aggregate layout size overflows u32", span: .None }
+    }
+    aligned.to_u32()
+}
+
+priv fn checked_add_u32(a: u32, b: u32) -> u32 fails { IrError } {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xffff_ffffu64 {
+        fail IrError { code: "E_LAYOUT", message: "aggregate layout size overflows u32", span: .None }
+    }
+    s.to_u32()
+}
+
+priv fn checked_mul_u32(a: u32, b: u32) -> u32 fails { IrError } {
+    let p = a.to_u64() * b.to_u64()
+    if p > 0xffff_ffffu64 {
+        fail IrError { code: "E_LAYOUT", message: "aggregate layout size overflows u32", span: .None }
+    }
+    p.to_u32()
+}
+
+priv fn next_pow2_u32(n: u32) -> u32 {
+    if n <= 1 { return 1u32 }
+    let p: u32 = 1
+    while p < n && p < 0x8000_0000u32 { p = p << 1u32 }
+    p
+}
+
+priv fn scalar_layout(ty: IrType, abi: CAbi) -> LayoutInfo fails { IrError } {
+    if (ty is .Void) || (ty is .Soa) || (ty is .Stream) || (ty is .Region) {
+        fail IrError { code: "E_LAYOUT", message: "type `${ty.name()}` cannot be laid out in memory", span: .None }
+    }
+    let .Some(sz) = ty.byte_size() else {
+        fail IrError { code: "E_LAYOUT", message: "type `${ty.name()}` has no fixed size", span: .None }
+    }
+    let p2 = next_pow2_u32(sz)
+    let align = if abi.is_aapcs64() && ty.is_vec() && p2 > 16 { 16u32 } else { p2 }
+    LayoutInfo { size: sz, align }
+}
+
+priv fn tag_capacity(ty: IrType) -> u64 {
+    match ty {
+        .U8 => 256u64
+        .I8 => 128u64
+        .U16 => 65536u64
+        .I16 => 32768u64
+        .U32 => 4294967296u64
+        .I32 => 2147483648u64
+        .U64 | .I64 => 0xffff_ffff_ffff_ffffu64
+        _ => 0u64
+    }
+}
+
+priv fn default_tag_type(n: u64) -> IrType {
+    if n <= 256 { .U8 } else if n <= 65536 { .U16 } else { .U32 }
+}
+
+pub fn LayoutEngine.layout_of(le: LayoutEngine, ty: LayoutType) -> LayoutInfo fails { IrError } {
+    match ty {
+        .Scalar { ty: st } => scalar_layout(st, le.abi)?
+        .Struct { fields } => {
+            let sl = le.struct_layout(fields)?
+            LayoutInfo { size: sl.size, align: sl.align }
+        }
+        .PackedStruct { fields } => {
+            let sl = le.packed_struct_layout(fields)?
+            LayoutInfo { size: sl.size, align: sl.align }
+        }
+        .Union { fields } => {
+            let ul = le.union_layout(fields)?
+            LayoutInfo { size: ul.size, align: ul.align }
+        }
+        .Aligned { inner, align } => {
+            if !is_power_of_two(align) {
+                fail IrError { code: "E_LAYOUT", message: "explicit alignment $align must be a power of two", span: .None }
+            }
+            let base = le.layout_of(inner.view())?
+            let eff_align = if align > base.align { align } else { base.align }
+            let sz = checked_align_up_u32(base.size, eff_align)?
+            LayoutInfo { size: sz, align: eff_align }
+        }
+        .Array { elem, len } => {
+            let al = le.array_layout(elem.view(), len)?
+            LayoutInfo { size: al.size, align: al.align }
+        }
+        .Enum { tag, variants } => {
+            let el = le.enum_layout(tag, variants)?
+            LayoutInfo { size: el.size, align: el.align }
+        }
+    }
+}
+
+pub fn LayoutEngine.struct_layout(le: LayoutEngine, fields: Vec<LayoutType>) -> StructLayout fails { IrError } {
+    let offset: u32 = 0
+    let max_align: u32 = 1
+    let out: Vec<FieldLayout> = []
+    for f in fields {
+        let info = le.layout_of(f)?
+        if info.align > max_align { max_align = info.align }
+        offset = checked_align_up_u32(offset, info.align)?
+        out.push(FieldLayout { offset, size: info.size, align: info.align })
+        offset = checked_add_u32(offset, info.size)?
+    }
+    let size = checked_align_up_u32(offset, max_align)?
+    StructLayout { size, align: max_align, fields: move out }
+}
+
+pub fn LayoutEngine.packed_struct_layout(le: LayoutEngine, fields: Vec<LayoutType>) -> StructLayout fails { IrError } {
+    let offset: u32 = 0
+    let out: Vec<FieldLayout> = []
+    for f in fields {
+        let info = le.layout_of(f)?
+        out.push(FieldLayout { offset, size: info.size, align: 1u32 })
+        offset = checked_add_u32(offset, info.size)?
+    }
+    StructLayout { size: offset, align: 1u32, fields: move out }
+}
+
+pub fn LayoutEngine.union_layout(le: LayoutEngine, fields: Vec<LayoutType>) -> UnionLayout fails { IrError } {
+    let max_size: u32 = 0
+    let max_align: u32 = 1
+    let out: Vec<FieldLayout> = []
+    for f in fields {
+        let info = le.layout_of(f)?
+        if info.size > max_size { max_size = info.size }
+        if info.align > max_align { max_align = info.align }
+        out.push(FieldLayout { offset: 0u32, size: info.size, align: info.align })
+    }
+    let size = checked_align_up_u32(max_size, max_align)?
+    UnionLayout { size, align: max_align, fields: move out }
+}
+
+pub fn LayoutEngine.array_layout(le: LayoutEngine, elem: LayoutType, len: u32) -> ArrayLayout fails { IrError } {
+    let info = le.layout_of(elem)?
+    let stride = checked_align_up_u32(info.size, info.align)?
+    let size = checked_mul_u32(stride, len)?
+    ArrayLayout { elem_size: info.size, stride, align: info.align, len, size }
+}
+
+pub fn LayoutEngine.enum_layout(le: LayoutEngine, tag: Option<IrType>, variants: Vec<Vec<LayoutType>>) -> EnumLayout fails { IrError } {
+    let tag_ty = tag ?? default_tag_type(variants.len())
+    let cap = tag_capacity(tag_ty)
+    if cap == 0 {
+        fail IrError { code: "E_LAYOUT", message: "invalid enum tag type `${tag_ty.name()}`", span: .None }
+    }
+    if variants.len() > cap {
+        fail IrError { code: "E_LAYOUT", message: "enum has ${variants.len()} variants exceeding tag `${tag_ty.name()}`", span: .None }
+    }
+    let tag_info = scalar_layout(tag_ty, le.abi)?
+    let max_p_size: u32 = 0
+    let max_p_align: u32 = 1
+    let vlayouts: Vec<StructLayout> = []
+    for v in variants {
+        let vl = le.struct_layout(v)?
+        if vl.size > max_p_size { max_p_size = vl.size }
+        if vl.align > max_p_align { max_p_align = vl.align }
+        vlayouts.push(move vl)
+    }
+    let align = if max_p_align > tag_info.align { max_p_align } else { tag_info.align }
+    let payload_offset = checked_align_up_u32(tag_info.size, max_p_align)?
+    let raw_end = checked_add_u32(payload_offset, max_p_size)?
+    let size = checked_align_up_u32(raw_end, align)?
+    EnumLayout { size, align, tag_type: tag_ty, tag_offset: 0u32, payload_offset, variants: move vlayouts }
+}
+
+// ---- Type specification parser (`bedrock_c_layout` / `bedrock_c_*`) ----
+
+pub struct SpecParser {
+    pub src: str
+    pub pos: u64
+}
+
+pub fn SpecParser.skip_ws(mut p: SpecParser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.pos += 1 } else { break }
+    }
+}
+
+pub fn SpecParser.peek(mut p: SpecParser) -> Option<u8> {
+    p.skip_ws()
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+pub fn SpecParser.expect_byte(mut p: SpecParser, want: u8) fails { IrError } {
+    p.skip_ws()
+    if p.pos < p.src.len() && p.src.byte(p.pos) == want { p.pos += 1 }
+    else { fail IrError { code: "E_TYPE_SPEC", message: "unexpected token in type spec at byte ${p.pos}", span: .None } }
+}
+
+pub fn SpecParser.parse_ident(mut p: SpecParser) -> str fails { IrError } {
+    p.skip_ws()
+    let start = p.pos
+    if start >= p.src.len() { fail IrError { code: "E_TYPE_SPEC", message: "expected type name", span: .None } }
+    let c0 = p.src.byte(start)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+        fail IrError { code: "E_TYPE_SPEC", message: "expected type keyword at byte $start", span: .None }
+    }
+    p.pos += 1
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { p.pos += 1 } else { break }
+    }
+    p.src[start..p.pos].clone()
+}
+
+pub fn SpecParser.parse_u32(mut p: SpecParser) -> u32 fails { IrError } {
+    p.skip_ws()
+    let start = p.pos
+    while p.pos < p.src.len() && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' { p.pos += 1 }
+    if p.pos == start { fail IrError { code: "E_TYPE_SPEC", message: "expected unsigned integer at byte $start", span: .None } }
+    let s = p.src[start..p.pos].clone()
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail IrError { code: "E_TYPE_SPEC", message: "invalid integer `$s`", span: .None }
+        std.Overflow { .. } => fail IrError { code: "E_TYPE_SPEC", message: "integer overflow `$s`", span: .None }
+    }
+    if v > 0xffff_ffffu64 { fail IrError { code: "E_TYPE_SPEC", message: "integer out of u32 range", span: .None } }
+    v.to_u32()
+}
+
+priv fn SpecParser.parse_layout_list(mut p: SpecParser, depth: u32) -> Vec<LayoutType> fails { IrError } {
+    p.expect_byte('{')?
+    let out: Vec<LayoutType> = []
+    while !(p.peek() is .Some('}')) {
+        out.push(p.parse_layout(depth)?)
+        if p.peek() is .Some(',') { p.pos += 1 } else { break }
+    }
+    p.expect_byte('}')?
+    out
+}
+
+priv fn SpecParser.parse_layout(mut p: SpecParser, depth: u32) -> LayoutType fails { IrError } {
+    if depth > 32 { fail IrError { code: "E_TYPE_SPEC", message: "type nesting exceeds maximum depth", span: .None } }
+    if p.peek() is .Some('[') {
+        p.pos += 1
+        let elem = p.parse_layout(depth + 1)?
+        p.expect_byte(';')?
+        let len = p.parse_u32()?
+        p.expect_byte(']')?
+        return .Array { elem: Box.new(move elem), len }
+    }
+    let kw = p.parse_ident()?
+    if kw == "struct" { return .Struct { fields: p.parse_layout_list(depth + 1)? } }
+    if kw == "packed" {
+        let nx = p.parse_ident()?
+        if nx != "struct" { fail IrError { code: "E_TYPE_SPEC", message: "expected `struct` after `packed`", span: .None } }
+        return .PackedStruct { fields: p.parse_layout_list(depth + 1)? }
+    }
+    if kw == "union" { return .Union { fields: p.parse_layout_list(depth + 1)? } }
+    if kw == "align" {
+        p.expect_byte('(')?; let al = p.parse_u32()?; p.expect_byte(')')?
+        let inner = p.parse_layout(depth + 1)?
+        return .Aligned { inner: Box.new(move inner), align: al }
+    }
+    if kw == "enum" {
+        let tag: Option<IrType> = if p.peek() is .Some('(') {
+            p.pos += 1
+            let tn = p.parse_ident()?
+            let .Some(tt) = IrType.from_name(tn) else { fail IrError { code: "E_TYPE_SPEC", message: "unknown enum tag type `$tn`", span: .None } }
+            p.expect_byte(')')?
+            .Some(tt)
+        } else { .None }
+        p.expect_byte('{')?
+        let variants: Vec<Vec<LayoutType>> = []
+        while !(p.peek() is .Some('}')) {
+            p.expect_byte('(')?
+            let fields: Vec<LayoutType> = []
+            while !(p.peek() is .Some(')')) {
+                fields.push(p.parse_layout(depth + 1)?)
+                if p.peek() is .Some(',') { p.pos += 1 } else { break }
+            }
+            p.expect_byte(')')?
+            variants.push(move fields)
+            if p.peek() is .Some(',') { p.pos += 1 } else { break }
+        }
+        p.expect_byte('}')?
+        return .Enum { tag, variants: move variants }
+    }
+    let .Some(st) = IrType.from_name(kw) else {
+        fail IrError { code: "E_TYPE_SPEC", message: "unknown layout type `$kw`", span: .None }
+    }
+    .Scalar { ty: st }
+}
+
+pub fn parse_layout_type_spec(spec: str) -> LayoutType fails { IrError } {
+    let p = SpecParser { src: spec.clone(), pos: 0 }
+    let lt = p.parse_layout(0)?
+    if p.peek() is .Some(_) {
+        fail IrError { code: "E_TYPE_SPEC", message: "unexpected trailing characters in type spec", span: .None }
+    }
+    lt
+}
+
+priv fn push_fields_json(mut out: std.bytes.Bytes, fields: Vec<FieldLayout>) {
+    out.push_byte('[')
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = fields[i]
+        out.push_str("{\"offset\":"); out.push_u64(f.offset.to_u64())
+        out.push_str(",\"size\":"); out.push_u64(f.size.to_u64())
+        out.push_str(",\"align\":"); out.push_u64(f.align.to_u64())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Computes `bedrock_c_layout` JSON matching `crates/bedrock-capi/src/lib.rs` verbatim.
+pub fn compute_c_layout_json(abi: CAbi, type_spec: str) -> str fails { IrError } {
+    let lt = parse_layout_type_spec(type_spec)?
+    let le = LayoutEngine.new(abi)
+    let out = std.bytes.Bytes.new()
+    match lt {
+        .Struct { fields } => {
+            let sl = le.struct_layout(fields)?
+            out.push_str("{\"kind\":\"struct\",\"size\":"); out.push_u64(sl.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(sl.align.to_u64())
+            out.push_str(",\"fields\":"); push_fields_json(mut out, sl.fields); out.push_byte('}')
+        }
+        .PackedStruct { fields } => {
+            let sl = le.packed_struct_layout(fields)?
+            out.push_str("{\"kind\":\"packed_struct\",\"size\":"); out.push_u64(sl.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(sl.align.to_u64())
+            out.push_str(",\"fields\":"); push_fields_json(mut out, sl.fields); out.push_byte('}')
+        }
+        .Union { fields } => {
+            let ul = le.union_layout(fields)?
+            out.push_str("{\"kind\":\"union\",\"size\":"); out.push_u64(ul.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(ul.align.to_u64())
+            out.push_str(",\"fields\":"); push_fields_json(mut out, ul.fields); out.push_byte('}')
+        }
+        .Array { elem, len } => {
+            let al = le.array_layout(elem.view(), len)?
+            out.push_str("{\"kind\":\"array\",\"size\":"); out.push_u64(al.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(al.align.to_u64())
+            out.push_str(",\"elem_size\":"); out.push_u64(al.elem_size.to_u64())
+            out.push_str(",\"stride\":"); out.push_u64(al.stride.to_u64())
+            out.push_str(",\"len\":"); out.push_u64(al.len.to_u64()); out.push_byte('}')
+        }
+        .Enum { tag, variants } => {
+            let el = le.enum_layout(tag, variants)?
+            out.push_str("{\"kind\":\"enum\",\"size\":"); out.push_u64(el.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(el.align.to_u64())
+            out.push_str(",\"tag_type\":\""); out.push_str(el.tag_type.name())
+            out.push_str("\",\"tag_offset\":"); out.push_u64(el.tag_offset.to_u64())
+            out.push_str(",\"payload_offset\":"); out.push_u64(el.payload_offset.to_u64())
+            out.push_str(",\"variants\":[")
+            for vi in 0..el.variants.len() {
+                if vi > 0 { out.push_byte(',') }
+                let vl = el.variants[vi]
+                out.push_str("{\"size\":"); out.push_u64(vl.size.to_u64())
+                out.push_str(",\"align\":"); out.push_u64(vl.align.to_u64())
+                out.push_str(",\"fields\":"); push_fields_json(mut out, vl.fields); out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+        .Aligned { .. } | .Scalar { .. } => {
+            let info = le.layout_of(lt)?
+            out.push_str("{\"kind\":\"scalar\",\"size\":"); out.push_u64(info.size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(info.align.to_u64()); out.push_byte('}')
+        }
+    }
+    out.to_str() ?? "{}"
+}

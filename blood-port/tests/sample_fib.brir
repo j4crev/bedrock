@@ -1,0 +1,28 @@
+; Iterative Fibonacci in canonical Bedrock IR (.brir)
+export fn @fib(%n: i64) -> i64 {
+  entry:
+    %zero = iconst i64 0
+    %one = iconst i64 1
+    br loop(%zero, %zero, %one)
+
+  loop(%i: i64, %a: i64, %b: i64):
+    %done = icmp sge %i, %n
+    br_if %done, exit(%a), body
+
+  body:
+    %next = add %a, %b
+    %step = iconst i64 1
+    %i_next = add %i, %step
+    br loop(%i_next, %b, %next)
+
+  exit(%res: i64):
+    ret %res
+}
+
+export fn @main() -> i32 {
+  entry:
+    %n = iconst i64 10
+    %f = call @fib(%n)
+    %r = trunc i32 %f
+    ret %r
+}

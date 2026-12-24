@@ -1,0 +1,1172 @@
+namespace bedrock
+
+/// Source span (1-based line and column) for parse/verify diagnostics.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub line: u32
+    pub col: u32
+}
+
+/// Source location metadata (`@loc("file":line:col)`) for DWARF & trap diagnostics.
+@derive(Eq, Hash, Show)
+pub struct SourceLoc {
+    pub file: str
+    pub line: u32
+    pub col: u32
+}
+
+/// Dense identifier for an SSA value within a function.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ValueId { pub id: u32 }
+
+/// Dense identifier for a basic block within a function.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BlockId { pub id: u32 }
+
+/// Dense identifier for a defined function within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FuncId { pub id: u32 }
+
+/// Dense identifier for an external function declaration within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ExternId { pub id: u32 }
+
+/// Dense identifier for a static or TLS data symbol within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DataId { pub id: u32 }
+
+/// Dense identifier for an SoA schema within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SoaId { pub id: u32 }
+
+/// Dense identifier for a composite DWARF debug type within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DebugTypeId { pub id: u32 }
+
+/// Dense identifier for a module-level TBAA node within a module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TbaaTypeId { pub id: u32 }
+
+/// Scalar/pointer element type allowed inside `stream<T>`.
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamElem {
+    Bool
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    I128
+    U128
+    F32
+    F64
+    Ptr
+}
+
+pub fn StreamElem.to_type(e: StreamElem) -> IrType {
+    match e {
+        .Bool => .Bool
+        .I8 => .I8
+        .U8 => .U8
+        .I16 => .I16
+        .U16 => .U16
+        .I32 => .I32
+        .U32 => .U32
+        .I64 => .I64
+        .U64 => .U64
+        .I128 => .I128
+        .U128 => .U128
+        .F32 => .F32
+        .F64 => .F64
+        .Ptr => .Ptr
+    }
+}
+
+pub fn StreamElem.from_type(t: IrType) -> Option<StreamElem> {
+    match t {
+        .Bool => .Some(.Bool)
+        .I8 => .Some(.I8)
+        .U8 => .Some(.U8)
+        .I16 => .Some(.I16)
+        .U16 => .Some(.U16)
+        .I32 => .Some(.I32)
+        .U32 => .Some(.U32)
+        .I64 => .Some(.I64)
+        .U64 => .Some(.U64)
+        .I128 => .Some(.I128)
+        .U128 => .Some(.U128)
+        .F32 => .Some(.F32)
+        .F64 => .Some(.F64)
+        .Ptr => .Some(.Ptr)
+        _ => .None
+    }
+}
+
+/// Complete Bedrock IR type system: scalars, floats, opaque ptr, fixed & scalable SIMD, High-IR.
+@derive(Copy, Eq, Hash, Show)
+pub enum IrType {
+    Void
+    Bool
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    I128
+    U128
+    F32
+    F64
+    Ptr
+    // Fixed SIMD vectors
+    V16U8
+    V32U8
+    V64U8
+    V8I16
+    V8U16
+    V4I32
+    V8I32
+    V16I32
+    V2I64
+    V4I64
+    V4F32
+    V8F32
+    V16F32
+    V2F64
+    V4F64
+    // Scalable SIMD vectors (SVE / RVV)
+    NxV16U8
+    NxV8I16
+    NxV8U16
+    NxV4I32
+    NxV2I64
+    NxV4F32
+    NxV2F64
+    // High-IR types (lowered by opt passes)
+    Soa { id: SoaId }
+    Stream { elem: StreamElem }
+    Region
+}
+
+pub fn IrType.is_int(t: IrType) -> bool {
+    match t {
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .I128 | .U128 => true
+        _ => false
+    }
+}
+
+pub fn IrType.is_signed_int(t: IrType) -> bool {
+    match t {
+        .I8 | .I16 | .I32 | .I64 | .I128 => true
+        _ => false
+    }
+}
+
+pub fn IrType.is_float(t: IrType) -> bool {
+    match t { .F32 | .F64 => true, _ => false }
+}
+
+pub fn IrType.is_scalable_vec(t: IrType) -> bool {
+    match t {
+        .NxV16U8 | .NxV8I16 | .NxV8U16 | .NxV4I32 | .NxV2I64 | .NxV4F32 | .NxV2F64 => true
+        _ => false
+    }
+}
+
+pub fn IrType.is_int_vec(t: IrType) -> bool {
+    match t {
+        .V16U8 | .V32U8 | .V64U8 | .V8I16 | .V8U16 | .V4I32 | .V8I32 | .V16I32
+        | .V2I64 | .V4I64 | .NxV16U8 | .NxV8I16 | .NxV8U16 | .NxV4I32 | .NxV2I64 => true
+        _ => false
+    }
+}
+
+pub fn IrType.is_float_vec(t: IrType) -> bool {
+    match t {
+        .V4F32 | .V8F32 | .V16F32 | .V2F64 | .V4F64 | .NxV4F32 | .NxV2F64 => true
+        _ => false
+    }
+}
+
+pub fn IrType.is_vec(t: IrType) -> bool {
+    t.is_int_vec() || t.is_float_vec()
+}
+
+pub fn IrType.is_fixed_vec(t: IrType) -> bool {
+    t.is_vec() && !t.is_scalable_vec()
+}
+
+pub fn IrType.is_float_or_float_vec(t: IrType) -> bool {
+    t.is_float() || t.is_float_vec()
+}
+
+pub fn IrType.vec_elem(t: IrType) -> Option<IrType> {
+    match t {
+        .V16U8 | .V32U8 | .V64U8 | .NxV16U8 => .Some(.U8)
+        .V8I16 | .NxV8I16 => .Some(.I16)
+        .V8U16 | .NxV8U16 => .Some(.U16)
+        .V4I32 | .V8I32 | .V16I32 | .NxV4I32 => .Some(.I32)
+        .V2I64 | .V4I64 | .NxV2I64 => .Some(.I64)
+        .V4F32 | .V8F32 | .V16F32 | .NxV4F32 => .Some(.F32)
+        .V2F64 | .V4F64 | .NxV2F64 => .Some(.F64)
+        _ => .None
+    }
+}
+
+pub fn IrType.vec_lanes(t: IrType) -> Option<u32> {
+    match t {
+        .V2I64 | .V2F64 => .Some(2u32)
+        .V4I32 | .V4I64 | .V4F32 | .V4F64 => .Some(4u32)
+        .V8I16 | .V8U16 | .V8I32 | .V8F32 => .Some(8u32)
+        .V16U8 | .V16I32 | .V16F32 => .Some(16u32)
+        .V32U8 => .Some(32u32)
+        .V64U8 => .Some(64u32)
+        _ => .None
+    }
+}
+
+pub fn IrType.vec_min_lanes(t: IrType) -> Option<u32> {
+    if t.vec_lanes() is .Some(n) { return .Some(n) }
+    match t {
+        .NxV2I64 | .NxV2F64 => .Some(2u32)
+        .NxV4I32 | .NxV4F32 => .Some(4u32)
+        .NxV8I16 | .NxV8U16 => .Some(8u32)
+        .NxV16U8 => .Some(16u32)
+        _ => .None
+    }
+}
+
+pub fn IrType.float_vec_mask(t: IrType) -> Option<IrType> {
+    match t {
+        .V4F32 => .Some(.V4I32)
+        .V8F32 => .Some(.V8I32)
+        .V16F32 => .Some(.V16I32)
+        .V2F64 => .Some(.V2I64)
+        .V4F64 => .Some(.V4I64)
+        .NxV4F32 => .Some(.NxV4I32)
+        .NxV2F64 => .Some(.NxV2I64)
+        _ => .None
+    }
+}
+
+pub fn IrType.bitmask_type(t: IrType) -> Option<IrType> {
+    match t {
+        .V16U8 | .V32U8 | .V8I16 | .V8U16 | .V4I32 | .V8I32 | .V16I32 | .V2I64 | .V4I64 => .Some(.I32)
+        .V64U8 => .Some(.U64)
+        _ => .None
+    }
+}
+
+pub fn IrType.byte_size(t: IrType) -> Option<u32> {
+    match t {
+        .Void | .Stream { .. } | .Region
+        | .NxV16U8 | .NxV8I16 | .NxV8U16 | .NxV4I32 | .NxV2I64 | .NxV4F32 | .NxV2F64 => .None
+        .Bool | .I8 | .U8 => .Some(1u32)
+        .I16 | .U16 => .Some(2u32)
+        .I32 | .U32 | .F32 => .Some(4u32)
+        .I64 | .U64 | .F64 | .Ptr | .Soa { .. } => .Some(8u32)
+        .I128 | .U128 | .V16U8 | .V8I16 | .V8U16 | .V4I32 | .V2I64 | .V4F32 | .V2F64 => .Some(16u32)
+        .V32U8 | .V8I32 | .V4I64 | .V8F32 | .V4F64 => .Some(32u32)
+        .V64U8 | .V16I32 | .V16F32 => .Some(64u32)
+    }
+}
+
+pub fn IrType.bit_width(t: IrType) -> u64 {
+    if t is .Bool { return 1u64 }
+    if t.byte_size() is .Some(b) { b.to_u64() * 8u64 } else { 0u64 }
+}
+
+pub fn IrType.name(t: IrType) -> str {
+    match t {
+        .Void => "void"
+        .Bool => "bool"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 => "u64"
+        .I128 => "i128"
+        .U128 => "u128"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Ptr => "ptr"
+        .V16U8 => "v16u8"
+        .V32U8 => "v32u8"
+        .V64U8 => "v64u8"
+        .V8I16 => "v8i16"
+        .V8U16 => "v8u16"
+        .V4I32 => "v4i32"
+        .V8I32 => "v8i32"
+        .V16I32 => "v16i32"
+        .V2I64 => "v2i64"
+        .V4I64 => "v4i64"
+        .V4F32 => "v4f32"
+        .V8F32 => "v8f32"
+        .V16F32 => "v16f32"
+        .V2F64 => "v2f64"
+        .V4F64 => "v4f64"
+        .NxV16U8 => "nxv16u8"
+        .NxV8I16 => "nxv8i16"
+        .NxV8U16 => "nxv8u16"
+        .NxV4I32 => "nxv4i32"
+        .NxV2I64 => "nxv2i64"
+        .NxV4F32 => "nxv4f32"
+        .NxV2F64 => "nxv2f64"
+        .Soa { id } => "soa<@#${id.id}>"
+        .Stream { elem } => "stream<${elem.to_type().name()}>"
+        .Region => "region"
+    }
+}
+
+pub fn IrType.from_name(s: str) -> Option<IrType> {
+    if s == "void" { return .Some(.Void) }
+    if s == "bool" { return .Some(.Bool) }
+    if s == "i8" { return .Some(.I8) }
+    if s == "u8" { return .Some(.U8) }
+    if s == "i16" { return .Some(.I16) }
+    if s == "u16" { return .Some(.U16) }
+    if s == "i32" { return .Some(.I32) }
+    if s == "u32" { return .Some(.U32) }
+    if s == "i64" { return .Some(.I64) }
+    if s == "u64" { return .Some(.U64) }
+    if s == "i128" { return .Some(.I128) }
+    if s == "u128" { return .Some(.U128) }
+    if s == "f32" { return .Some(.F32) }
+    if s == "f64" { return .Some(.F64) }
+    if s == "ptr" { return .Some(.Ptr) }
+    if s == "v16u8" { return .Some(.V16U8) }
+    if s == "v32u8" { return .Some(.V32U8) }
+    if s == "v64u8" { return .Some(.V64U8) }
+    if s == "v8i16" { return .Some(.V8I16) }
+    if s == "v8u16" { return .Some(.V8U16) }
+    if s == "v4i32" { return .Some(.V4I32) }
+    if s == "v8i32" { return .Some(.V8I32) }
+    if s == "v16i32" { return .Some(.V16I32) }
+    if s == "v2i64" { return .Some(.V2I64) }
+    if s == "v4i64" { return .Some(.V4I64) }
+    if s == "v4f32" { return .Some(.V4F32) }
+    if s == "v8f32" { return .Some(.V8F32) }
+    if s == "v16f32" { return .Some(.V16F32) }
+    if s == "v2f64" { return .Some(.V2F64) }
+    if s == "v4f64" { return .Some(.V4F64) }
+    if s == "nxv16u8" { return .Some(.NxV16U8) }
+    if s == "nxv8i16" { return .Some(.NxV8I16) }
+    if s == "nxv8u16" { return .Some(.NxV8U16) }
+    if s == "nxv4i32" { return .Some(.NxV4I32) }
+    if s == "nxv2i64" { return .Some(.NxV2I64) }
+    if s == "nxv4f32" { return .Some(.NxV4F32) }
+    if s == "nxv2f64" { return .Some(.NxV2F64) }
+    if s == "region" { return .Some(.Region) }
+    .None
+}
+
+// ---- Attributes & metadata ----
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MemoryEffect {
+    Default
+    None
+    Read
+    ArgMemRead
+    ArgMemReadWrite
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum InlineHint {
+    Default
+    NoInline
+    AlwaysInline
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FnAttrs {
+    pub memory: MemoryEffect = .Default
+    pub willreturn: bool = false
+    pub speculatable: bool = false
+    pub ret_noundef: bool = false
+    pub inline: InlineHint = .Default
+    pub cold: bool = false
+}
+
+pub fn FnAttrs.is_default(a: FnAttrs) -> bool {
+    (a.memory is .Default) && !a.willreturn && !a.speculatable && !a.ret_noundef && (a.inline is .Default) && !a.cold
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ParamAttr {
+    ByVal { size: u32, align: u32 }
+    SRet { size: u32, align: u32 }
+    NoAlias { readonly: bool, nonnull: bool, deref: Option<u32> }
+    NoUndef
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FastMathFlags {
+    pub nnan: bool = false
+    pub ninf: bool = false
+    pub nsz: bool = false
+    pub arcp: bool = false
+    pub contract: bool = false
+    pub afn: bool = false
+    pub reassoc: bool = false
+}
+
+pub fn FastMathFlags.fast() -> FastMathFlags {
+    FastMathFlags { nnan: true, ninf: true, nsz: true, arcp: true, contract: true, afn: true, reassoc: true }
+}
+
+pub fn FastMathFlags.is_empty(f: FastMathFlags) -> bool {
+    !f.nnan && !f.ninf && !f.nsz && !f.arcp && !f.contract && !f.afn && !f.reassoc
+}
+
+pub fn FastMathFlags.is_fast(f: FastMathFlags) -> bool {
+    f.nnan && f.ninf && f.nsz && f.arcp && f.contract && f.afn && f.reassoc
+}
+
+pub fn FastMathFlags.format_tokens(f: FastMathFlags) -> str {
+    if f.is_empty() { return "" }
+    if f.is_fast() { return "fast" }
+    let parts: Vec<str> = []
+    if f.nnan { parts.push("nnan") }
+    if f.ninf { parts.push("ninf") }
+    if f.nsz { parts.push("nsz") }
+    if f.arcp { parts.push("arcp") }
+    if f.contract { parts.push("contract") }
+    if f.afn { parts.push("afn") }
+    if f.reassoc { parts.push("reassoc") }
+    std.text.join(parts, " ")
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IntFlags {
+    pub nsw: bool = false
+    pub nuw: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UnrollHint {
+    Disable
+    Full
+    Count { n: u32 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LoopHint {
+    pub vectorize: Option<bool> = .None
+    pub vectorize_width: Option<u32> = .None
+    pub interleave_count: Option<u32> = .None
+    pub unroll: Option<UnrollHint> = .None
+    pub parallel: bool = false
+}
+
+pub fn LoopHint.is_empty(h: LoopHint) -> bool {
+    (h.vectorize is .None) && (h.vectorize_width is .None) && (h.interleave_count is .None) && (h.unroll is .None) && !h.parallel
+}
+
+@derive(Copy, Eq, Hash)
+pub struct MemAttrs {
+    pub align: u32 = 1
+    pub volatile: bool = false
+    pub readonly: bool = false
+    pub nonnull: bool = false
+    pub alias_region: Option<u32> = .None
+    pub range_lo: Option<Int128> = .None
+    pub range_hi: Option<Int128> = .None
+    pub tbaa: Option<TbaaTypeId> = .None
+}
+
+// ---- Opcodes ----
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IntBinOp {
+    Add
+    Sub
+    Mul
+    SDiv
+    UDiv
+    SRem
+    URem
+    And
+    Or
+    Xor
+    Shl
+    UShr
+    SShr
+    Rotl
+    Rotr
+}
+
+pub fn IntBinOp.name(op: IntBinOp) -> str {
+    match op {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .SDiv => "sdiv"
+        .UDiv => "udiv"
+        .SRem => "srem"
+        .URem => "urem"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Shl => "shl"
+        .UShr => "ushr"
+        .SShr => "sshr"
+        .Rotl => "rotl"
+        .Rotr => "rotr"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverflowOp {
+    SAdd
+    UAdd
+    SSub
+    USub
+    SMul
+    UMul
+}
+
+pub fn OverflowOp.name(op: OverflowOp) -> str {
+    match op {
+        .SAdd => "sadd_overflow"
+        .UAdd => "uadd_overflow"
+        .SSub => "ssub_overflow"
+        .USub => "usub_overflow"
+        .SMul => "smul_overflow"
+        .UMul => "umul_overflow"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FloatUnaryOp {
+    FNeg
+    FAbs
+    FSqrt
+}
+
+pub fn FloatUnaryOp.name(op: FloatUnaryOp) -> str {
+    match op {
+        .FNeg => "fneg"
+        .FAbs => "fabs"
+        .FSqrt => "fsqrt"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FloatBinOp {
+    FAdd
+    FSub
+    FMul
+    FDiv
+    FMin
+    FMax
+}
+
+pub fn FloatBinOp.name(op: FloatBinOp) -> str {
+    match op {
+        .FAdd => "fadd"
+        .FSub => "fsub"
+        .FMul => "fmul"
+        .FDiv => "fdiv"
+        .FMin => "fmin"
+        .FMax => "fmax"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HalfConvertOp {
+    F16ToF32
+    F32ToF16
+    Bf16ToF32
+    F32ToBf16
+}
+
+pub fn HalfConvertOp.name(op: HalfConvertOp) -> str {
+    match op {
+        .F16ToF32 => "f16_to_f32"
+        .F32ToF16 => "f32_to_f16"
+        .Bf16ToF32 => "bf16_to_f32"
+        .F32ToBf16 => "f32_to_bf16"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IcmpOp {
+    Eq
+    Ne
+    Slt
+    Sle
+    Sgt
+    Sge
+    Ult
+    Ule
+    Ugt
+    Uge
+}
+
+pub fn IcmpOp.name(op: IcmpOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Slt => "slt"
+        .Sle => "sle"
+        .Sgt => "sgt"
+        .Sge => "sge"
+        .Ult => "ult"
+        .Ule => "ule"
+        .Ugt => "ugt"
+        .Uge => "uge"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FcmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn FcmpOp.name(op: FcmpOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IntCastOp {
+    ZExt
+    SExt
+    Trunc
+}
+
+pub fn IntCastOp.name(op: IntCastOp) -> str {
+    match op {
+        .ZExt => "zext"
+        .SExt => "sext"
+        .Trunc => "trunc"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MemOrder {
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+}
+
+pub fn MemOrder.name(o: MemOrder) -> str {
+    match o {
+        .Relaxed => "relaxed"
+        .Acquire => "acquire"
+        .Release => "release"
+        .AcqRel => "acq_rel"
+        .SeqCst => "seq_cst"
+    }
+}
+
+pub fn MemOrder.llvm_name(o: MemOrder) -> str {
+    match o {
+        .Relaxed => "monotonic"
+        .Acquire => "acquire"
+        .Release => "release"
+        .AcqRel => "acq_rel"
+        .SeqCst => "seq_cst"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AtomicRmwOp {
+    Xchg
+    Add
+    Sub
+    And
+    Or
+    Xor
+    Smin
+    Smax
+    Umin
+    Umax
+}
+
+pub fn AtomicRmwOp.name(op: AtomicRmwOp) -> str {
+    match op {
+        .Xchg => "xchg"
+        .Add => "add"
+        .Sub => "sub"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Smin => "smin"
+        .Smax => "smax"
+        .Umin => "umin"
+        .Umax => "umax"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FnLinkage {
+    Local
+    Export
+    LinkOnce
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DataLinkage {
+    Local
+    Export
+    LinkOnce
+    Extern
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Callee {
+    Func { id: FuncId }
+    Extern { id: ExternId }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DataRelocTarget {
+    Data { id: DataId }
+    Func { id: FuncId }
+    TailFunc { id: FuncId }
+    Extern { id: ExternId }
+}
+
+pub enum DataInit {
+    Bytes { bytes: Vec<u8> }
+    Zero { len: u64 }
+    IntScalar { ty: IrType, value: Int128 }
+    FloatScalar { ty: IrType, bits: u64 }
+    SymAddr { target: DataRelocTarget, addend: i64 }
+}
+
+pub struct DataDecl {
+    pub name: str
+    pub symbol: str
+    pub linkage: DataLinkage
+    pub thread_local: bool
+    pub writable: bool
+    pub align: u32
+    pub items: Vec<DataInit>
+}
+
+pub struct SoaField {
+    pub name: str
+    pub ty: IrType
+}
+
+pub struct SoaSchema {
+    pub name: str
+    pub fields: Vec<SoaField>
+}
+
+pub struct TbaaTypeDecl {
+    pub name: str
+    pub parent: Option<TbaaTypeId>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DebugTypeRef {
+    Primitive { ty: IrType }
+    Named { id: DebugTypeId }
+}
+
+pub struct DebugField {
+    pub name: str
+    pub ty: DebugTypeRef
+    pub offset_bytes: u32
+}
+
+pub enum DebugTypeKind {
+    Struct { size_bytes: u32, align_bytes: u32, fields: Vec<DebugField> }
+    Union { size_bytes: u32, align_bytes: u32, fields: Vec<DebugField> }
+    Array { elem: DebugTypeRef, len: u32, size_bytes: u32, align_bytes: u32 }
+    Ptr { pointee: DebugTypeRef }
+}
+
+pub struct DebugTypeDecl {
+    pub name: str
+    pub kind: DebugTypeKind
+}
+
+pub struct DebugVar {
+    pub name: str
+    pub val: ValueId
+    pub ty: Option<DebugTypeRef>
+    pub arg_index: Option<u32>
+    pub loc: Option<SourceLoc>
+}
+
+@derive(Eq)
+pub struct BranchTarget {
+    pub block: BlockId
+    pub args: Vec<ValueId>
+}
+
+@derive(Eq)
+pub struct SwitchCase {
+    pub value: Int128
+    pub target: BranchTarget
+}
+
+/// Complete Bedrock SSA instruction set.
+@derive(Eq)
+pub enum Inst {
+    IConst { dst: ValueId, ty: IrType, value: Int128 }
+    FConst { dst: ValueId, ty: IrType, bits: u64 }
+    IntBin { dst: ValueId, op: IntBinOp, lhs: ValueId, rhs: ValueId, flags: IntFlags }
+    IntOverflow { dst_val: ValueId, dst_ovf: ValueId, op: OverflowOp, lhs: ValueId, rhs: ValueId }
+    FloatUnary { dst: ValueId, op: FloatUnaryOp, val: ValueId, fmf: FastMathFlags }
+    FloatBin { dst: ValueId, op: FloatBinOp, lhs: ValueId, rhs: ValueId, fmf: FastMathFlags }
+    Fma { dst: ValueId, a: ValueId, b: ValueId, c: ValueId, fmf: FastMathFlags }
+    VReduceAdd { dst: ValueId, val: ValueId, fmf: FastMathFlags }
+    HalfConvert { dst: ValueId, op: HalfConvertOp, val: ValueId }
+    Icmp { dst: ValueId, op: IcmpOp, lhs: ValueId, rhs: ValueId }
+    Fcmp { dst: ValueId, op: FcmpOp, lhs: ValueId, rhs: ValueId, fmf: FastMathFlags }
+    Select { dst: ValueId, cond: ValueId, on_true: ValueId, on_false: ValueId }
+    IntCast { dst: ValueId, op: IntCastOp, dst_ty: IrType, src: ValueId }
+    IntToFloat { dst: ValueId, dst_ty: IrType, src: ValueId, signed: bool }
+    FloatToInt { dst: ValueId, dst_ty: IrType, src: ValueId, signed: bool }
+    FpExt { dst: ValueId, dst_ty: IrType, src: ValueId }
+    FpTrunc { dst: ValueId, dst_ty: IrType, src: ValueId }
+    Bitcast { dst: ValueId, dst_ty: IrType, src: ValueId }
+    PtrToInt { dst: ValueId, dst_ty: IrType, src: ValueId }
+    IntToPtr { dst: ValueId, src: ValueId }
+    Bswap { dst: ValueId, src: ValueId }
+    Popcnt { dst: ValueId, src: ValueId }
+    Ctz { dst: ValueId, src: ValueId }
+    Clz { dst: ValueId, src: ValueId }
+    VSplat { dst: ValueId, dst_ty: IrType, val: ValueId }
+    VScale { dst: ValueId, dst_ty: IrType }
+    VBitmask { dst: ValueId, val: ValueId }
+    VExtract { dst: ValueId, vec: ValueId, lane: u32 }
+    VInsert { dst: ValueId, vec: ValueId, val: ValueId, lane: u32 }
+    VShuffle { dst: ValueId, a: ValueId, b: ValueId, lanes: Vec<u32> }
+    VSelect { dst: ValueId, mask: ValueId, on_true: ValueId, on_false: ValueId }
+    StackAlloc { dst: ValueId, size: u64, align: u32 }
+    DataAddr { dst: ValueId, data: DataId }
+    FuncAddr { dst: ValueId, callee: Callee }
+    TailFuncAddr { dst: ValueId, func: FuncId }
+    PtrAdd { dst: ValueId, base: ValueId, offset: ValueId, inbounds: bool }
+    Load { dst: ValueId, ty: IrType, addr: ValueId, attrs: MemAttrs }
+    Store { ty: IrType, addr: ValueId, val: ValueId, attrs: MemAttrs }
+    Memcpy { dst: ValueId, src: ValueId, len: ValueId }
+    Memmove { dst: ValueId, src: ValueId, len: ValueId }
+    Memset { dst: ValueId, val: ValueId, len: ValueId }
+    AtomicLoad { dst: ValueId, ty: IrType, addr: ValueId, order: MemOrder }
+    AtomicStore { ty: IrType, addr: ValueId, val: ValueId, order: MemOrder }
+    AtomicRmw { dst: ValueId, op: AtomicRmwOp, addr: ValueId, val: ValueId, order: MemOrder }
+    AtomicCmpxchg { dst_old: ValueId, dst_ok: ValueId, addr: ValueId, expected: ValueId, desired: ValueId, success: MemOrder, failure: MemOrder }
+    Fence { order: MemOrder }
+    Call { dsts: Vec<ValueId>, callee: Callee, args: Vec<ValueId>, arg_attrs: Vec<Option<ParamAttr>> }
+    CallIndirect { dsts: Vec<ValueId>, callee_ptr: ValueId, param_tys: Vec<IrType>, param_attrs: Vec<Option<ParamAttr>>, ret_tys: Vec<IrType>, args: Vec<ValueId> }
+    TrapIf { cond: ValueId, msg: str, loc: Option<SourceLoc> }
+    Assume { cond: ValueId }
+    InlineAsm { dsts: Vec<ValueId>, template: str, constraints: str, args: Vec<ValueId>, ret_tys: Vec<IrType>, side_effects: bool, align_stack: bool, intel_dialect: bool }
+    // High-IR: SoA
+    SoaAlloc { dst: ValueId, schema: SoaId, count: ValueId, allocator: Option<ValueId> }
+    SoaFree { table: ValueId, deallocator: Option<ValueId> }
+    SoaLoad { dst: ValueId, schema: SoaId, field: u32, table: ValueId, index: ValueId }
+    SoaStore { schema: SoaId, field: u32, table: ValueId, index: ValueId, val: ValueId }
+    // High-IR: Streams
+    StreamSlice { dst: ValueId, elem: StreamElem, base: ValueId, len: ValueId, alias_region: Option<u32>, align: Option<u32> }
+    StreamSoa { dst: ValueId, schema: SoaId, field: u32, table: ValueId, len: ValueId }
+    StreamRange { dst: ValueId, start: ValueId, end: ValueId }
+    StreamMap { dst: ValueId, stream: ValueId, func: FuncId, env: Vec<ValueId> }
+    StreamFilter { dst: ValueId, stream: ValueId, pred: FuncId, env: Vec<ValueId> }
+    StreamReduce { dst: ValueId, stream: ValueId, init: ValueId, func: FuncId, env: Vec<ValueId> }
+    StreamCountEq { dst: ValueId, stream: ValueId, needle: ValueId }
+    StreamFindEq { dst: ValueId, stream: ValueId, needle: ValueId }
+    // High-IR: Scoped Regions
+    RegionEnter { dst: ValueId, allocator: Option<ValueId>, deallocator: Option<ValueId> }
+    RegionAlloc { dst: ValueId, reg: ValueId, size: ValueId, align: u32 }
+    RegionExit { reg: ValueId }
+}
+
+@derive(Eq)
+pub enum Term {
+    Ret { values: Vec<ValueId> }
+    Br { target: BranchTarget, loop_hint: LoopHint }
+    BrIf { cond: ValueId, then_target: BranchTarget, else_target: BranchTarget, loop_hint: LoopHint }
+    Switch { scrutinee: ValueId, default_target: BranchTarget, cases: Vec<SwitchCase> }
+    TailCall { callee: Callee, args: Vec<ValueId> }
+    TailCallIndirect { callee_ptr: ValueId, param_tys: Vec<IrType>, ret_tys: Vec<IrType>, args: Vec<ValueId> }
+    Trap { msg: str, loc: Option<SourceLoc> }
+    Unreachable
+}
+
+pub struct Block {
+    pub id: BlockId
+    pub name: str
+    pub params: Vec<ValueId>
+    pub insts: Vec<Inst>
+    pub inst_locs: Vec<Option<SourceLoc>>
+    pub term: Term
+    pub term_loc: Option<SourceLoc>
+}
+
+pub struct Function {
+    pub name: str
+    pub linkage: FnLinkage
+    pub is_tail: bool
+    pub params: Vec<ValueId>
+    pub param_attrs: Vec<Option<ParamAttr>>
+    pub rets: Vec<IrType>
+    pub attrs: FnAttrs
+    pub loc: Option<SourceLoc>
+    pub debug_vars: Vec<DebugVar>
+    pub value_types: Vec<IrType>
+    pub blocks: Vec<Block>
+}
+
+pub struct ExternDecl {
+    pub name: str
+    pub symbol: str
+    pub params: Vec<IrType>
+    pub param_attrs: Vec<Option<ParamAttr>>
+    pub rets: Vec<IrType>
+    pub variadic: bool
+    pub attrs: FnAttrs
+}
+
+pub struct Module {
+    pub data: Vec<DataDecl>
+    pub soas: Vec<SoaSchema>
+    pub debug_types: Vec<DebugTypeDecl>
+    pub tbaa_types: Vec<TbaaTypeDecl>
+    pub externs: Vec<ExternDecl>
+    pub trap_handler: Option<Callee>
+    pub functions: Vec<Function>
+}
+
+pub fn Module.new() -> Module {
+    Module {
+        data: [],
+        soas: [],
+        debug_types: [],
+        tbaa_types: [],
+        externs: [],
+        trap_handler: .None,
+        functions: [],
+    }
+}
+
+/// Default C linker symbol replaces `.` with `_` (matches `docs/brir-spec.md` §1).
+pub fn default_linker_symbol(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch == '.' { out.push_byte('_') } else { out.push_byte(ch) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Function.linker_symbol(f: Function) -> str {
+    default_linker_symbol(f.name)
+}
+
+pub fn Function.value_type(f: Function, v: ValueId) -> Option<IrType> {
+    let idx = v.id.to_u64()
+    if idx < f.value_types.len() { .Some(f.value_types[idx]) } else { .None }
+}
+
+pub fn Function.alloc_value(mut f: Function, ty: IrType) -> ValueId {
+    let id = ValueId { id: f.value_types.len().to_u32() }
+    f.value_types.push(ty)
+    id
+}
+
+pub fn Function.add_block(mut f: Function, name: str) -> BlockId {
+    let id = BlockId { id: f.blocks.len().to_u32() }
+    f.blocks.push(Block {
+        id,
+        name: name.clone(),
+        params: [],
+        insts: [],
+        inst_locs: [],
+        term: .Unreachable,
+        term_loc: .None,
+    })
+    id
+}
+
+pub fn Function.push_inst(mut f: Function, block: BlockId, move inst: Inst) {
+    let bi = block.id.to_u64()
+    f.blocks[bi].insts.push(move inst)
+    f.blocks[bi].inst_locs.push(.None)
+}
+
+pub fn Function.set_term(mut f: Function, block: BlockId, move term: Term) {
+    f.blocks[block.id.to_u64()].term = move term
+}
+
+pub fn is_power_of_two(n: u32) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+/// Returns every `ValueId` defined by `inst` (0, 1, 2, or N).
+pub fn inst_results(inst: Inst) -> Vec<ValueId> {
+    match inst {
+        .IConst { dst, .. } | .FConst { dst, .. } | .IntBin { dst, .. }
+        | .FloatUnary { dst, .. } | .FloatBin { dst, .. } | .Fma { dst, .. }
+        | .VReduceAdd { dst, .. } | .HalfConvert { dst, .. } | .Icmp { dst, .. }
+        | .Fcmp { dst, .. } | .Select { dst, .. } | .IntCast { dst, .. }
+        | .IntToFloat { dst, .. } | .FloatToInt { dst, .. } | .FpExt { dst, .. }
+        | .FpTrunc { dst, .. } | .Bitcast { dst, .. } | .PtrToInt { dst, .. }
+        | .IntToPtr { dst, .. } | .Bswap { dst, .. } | .Popcnt { dst, .. }
+        | .Ctz { dst, .. } | .Clz { dst, .. } | .VSplat { dst, .. } | .VScale { dst, .. }
+        | .VBitmask { dst, .. } | .VExtract { dst, .. } | .VInsert { dst, .. }
+        | .VShuffle { dst, .. } | .VSelect { dst, .. } | .StackAlloc { dst, .. }
+        | .DataAddr { dst, .. } | .FuncAddr { dst, .. } | .TailFuncAddr { dst, .. }
+        | .PtrAdd { dst, .. } | .Load { dst, .. } | .AtomicLoad { dst, .. }
+        | .AtomicRmw { dst, .. } | .SoaAlloc { dst, .. } | .SoaLoad { dst, .. }
+        | .StreamSlice { dst, .. } | .StreamSoa { dst, .. } | .StreamRange { dst, .. }
+        | .StreamMap { dst, .. } | .StreamFilter { dst, .. } | .StreamReduce { dst, .. }
+        | .StreamCountEq { dst, .. } | .StreamFindEq { dst, .. } | .RegionEnter { dst, .. }
+        | .RegionAlloc { dst, .. } => [dst]
+        .IntOverflow { dst_val, dst_ovf, .. } => [dst_val, dst_ovf]
+        .AtomicCmpxchg { dst_old, dst_ok, .. } => [dst_old, dst_ok]
+        .Call { dsts, .. } | .CallIndirect { dsts, .. } | .InlineAsm { dsts, .. } => dsts.clone()
+        .Store { .. } | .Memcpy { .. } | .Memmove { .. } | .Memset { .. }
+        | .AtomicStore { .. } | .Fence { .. } | .TrapIf { .. } | .Assume { .. }
+        | .SoaFree { .. } | .SoaStore { .. } | .RegionExit { .. } => []
+    }
+}
+
+/// Returns every `ValueId` read by `inst`.
+pub fn inst_uses(inst: Inst) -> Vec<ValueId> {
+    match inst {
+        .IConst { .. } | .FConst { .. } | .VScale { .. } | .StackAlloc { .. }
+        | .DataAddr { .. } | .FuncAddr { .. } | .TailFuncAddr { .. } | .Fence { .. } => []
+        .IntBin { lhs, rhs, .. } | .IntOverflow { lhs, rhs, .. }
+        | .FloatBin { lhs, rhs, .. } | .Icmp { lhs, rhs, .. } | .Fcmp { lhs, rhs, .. } => [lhs, rhs]
+        .FloatUnary { val, .. } | .VReduceAdd { val, .. } | .HalfConvert { val, .. }
+        | .VSplat { val, .. } | .VBitmask { val, .. } => [val]
+        .Fma { a, b, c, .. } => [a, b, c]
+        .Select { cond, on_true, on_false, .. } => [cond, on_true, on_false]
+        .IntCast { src, .. } | .IntToFloat { src, .. } | .FloatToInt { src, .. }
+        | .FpExt { src, .. } | .FpTrunc { src, .. } | .Bitcast { src, .. }
+        | .PtrToInt { src, .. } | .IntToPtr { src, .. } | .Bswap { src, .. }
+        | .Popcnt { src, .. } | .Ctz { src, .. } | .Clz { src, .. } => [src]
+        .VExtract { vec, .. } => [vec]
+        .VInsert { vec, val, .. } => [vec, val]
+        .VShuffle { a, b, .. } => [a, b]
+        .VSelect { mask, on_true, on_false, .. } => [mask, on_true, on_false]
+        .PtrAdd { base, offset, .. } => [base, offset]
+        .Load { addr, .. } | .AtomicLoad { addr, .. } => [addr]
+        .Store { addr, val, .. } | .AtomicStore { addr, val, .. } | .AtomicRmw { addr, val, .. } => [addr, val]
+        .Memcpy { dst, src, len } | .Memmove { dst, src, len } => [dst, src, len]
+        .Memset { dst, val, len } => [dst, val, len]
+        .AtomicCmpxchg { addr, expected, desired, .. } => [addr, expected, desired]
+        .Call { args, .. } | .InlineAsm { args, .. } => args.clone()
+        .CallIndirect { callee_ptr, args, .. } => {
+            let out: Vec<ValueId> = [callee_ptr]
+            for a in args { out.push(a) }
+            out
+        }
+        .TrapIf { cond, .. } | .Assume { cond } => [cond]
+        .SoaAlloc { count, allocator, .. } => {
+            let out: Vec<ValueId> = [count]
+            if allocator is .Some(a) { out.push(a) }
+            out
+        }
+        .SoaFree { table, deallocator } => {
+            let out: Vec<ValueId> = [table]
+            if deallocator is .Some(d) { out.push(d) }
+            out
+        }
+        .SoaLoad { table, index, .. } => [table, index]
+        .SoaStore { table, index, val, .. } => [table, index, val]
+        .StreamSlice { base, len, .. } => [base, len]
+        .StreamSoa { table, len, .. } => [table, len]
+        .StreamRange { start, end, .. } => [start, end]
+        .StreamMap { stream, env, .. } | .StreamFilter { stream, env, .. } => {
+            let out: Vec<ValueId> = [stream]
+            for e in env { out.push(e) }
+            out
+        }
+        .StreamReduce { stream, init, env, .. } => {
+            let out: Vec<ValueId> = [stream, init]
+            for e in env { out.push(e) }
+            out
+        }
+        .StreamCountEq { stream, needle, .. } | .StreamFindEq { stream, needle, .. } => [stream, needle]
+        .RegionEnter { allocator, deallocator, .. } => {
+            let out: Vec<ValueId> = []
+            if allocator is .Some(a) { out.push(a) }
+            if deallocator is .Some(d) { out.push(d) }
+            out
+        }
+        .RegionAlloc { reg, size, .. } => [reg, size]
+        .RegionExit { reg } => [reg]
+    }
+}
+
+/// Returns every `ValueId` read by `term`.
+pub fn term_uses(term: Term) -> Vec<ValueId> {
+    match term {
+        .Ret { values } => values.clone()
+        .Br { target, .. } => target.args.clone()
+        .BrIf { cond, then_target, else_target, .. } => {
+            let out: Vec<ValueId> = [cond]
+            for a in then_target.args { out.push(a) }
+            for a in else_target.args { out.push(a) }
+            out
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let out: Vec<ValueId> = [scrutinee]
+            for a in default_target.args { out.push(a) }
+            for c in cases {
+                for a in c.target.args { out.push(a) }
+            }
+            out
+        }
+        .TailCall { args, .. } => args.clone()
+        .TailCallIndirect { callee_ptr, args, .. } => {
+            let out: Vec<ValueId> = [callee_ptr]
+            for a in args { out.push(a) }
+            out
+        }
+        .Trap { .. } | .Unreachable => []
+    }
+}
+
+/// Returns successor `BlockId`s of `term`.
+pub fn term_successors(term: Term) -> Vec<BlockId> {
+    match term {
+        .Br { target, .. } => [target.block]
+        .BrIf { then_target, else_target, .. } => [then_target.block, else_target.block]
+        .Switch { default_target, cases, .. } => {
+            let out: Vec<BlockId> = [default_target.block]
+            for c in cases { out.push(c.target.block) }
+            out
+        }
+        _ => []
+    }
+}
+
+/// Structured parse or verification error carrying a code, message, and optional span.
+@derive(Eq, Show)
+pub struct IrError {
+    pub code: str
+    pub message: str
+    pub span: Option<Span>
+}

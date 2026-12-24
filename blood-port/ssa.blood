@@ -1,0 +1,248 @@
+namespace bedrock
+
+/// Mutable local-variable handle for automatic Braun et al. (2013) SSA construction.
+@derive(Copy, Eq, Hash, Show)
+pub struct VarId { pub id: u32 }
+
+/// Automatic SSA construction layer adapted for Bedrock's block-parameter SSA IR.
+pub struct SsaBuilder {
+    pub func: FuncId
+    var_types: Vec<IrType>
+    current_def: Vec<Map<BlockId, ValueId>>
+    sealed_blocks: Set<BlockId>
+    incomplete_phis: Map<BlockId, Vec<(VarId, ValueId)>>
+    phi_owner: Map<ValueId, BlockId>
+    replacements: Map<ValueId, ValueId>
+}
+
+pub fn SsaBuilder.new(func: FuncId) -> SsaBuilder {
+    SsaBuilder {
+        func,
+        var_types: [],
+        current_def: [],
+        sealed_blocks: Set.new(),
+        incomplete_phis: Map.new(),
+        phi_owner: Map.new(),
+        replacements: Map.new(),
+    }
+}
+
+pub fn SsaBuilder.declare_var(mut ssa: SsaBuilder, ty: IrType) -> VarId {
+    let id = VarId { id: ssa.var_types.len().to_u32() }
+    ssa.var_types.push(ty)
+    ssa.current_def.push(Map.new())
+    id
+}
+
+pub fn SsaBuilder.resolve_val(ssa: SsaBuilder, v: ValueId) -> ValueId {
+    let cur = v
+    loop {
+        if ssa.replacements.get_cloned(cur) is .Some(next) {
+            if next == cur { break cur }
+            cur = next
+        } else {
+            break cur
+        }
+    }
+}
+
+pub fn SsaBuilder.def_var(
+    mut ssa: SsaBuilder,
+    mb: ModuleBuilder,
+    block: BlockId,
+    var: VarId,
+    val: ValueId,
+) fails { IrError } {
+    let vi = var.id.to_u64()
+    if vi >= ssa.var_types.len() {
+        fail IrError { code: "E_SSA", message: "invalid variable id #${var.id}", span: .None }
+    }
+    let resolved = ssa.resolve_val(val)
+    let expected = ssa.var_types[vi]
+    let found = mb.module.functions[ssa.func.id.to_u64()].value_type(resolved) ?? .Void
+    if found != expected {
+        fail IrError { code: "E_SSA", message: "variable #${var.id} expects `${expected.name()}`, got `${found.name()}`", span: .None }
+    }
+    ssa.current_def[vi].insert(block, resolved)
+}
+
+priv fn collect_preds(f: Function, target: BlockId) -> Vec<BlockId> {
+    let preds: Vec<BlockId> = []
+    for bi in 0..f.blocks.len() {
+        let succs = term_successors(f.blocks[bi].term)
+        let hits = false
+        for s in succs {
+            if s == target { hits = true }
+        }
+        if hits { preds.push(BlockId { id: bi.to_u32() }) }
+    }
+    preds
+}
+
+priv fn pad_branch_args(mut target: BranchTarget, want_len: u64, filler: ValueId) {
+    if target.args.len() < want_len {
+        target.args.reserve(want_len - target.args.len())
+        while target.args.len() < want_len {
+            target.args.push(filler)
+        }
+    }
+}
+
+priv fn set_edge_arg(mut f: Function, pred: BlockId, dst_block: BlockId, slot: u64, val: ValueId) {
+    let bi = pred.id.to_u64()
+    let want = f.blocks[dst_block.id.to_u64()].params.len()
+    match f.blocks[bi].term {
+        .Br { target, loop_hint } => {
+            if target.block == dst_block {
+                let nt = target.clone()
+                pad_branch_args(mut nt, want, val)
+                nt.args[slot] = val
+                f.blocks[bi].term = .Br { target: move nt, loop_hint }
+            }
+        }
+        .BrIf { cond, then_target, else_target, loop_hint } => {
+            let tt = then_target.clone()
+            let et = else_target.clone()
+            let changed = false
+            if tt.block == dst_block {
+                pad_branch_args(mut tt, want, val)
+                tt.args[slot] = val
+                changed = true
+            }
+            if et.block == dst_block {
+                pad_branch_args(mut et, want, val)
+                et.args[slot] = val
+                changed = true
+            }
+            if changed {
+                f.blocks[bi].term = .BrIf { cond, then_target: move tt, else_target: move et, loop_hint }
+            }
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let dt = default_target.clone()
+            let ncases: Vec<SwitchCase> = []
+            let changed = false
+            if dt.block == dst_block {
+                pad_branch_args(mut dt, want, val)
+                dt.args[slot] = val
+                changed = true
+            }
+            for c in cases {
+                let ct = c.target.clone()
+                if ct.block == dst_block {
+                    pad_branch_args(mut ct, want, val)
+                    ct.args[slot] = val
+                    changed = true
+                }
+                ncases.push(SwitchCase { value: c.value, target: move ct })
+            }
+            if changed {
+                f.blocks[bi].term = .Switch { scrutinee, default_target: move dt, cases: move ncases }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn SsaBuilder.alloc_phi(mut ssa: SsaBuilder, mut mb: ModuleBuilder, block: BlockId, var: VarId) -> ValueId {
+    let ty = ssa.var_types[var.id.to_u64()]
+    let fi = ssa.func.id.to_u64()
+    let p = mb.module.functions[fi].alloc_value(ty)
+    mb.module.functions[fi].blocks[block.id.to_u64()].params.push(p)
+    ssa.phi_owner.insert(p, block)
+    p
+}
+
+priv fn SsaBuilder.use_var_rec(
+    mut ssa: SsaBuilder,
+    mut mb: ModuleBuilder,
+    block: BlockId,
+    var: VarId,
+) -> ValueId fails { IrError } {
+    let vi = var.id.to_u64()
+    if vi >= ssa.var_types.len() {
+        fail IrError { code: "E_SSA", message: "invalid variable id #${var.id}", span: .None }
+    }
+    if ssa.current_def[vi].get_cloned(block) is .Some(v) {
+        return ssa.resolve_val(v)
+    }
+    if block.id == 0 {
+        fail IrError { code: "E_SSA", message: "variable #${var.id} used in entry block before definition", span: .None }
+    }
+    if !ssa.sealed_blocks.contains(block) {
+        let phi = ssa.alloc_phi(mut mb, block, var)
+        ssa.current_def[vi].insert(block, phi)
+        let list = ssa.incomplete_phis.get_cloned(block) ?? []
+        list.push((var, phi))
+        ssa.incomplete_phis.insert(block, move list)
+        return phi
+    }
+    let preds = collect_preds(mb.module.functions[ssa.func.id.to_u64()], block)
+    if preds.len() == 1 {
+        let val = ssa.use_var_rec(mut mb, preds[0], var)?
+        ssa.current_def[vi].insert(block, val)
+        return val
+    }
+    if preds.is_empty() {
+        fail IrError { code: "E_SSA", message: "variable #${var.id} used in unreachable block #${block.id} with no def", span: .None }
+    }
+    let phi = ssa.alloc_phi(mut mb, block, var)
+    ssa.current_def[vi].insert(block, phi)
+    ssa.populate_phi(mut mb, block, var, phi)?
+    ssa.resolve_val(phi)
+}
+
+priv fn SsaBuilder.populate_phi(
+    mut ssa: SsaBuilder,
+    mut mb: ModuleBuilder,
+    block: BlockId,
+    var: VarId,
+    phi: ValueId,
+) fails { IrError } {
+    let fi = ssa.func.id.to_u64()
+    let slot_opt: Option<u64> = for i in 0..mb.module.functions[fi].blocks[block.id.to_u64()].params.len() {
+        if mb.module.functions[fi].blocks[block.id.to_u64()].params[i] == phi {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(slot) = slot_opt else { return }
+    let preds = collect_preds(mb.module.functions[fi], block)
+    for pred in preds {
+        let v = ssa.use_var_rec(mut mb, pred, var)?
+        set_edge_arg(mut mb.module.functions[fi], pred, block, slot, v)
+    }
+}
+
+pub fn SsaBuilder.use_var(
+    mut ssa: SsaBuilder,
+    mut mb: ModuleBuilder,
+    block: BlockId,
+    var: VarId,
+) -> ValueId fails { IrError } {
+    ssa.use_var_rec(mut mb, block, var)?
+}
+
+pub fn SsaBuilder.seal_block(
+    mut ssa: SsaBuilder,
+    mut mb: ModuleBuilder,
+    block: BlockId,
+) fails { IrError } {
+    if !ssa.sealed_blocks.insert(block) { return }
+    let incompletes = ssa.incomplete_phis.remove(block) ?? []
+    for pair in incompletes {
+        let (var, phi) = pair
+        let resolved = ssa.resolve_val(phi)
+        if ssa.phi_owner.get_cloned(resolved) is .Some(owner) {
+            ssa.populate_phi(mut mb, owner, var, resolved)?
+        }
+    }
+}
+
+pub fn SsaBuilder.seal_all_blocks(mut ssa: SsaBuilder, mut mb: ModuleBuilder) fails { IrError } {
+    let n = mb.module.functions[ssa.func.id.to_u64()].blocks.len()
+    for bi in 0..n {
+        ssa.seal_block(mut mb, BlockId { id: bi.to_u32() })?
+    }
+}

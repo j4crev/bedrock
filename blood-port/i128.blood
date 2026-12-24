@@ -1,0 +1,288 @@
+namespace bedrock
+
+/// Two's-complement 128-bit integer (`lo` = bits 0..64, `hi` = bits 64..128).
+/// Replaces Rust's primitive `i128` / `u128` for `.brir` integer constants and data items.
+@derive(Copy, Eq, Hash)
+pub struct Int128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn Int128.zero() -> Int128 { Int128 { lo: 0, hi: 0 } }
+pub fn Int128.one() -> Int128 { Int128 { lo: 1, hi: 0 } }
+
+pub fn Int128.from_u64(v: u64) -> Int128 {
+    Int128 { lo: v, hi: 0 }
+}
+
+priv fn i128_from_i64(v: i64) -> Int128 {
+    let hi: u64 = if v < 0 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    Int128 { lo: v.to_u64(), hi }
+}
+
+pub fn Int128.is_zero(a: Int128) -> bool {
+    a.lo == 0 && a.hi == 0
+}
+
+pub fn Int128.is_neg(a: Int128) -> bool {
+    (a.hi >> 63u64) != 0
+}
+
+@overflow(wrap)
+pub fn Int128.wrapping_add(a: Int128, b: Int128) -> Int128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi = a.hi + b.hi + carry
+    Int128 { lo, hi }
+}
+
+@overflow(wrap)
+pub fn Int128.wrapping_sub(a: Int128, b: Int128) -> Int128 {
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    let lo = a.lo - b.lo
+    let hi = a.hi - b.hi - borrow
+    Int128 { lo, hi }
+}
+
+pub fn Int128.wrapping_neg(a: Int128) -> Int128 {
+    Int128.wrapping_add(Int128 { lo: ~a.lo, hi: ~a.hi }, Int128.one())
+}
+
+@overflow(wrap)
+pub fn Int128.wrapping_mul(a: Int128, b: Int128) -> Int128 {
+    // Split 64-bit lo halves into 32-bit limbs for portable wide multiply.
+    let a0 = a.lo & 0xffff_ffffu64
+    let a1 = a.lo >> 32u64
+    let b0 = b.lo & 0xffff_ffffu64
+    let b1 = b.lo >> 32u64
+
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+
+    let mid1 = (p00 >> 32u64) + (p01 & 0xffff_ffffu64) + (p10 & 0xffff_ffffu64)
+    let lo = (p00 & 0xffff_ffffu64) | (mid1 << 32u64)
+    let hi_lo = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid1 >> 32u64)
+    let hi = hi_lo + a.lo * b.hi + a.hi * b.lo
+    Int128 { lo, hi }
+}
+
+pub fn Int128.bit_and(a: Int128, b: Int128) -> Int128 {
+    Int128 { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+
+pub fn Int128.bit_or(a: Int128, b: Int128) -> Int128 {
+    Int128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+pub fn Int128.bit_xor(a: Int128, b: Int128) -> Int128 {
+    Int128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+pub fn Int128.shl(a: Int128, amt: u64) -> Int128 {
+    let s = amt & 127u64
+    if s == 0 {
+        a
+    } else if s < 64 {
+        Int128 { lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (64u64 - s)) }
+    } else {
+        Int128 { lo: 0, hi: a.lo << (s - 64u64) }
+    }
+}
+
+pub fn Int128.ushr(a: Int128, amt: u64) -> Int128 {
+    let s = amt & 127u64
+    if s == 0 {
+        a
+    } else if s < 64 {
+        Int128 { lo: (a.lo >> s) | (a.hi << (64u64 - s)), hi: a.hi >> s }
+    } else {
+        Int128 { lo: a.hi >> (s - 64u64), hi: 0 }
+    }
+}
+
+pub fn Int128.sshr(a: Int128, amt: u64) -> Int128 {
+    let s = amt & 127u64
+    let sign_hi: u64 = if a.is_neg() { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    if s == 0 {
+        a
+    } else if s < 64 {
+        let new_hi = (a.hi.to_i64() >> s.to_i64()).to_u64()
+        Int128 { lo: (a.lo >> s) | (a.hi << (64u64 - s)), hi: new_hi }
+    } else {
+        let new_lo = (a.hi.to_i64() >> (s - 64u64).to_i64()).to_u64()
+        Int128 { lo: new_lo, hi: sign_hi }
+    }
+}
+
+pub fn Int128.cmp_u(a: Int128, b: Int128) -> Ordering {
+    if a.hi < b.hi { return .Less }
+    if a.hi > b.hi { return .Greater }
+    if a.lo < b.lo { return .Less }
+    if a.lo > b.lo { return .Greater }
+    .Equal
+}
+
+pub fn Int128.cmp_s(a: Int128, b: Int128) -> Ordering {
+    let ah = a.hi.to_i64()
+    let bh = b.hi.to_i64()
+    if ah < bh { return .Less }
+    if ah > bh { return .Greater }
+    if a.lo < b.lo { return .Less }
+    if a.lo > b.lo { return .Greater }
+    .Equal
+}
+
+/// Unsigned divide by a small positive `u64` (`1..=16`), returning `(quot, rem)`.
+priv fn u128_div_rem_small(a: Int128, d: u64) -> (Int128, u64) {
+    let q_hi = a.hi / d
+    let r_hi = a.hi % d
+    // Long-divide 96-bit `(r_hi << 64) | a.lo` in two 32-bit steps so `rem * 2^32` fits u64.
+    let top = (r_hi << 32u64) | (a.lo >> 32u64)
+    let q1 = top / d
+    let r1 = top % d
+    let bot = (r1 << 32u64) | (a.lo & 0xffff_ffffu64)
+    let q0 = bot / d
+    let rem = bot % d
+    (Int128 { lo: (q1 << 32u64) | q0, hi: q_hi }, rem)
+}
+
+/// Format as unsigned decimal into `out`.
+pub fn Int128.push_unsigned_dec(a: Int128, mut out: std.bytes.Bytes) {
+    if a.is_zero() {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    loop (cur: Int128 = a) {
+        if cur.is_zero() { break }
+        let (q, r) = u128_div_rem_small(cur, 10u64)
+        digits.push('0' + r.to_u8())
+        continue(q)
+    }
+    let mut_i = digits.len()
+    while mut_i > 0 {
+        mut_i -= 1
+        out.push_byte(digits[mut_i])
+    }
+}
+
+/// Format as signed decimal into `out`.
+pub fn Int128.push_signed_dec(a: Int128, mut out: std.bytes.Bytes) {
+    if a.is_neg() {
+        out.push_byte('-')
+        let mag = a.wrapping_neg()
+        mag.push_unsigned_dec(mut out)
+    } else {
+        a.push_unsigned_dec(mut out)
+    }
+}
+
+priv fn i128_to_signed_str(a: Int128) -> str {
+    let out = std.bytes.Bytes.new()
+    a.push_signed_dec(mut out)
+    out.to_str() ?? "0"
+}
+
+priv fn i128_to_unsigned_str(a: Int128) -> str {
+    let out = std.bytes.Bytes.new()
+    a.push_unsigned_dec(mut out)
+    out.to_str() ?? "0"
+}
+
+/// Multiply unsigned `a` by `radix` and add `digit`, failing `std.Overflow` if >= 2^128.
+priv fn u128_mul_add_checked(a: Int128, radix: u64, digit: u64) -> Int128 fails { std.Overflow } {
+    // Check `a * radix` via 32-bit limbs so overflow never traps.
+    let lo0 = (a.lo & 0xffff_ffffu64) * radix + digit
+    let c0 = lo0 >> 32u64
+    let lo1 = (a.lo >> 32u64) * radix + c0
+    let c1 = lo1 >> 32u64
+    let hi0 = (a.hi & 0xffff_ffffu64) * radix + c1
+    let c2 = hi0 >> 32u64
+    let hi1 = (a.hi >> 32u64) * radix + c2
+    if (hi1 >> 32u64) != 0 {
+        fail std.Overflow {}
+    }
+    let lo = (lo0 & 0xffff_ffffu64) | ((lo1 & 0xffff_ffffu64) << 32u64)
+    let hi = (hi0 & 0xffff_ffffu64) | ((hi1 & 0xffff_ffffu64) << 32u64)
+    Int128 { lo, hi }
+}
+
+/// Parse an unsigned 128-bit integer (`0x..`, `0b..`, or decimal; `_` separators allowed).
+pub fn Int128.parse_unsigned(text: str) -> Int128 fails { std.Malformed, std.Overflow } {
+    let n = text.len()
+    if n == 0 { fail std.Malformed { at: 0 } }
+    let radix: u64 = 10
+    let pos: u64 = 0
+    if n >= 2 && text.byte(0) == '0' {
+        let b1 = text.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            radix = 16
+            pos = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            radix = 2
+            pos = 2
+        }
+    }
+    let acc = Int128.zero()
+    let saw_digit = false
+    while pos < n {
+        let ch = text.byte(pos)
+        if ch == '_' {
+            pos += 1
+            continue
+        }
+        let d: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10
+        } else {
+            fail std.Malformed { at: pos }
+        }
+        if d >= radix { fail std.Malformed { at: pos } }
+        acc = u128_mul_add_checked(acc, radix, d)?
+        saw_digit = true
+        pos += 1
+    }
+    if !saw_digit { fail std.Malformed { at: 0 } }
+    acc
+}
+
+/// Mask `a` down to `bits` width (`1..=128`), optionally sign-extending when `signed`.
+pub fn Int128.truncate_bits(a: Int128, bits: u64, signed: bool) -> Int128 {
+    if bits >= 128 { return a }
+    let lo_masked: u64 = if bits == 64 {
+        a.lo
+    } else if bits < 64 {
+        a.lo & ((1u64 << bits) - 1u64)
+    } else {
+        a.lo
+    }
+    let hi_masked: u64 = if bits <= 64 {
+        0u64
+    } else {
+        a.hi & ((1u64 << (bits - 64u64)) - 1u64)
+    }
+    if !signed {
+        return Int128 { lo: lo_masked, hi: hi_masked }
+    }
+    let sign_bit: bool = if bits <= 64 {
+        ((lo_masked >> (bits - 1u64)) & 1u64) != 0
+    } else {
+        ((hi_masked >> (bits - 65u64)) & 1u64) != 0
+    }
+    if !sign_bit {
+        Int128 { lo: lo_masked, hi: hi_masked }
+    } else if bits == 64 {
+        Int128 { lo: lo_masked, hi: 0xffff_ffff_ffff_ffffu64 }
+    } else if bits < 64 {
+        let fill = ~((1u64 << bits) - 1u64)
+        Int128 { lo: lo_masked | fill, hi: 0xffff_ffff_ffff_ffffu64 }
+    } else {
+        let fill = ~((1u64 << (bits - 64u64)) - 1u64)
+        Int128 { lo: lo_masked, hi: hi_masked | fill }
+    }
+}

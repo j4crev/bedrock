@@ -1,0 +1,555 @@
+namespace bedrock
+
+// ---- 1. SsaBuilder (Braun et al.) test ----
+
+test "SsaBuilder constructs valid SSA block parameters across if/else diamond and compiles" {
+    provide { std.sys.Host } {
+        let mb = ModuleBuilder.new()
+        let fid = mb.declare_function("main", .Export, [], [], [.I32])
+        let entry = mb.add_block(fid, "entry")
+        let then_bb = mb.add_block(fid, "then_bb")
+        let else_bb = mb.add_block(fid, "else_bb")
+        let merge_bb = mb.add_block(fid, "merge_bb")
+
+        let ssa = SsaBuilder.new(fid)
+        let x_var = ssa.declare_var(.I32)
+
+        // entry: branch on true
+        let cur_e = FnCursor { func: fid, block: entry }
+        let cond = mb.iconst(cur_e, .Bool, Int128.one())
+        mb.br_if(cur_e, cond, then_bb, [], else_bb, [])
+        ssa.seal_block(mut mb, entry)?
+
+        // then_bb: x = 42
+        let cur_t = FnCursor { func: fid, block: then_bb }
+        let v42 = mb.iconst(cur_t, .I32, Int128.from_u64(42u64))
+        ssa.def_var(mb, then_bb, x_var, v42)?
+        mb.br(cur_t, merge_bb, [])
+        ssa.seal_block(mut mb, then_bb)?
+
+        // else_bb: x = 7
+        let cur_el = FnCursor { func: fid, block: else_bb }
+        let v7 = mb.iconst(cur_el, .I32, Int128.from_u64(7u64))
+        ssa.def_var(mb, else_bb, x_var, v7)?
+        mb.br(cur_el, merge_bb, [])
+        ssa.seal_block(mut mb, else_bb)?
+
+        // merge_bb: return x (auto-inserts block param and patches both preds!)
+        let cur_m = FnCursor { func: fid, block: merge_bb }
+        let res = ssa.use_var(mut mb, merge_bb, x_var)?
+        mb.ret(cur_m, [res])
+        ssa.seal_all_blocks(mut mb)?
+
+        let m = mb.finish()
+        verify_module(m)?
+        let brir = format_module(m)
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-ssa")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "ssa_bin")
+        build_native(brir, bin, BuildOptions { module_name: "ssa_test", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.status is std.sys.Exit.Code { code: 42 }
+    }
+}
+
+// ---- 2. High-IR SoA + Stream fusion end-to-end ----
+
+test "High-IR SoA + stream_soa + stream_map + stream_reduce compiles and runs natively" {
+    provide { std.sys.Host } {
+        let src = """
+        soa @Particles { x: i64, y: i64 }
+
+        fn @double(%v: i64) -> i64 {
+          entry:
+            %r = add %v, %v
+            ret %r
+        }
+
+        fn @sum_step(%acc: i64, %el: i64) -> i64 {
+          entry:
+            %r = add %acc, %el
+            ret %r
+        }
+
+        export fn @main() -> i32 {
+          entry:
+            %n = iconst u64 4
+            %tbl = soa_alloc @Particles, %n
+            %i0 = iconst u64 0
+            %i1 = iconst u64 1
+            %i2 = iconst u64 2
+            %i3 = iconst u64 3
+            %v1 = iconst i64 1
+            %v2 = iconst i64 2
+            %v3 = iconst i64 3
+            %v4 = iconst i64 4
+            soa_store @Particles.x %tbl, %i0, %v1
+            soa_store @Particles.x %tbl, %i1, %v2
+            soa_store @Particles.x %tbl, %i2, %v3
+            soa_store @Particles.x %tbl, %i3, %v4
+            %s0 = stream_soa @Particles.x %tbl, %n
+            %s1 = stream_map %s0, @double
+            %zero = iconst i64 0
+            %total = stream_reduce %s1, %zero, @sum_step
+            soa_free %tbl
+            %rc = trunc i32 %total
+            ret %rc
+        }
+        """
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-soa")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "soa_bin")
+        build_native(src, bin, BuildOptions { module_name: "soa_test", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        // 2*(1 + 2 + 3 + 4) = 20
+        assert out.status is std.sys.Exit.Code { code: 20 }
+    }
+}
+
+// ---- 3. High-IR Scoped Regions + escape verification ----
+
+test "verifier rejects escaping region pointer and allows valid region fast+overflow allocs" {
+    provide { std.sys.Host } {
+        let bad = """
+        fn @escape() -> ptr {
+          entry:
+            %r = region_enter
+            %sz = iconst u64 16
+            %p = region_alloc %r, %sz, align 8
+            region_exit %r
+            ret %p
+        }
+        """
+        let bm = parse_module(bad)?
+        let berrs = verify_module_all(bm)
+        assert !berrs.is_empty() && berrs[0].code == "E_VERIFY_REGION_ESCAPE"
+
+        let good = """
+        export fn @main() -> i32 {
+          entry:
+            %r = region_enter
+            %s1 = iconst u64 16
+            %p1 = region_alloc %r, %s1, align 8
+            %s2 = iconst u64 2048
+            %p2 = region_alloc %r, %s2, align 16
+            %c1 = iconst i32 30
+            %c2 = iconst i32 12
+            store i32 %p1, %c1 [align=4]
+            store i32 %p2, %c2 [align=4]
+            %a = load i32 %p1 [align=4]
+            %b = load i32 %p2 [align=4]
+            %sum = add %a, %b
+            region_exit %r
+            ret %sum
+        }
+        """
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-reg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "reg_bin")
+        build_native(good, bin, BuildOptions { module_name: "reg_test", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.status is std.sys.Exit.Code { code: 42 }
+    }
+}
+
+// ---- 4. SIMD, Atomics, Multi-Value Return, Switch, Tail Call, Bit Ops, Overflow, DWARF ----
+
+test "SIMD + atomics + multi-ret + switch + tail_call + bitops + overflow + DWARF compile & run" {
+    provide { std.sys.Host } {
+        let src = """
+        tbaa @char
+        tbaa @int : @char
+
+        tail fn @count_down(%n: i64, %acc: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            %done = icmp sle %n, %z
+            br_if %done, finish, step
+
+          finish:
+            ret %acc
+
+          step:
+            %one = iconst i64 1
+            %n1 = sub %n, %one
+            %acc1 = add %acc, %one
+            tail_call @count_down(%n1, %acc1)
+        }
+
+        tail fn @ping(%n: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            %done = icmp sle %n, %z
+            br_if %done, fin, go
+          fin:
+            ret %n
+          go:
+            %one = iconst i64 1
+            %n1 = sub %n, %one
+            tail_call @pong(%n1)
+        }
+
+        tail fn @pong(%n: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            %done = icmp sle %n, %z
+            br_if %done, fin, go
+          fin:
+            ret %n
+          go:
+            %one = iconst i64 1
+            %n1 = sub %n, %one
+            tail_call @ping(%n1)
+        }
+
+        fn @pair(%x: i64) -> (i64, i64) [alwaysinline] {
+          entry:
+            %one = iconst i64 1
+            %y = add %x, %one
+            ret %x, %y
+        }
+
+        export fn @main() -> i32 @loc("test.src":1:1) {
+          entry:
+            // SIMD: splat 5 into v4i32 -> reduce_add = 20
+            %five = iconst i32 5
+            %vec = vsplat v4i32 %five
+            %vsum = vreduce_add %vec
+
+            // Atomics on stack slot: xchg/add -> 20 + 10 = 30
+            %slot = stack_alloc 4, align 4
+            atomic_store i32 %slot, %vsum, seq_cst
+            %ten = iconst i32 10
+            %old = atomic_rmw add %slot, %ten, seq_cst
+            %cur = atomic_load i32 %slot, seq_cst
+
+            // Multi-ret + inlining: pair(3) -> (3, 4) -> sum 7
+            %three = iconst i64 3
+            %pa, %pb = call @pair(%three)
+            %psum = add %pa, %pb
+
+            // Bit ops: popcnt(0b1011) = 3
+            %bits = iconst i64 0b1011
+            %pc = popcnt %bits
+
+            // Tail call recursion: count_down(5, 0) = 5
+            %c5 = iconst i64 5
+            %c0 = iconst i64 0
+            %tc = call @run_tail(%c5, %c0)
+
+            // Redundant trap_if (provably false -> eliminated by opt_bounds)
+            %f = iconst bool false
+            trap_if %f, "unreachable"
+
+            // Switch on 1 -> add 10
+            %sel = iconst i32 1
+            switch %sel, default sw_def, [1 => sw_one, 2 => sw_two]
+
+          sw_one:
+            %t64 = add %psum, %pc
+            %t64b = add %t64, %tc
+            %t32 = trunc i32 %t64b
+            %res = add %cur, %t32
+            // 30 + 7 + 3 + 5 = 45
+            ret %res @loc("test.src":40:5)
+
+          sw_two:
+            %z2 = iconst i32 2
+            ret %z2
+
+          sw_def:
+            %z0 = iconst i32 0
+            ret %z0
+        }
+
+        fn @run_tail(%n: i64, %acc: i64) -> i64 {
+          entry:
+            %r = call @tail_bridge(%n, %acc)
+            ret %r
+        }
+
+        fn @tail_bridge(%n: i64, %acc: i64) -> i64 {
+          entry:
+            %z = iconst i64 0
+            br loop(%n, %acc)
+
+          loop(%i: i64, %a: i64):
+            %done = icmp sle %i, %z
+            br_if %done, exit(%a), cont
+
+          cont:
+            %one = iconst i64 1
+            %ni = sub %i, %one
+            %na = add %a, %one
+            br loop(%ni, %na) [loop(vectorize=true)]
+
+          exit(%out: i64):
+            ret %out
+        }
+        """
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-feat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "feat_bin")
+        let opts = BuildOptions { module_name: "feat", optimize: true, debug_info: true }
+        let ll = pipeline_emit_llvm_with_options(src, opts)?
+        assert ll.contains("DICompileUnit")
+        assert ll.contains("llvm.vector.reduce.add.v4i32")
+        assert ll.contains("atomicrmw add")
+        assert ll.contains("musttail call tailcc")
+        // Self-TCE converts @count_down into an SSA loop and demotes it from tailcc.
+        assert ll.contains("define internal i64 @count_down(")
+        assert ll.contains("tce_loop")
+        assert !ll.contains("trap_fail_")
+
+        build_native(src, bin, opts)?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.status is std.sys.Exit.Code { code: 45 }
+    }
+}
+
+// ---- 5. Multi-module build + incremental .o cache + cross-module link check ----
+
+test "multi-module build links across modules and hits incremental .o cache on rebuild" {
+    provide { std.sys.Host } {
+        let mod_math = """
+        export fn @square(%x: i64) -> i64 {
+          entry:
+            %r = mul %x, %x
+            ret %r
+        }
+        """
+        let mod_main = """
+        extern fn @square(i64) -> i64
+
+        export fn @main() -> i32 {
+          entry:
+            %six = iconst i64 6
+            %sq = call @square(%six)
+            %rc = trunc i32 %sq
+            ret %rc
+        }
+        """
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-multi")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = std.path.join(tmp.path(), "cache")
+        let bin = std.path.join(tmp.path(), "multi_bin")
+
+        let opts = BuildOptions { module_name: "multi", optimize: true, cache_dir: .Some(cache) }
+        let s1 = build_modules_native([("math", mod_math.clone()), ("main", mod_main.clone())], bin, opts)?
+        assert s1.compiled == 2 && s1.cached == 0
+
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.status is std.sys.Exit.Code { code: 36 }
+
+        // Second build must hit incremental cache for both modules!
+        let s2 = build_modules_native([("math", mod_math.clone()), ("main", mod_main)], bin, opts)?
+        assert s2.compiled == 0 && s2.cached == 2
+
+        // Cross-module signature mismatch must fail link verification.
+        let bad_main = """
+        extern fn @square(i32) -> i32
+        export fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }
+        """
+        let m1 = parse_module(mod_math)?
+        let m2 = parse_module(bad_main)?
+        let lerrs = verify_modules_link([move m1, move m2])
+        assert !lerrs.is_empty() && lerrs[0].code == "E_LINK_SIG"
+    }
+}
+
+// ---- 6. LayoutEngine & C ABI (SysV64 + AAPCS64) ----
+
+test "LayoutEngine and c_abi match SysV64 and AAPCS64 ABI rules" {
+    let j1 = compute_c_layout_json(.SysV64, "struct { i32, f32, f64 }")?
+    assert j1.contains("\"size\":16") && j1.contains("\"align\":8")
+
+    let j2 = compute_c_layout_json(.SysV64, "packed struct { u8, u64 }")?
+    assert j2.contains("\"size\":9") && j2.contains("\"align\":1")
+
+    let j3 = compute_c_layout_json(.SysV64, "enum(u16) { (), (i64, i32) }")?
+    assert j3.contains("\"tag_type\":\"u16\"") && j3.contains("\"payload_offset\":8") && j3.contains("\"size\":24")
+
+    // SysV64: struct { f32, f32 } -> Direct([f64]); struct { i64, i64, i64 } -> byval / sret
+    let sig_sysv = compute_c_lower_sig_json(.SysV64, "struct { f32, f32 }, struct { i64, i64, i64 }", "struct { i64, i64, i64 }", false)?
+    assert sig_sysv.contains("\"mode\":\"sret\"")
+    assert sig_sysv.contains("\"mode\":\"byval\"")
+    assert sig_sysv.contains("\"types\":[\"f64\"]")
+
+    // AAPCS64: HFA struct { f32, f32, f32 } -> Direct([f32, f32, f32]); >16B non-HFA -> indirect_copy
+    let sig_arm = compute_c_lower_sig_json(.Aapcs64, "struct { f32, f32, f32 }, struct { i64, i64, i64 }", "void", false)?
+    assert sig_arm.contains("\"types\":[\"f32\",\"f32\",\"f32\"]")
+    assert sig_arm.contains("\"mode\":\"indirect_copy\"")
+
+    // Wrapper generation produces verified .brir
+    let w_ext = emit_c_extern_wrapper_brir(.SysV64, "call_pt", "c_sum_pt", "struct { i32, i32 }", "i64", .None)?
+    assert w_ext.contains("export fn @call_pt(") && w_ext.contains("extern fn @__c_c_sum_pt")
+
+    let w_exp = emit_c_export_wrapper_brir(.SysV64, "c_make_pt", "internal_make_pt", "i64, i64", "struct { i64, i64 }")?
+    assert w_exp.contains("export fn @c_make_pt(") && w_exp.contains("extern fn @internal_make_pt")
+}
+
+// ---- 7. Optimization & soundness regression tests (v0.3.1 parity) ----
+
+test "region_alloc preserves pointer provenance (no inttoptr) and emits overflow/OOM traps" {
+    let src = """
+    export fn @alloc_use(%n: u64) -> i64 {
+      entry:
+        %r = region_enter
+        %p = region_alloc %r, %n, align 16
+        %v = iconst i64 7
+        store i64 %p, %v [align=8]
+        %out = load i64 %p [align=8]
+        region_exit %r
+        ret %out
+    }
+    """
+    let ll = pipeline_emit_llvm(src, "reg_prov", true)?
+    assert !ll.contains("inttoptr")
+    assert ll.contains("getelementptr inbounds")
+    assert ll.contains("!prof !")
+}
+
+test "SoA stream alignment, header alias regions, unaligned stream_slice safety, and u8 count_eq SIMD" {
+    provide { std.sys.Host } {
+        // 1. StreamSoa carries align=64 into SIMD find_eq; unannotated stream_slice stays align 1.
+        let src_align = """
+        soa @Buf { b: u8 }
+        export fn @find_soa(%t: soa<@Buf>, %n: u64, %k: u8) -> u64 {
+          entry:
+            %s = stream_soa @Buf.b %t, %n
+            %r = stream_find_eq %s, %k
+            ret %r
+        }
+        export fn @find_raw(%p: ptr, %n: u64, %k: u64) -> u64 {
+          entry:
+            %s = stream_slice u64 %p, %n
+            %r = stream_find_eq %s, %k
+            ret %r
+        }
+        """
+        let ll_align = pipeline_emit_llvm(src_align, "soa_align", true)?
+        assert ll_align.contains("load <64 x i8>, ptr ")
+        assert ll_align.contains(", align 64, !alias.scope")
+        assert ll_align.contains("!\"bedrock.regions.find_soa\"")
+        // Raw unannotated stream_slice must NOT over-claim align 8 on scalar/vector loads.
+        assert !ll_align.contains("load i64, ptr %v") || ll_align.contains(", align 1\n")
+
+        // 2. stream_count_eq on u8 uses v64u8 + ctpop SIMD and executes accurately across >64B buffer.
+        let src_cnt = """
+        soa @Bytes { b: u8 }
+        export fn @main() -> i32 {
+          entry:
+            %n = iconst u64 150
+            %tbl = soa_alloc @Bytes, %n
+            %zero = iconst u64 0
+            %one = iconst u64 1
+            %k = iconst u8 42
+            %other = iconst u8 7
+            %mask7 = iconst u64 7
+            br fill(%zero)
+
+          fill(%i: u64):
+            %cond = icmp ult %i, %n
+            br_if %cond, fill_body, do_count
+
+          fill_body:
+            %rem = and %i, %mask7
+            %is_hit = icmp eq %rem, %zero
+            %val = select %is_hit, %k, %other
+            soa_store @Bytes.b %tbl, %i, %val
+            %inext = add %i, %one
+            br fill(%inext)
+
+          do_count:
+            %s = stream_soa @Bytes.b %tbl, %n
+            %cnt = stream_count_eq %s, %k
+            soa_free %tbl
+            %rc = trunc i32 %cnt
+            ret %rc
+        }
+        """
+        let ll_cnt = pipeline_emit_llvm(src_cnt, "cnt_u8", true)?
+        assert ll_cnt.contains("llvm.ctpop.i64")
+        assert ll_cnt.contains("load <64 x i8>")
+        assert ll_cnt.contains(", align 64")
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-cnt-u8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "cnt_bin")
+        build_native(src_cnt, bin, BuildOptions { module_name: "cnt_u8", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        // Indices 0, 8, 16, ..., 144 => 19 hits
+        assert out.status is std.sys.Exit.Code { code: 19 }
+    }
+}
+
+test "LLVM inlines constants/addrs, preserves NaN via bitcast, hoists allocas, and interns metadata" {
+    let src = """
+    fn @cold_err(%x: i64) -> i64 [cold] {
+      entry:
+        %one = iconst i64 1
+        %r = add %x, %one
+        ret %r
+    }
+
+    export fn @check_emit(%flag: bool, %x: i64) -> f64 @loc("m.br":10:1) {
+      entry:
+        %c = iconst i64 123
+        %s = add %x, %c @loc("m.br":11:1)
+        %s2 = add %s, %c @loc("m.br":11:1)
+        br_if %flag, loop_blk, done_blk(%s2)
+
+      loop_blk:
+        %buf = stack_alloc 32, align 16
+        store i64 %buf, %s2 [align=8]
+        %v = load i64 %buf [align=8]
+        %r2 = call @cold_err(%v)
+        br done_blk(%r2)
+
+      done_blk(%unused: i64):
+        %nan = fconst f64 nan
+        ret %nan
+    }
+    """
+    let ll = pipeline_emit_llvm_with_options(src, BuildOptions { module_name: "ll_opt", optimize: true, debug_info: true })?
+    // Constants are inlined (no `add i64 0, 123`)
+    assert !ll.contains("add i64 0, 123")
+    assert ll.contains("add i64 %v1, 123")
+    // NaN uses bitcast, not `fadd double -0.0`
+    assert !ll.contains("fadd double -0.0")
+    assert ll.contains("bitcast i64 ")
+    // Cold callee is NOT inlined
+    assert ll.contains("call i64 @cold_err(")
+    // StackAlloc from loop_blk is hoisted into entry block (before first br i1)
+    let alloca_pos = ll.find("alloca [32 x i8], align 16") ?? 999999u64
+    let loop_lbl_pos = ll.find("bb_1_loop_blk:") ?? 0u64
+    assert alloca_pos < loop_lbl_pos
+}
+
+test "relational bounds pass eliminates dominated Eq/Ne and Ult traps" {
+    let src = """
+    export fn @bounds_test(%i: u64, %len: u64) -> u64 {
+      entry:
+        %z = iconst u64 0
+        %one = iconst u64 1
+        %is_zero = icmp eq %len, %z
+        trap_if %is_zero, "empty"
+        // Now len != 0 is known -> `len <u 1` is provably false!
+        %underflow = icmp ult %len, %one
+        trap_if %underflow, "underflow"
+
+        %oob1 = icmp uge %i, %len
+        trap_if %oob1, "oob1"
+        // Now i <u len is known -> second `i >=u len` is provably false!
+        %oob2 = icmp uge %i, %len
+        trap_if %oob2, "oob2"
+        ret %i
+    }
+    """
+    let opt_ir = pipeline_emit_ir(src, true)?
+    assert opt_ir.contains("\"empty\"")
+    assert !opt_ir.contains("\"underflow\"")
+    assert opt_ir.contains("\"oob1\"")
+    assert !opt_ir.contains("\"oob2\"")
+}

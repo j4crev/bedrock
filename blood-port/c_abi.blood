@@ -1,0 +1,889 @@
+namespace bedrock
+
+/// C type description for ABI-exact struct classification and FFI call lowering.
+@derive(Eq)
+pub enum CType {
+    Bool
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    I128
+    U128
+    F32
+    F64
+    Ptr
+    Array { elem: Box<CType>, len: u32 }
+    Struct { fields: Vec<CType> }
+    PackedStruct { fields: Vec<CType> }
+    Union { fields: Vec<CType> }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CLayout {
+    pub size: u32
+    pub align: u32
+}
+
+pub struct CStructLayout {
+    pub size: u32
+    pub align: u32
+    pub field_offsets: Vec<u32>
+}
+
+/// How a C parameter or return value lowers across a Bedrock FFI call boundary.
+@derive(Eq)
+pub enum CAbiPassMode {
+    Ignore
+    Direct { types: Vec<IrType> }
+    Indirect { attr: ParamAttr }
+    IndirectCopy { size: u32, align: u32 }
+    IndirectPadded { attr: ParamAttr, pad_regs: Vec<IrType> }
+}
+
+pub struct LoweredCSig {
+    pub params: Vec<IrType>
+    pub param_attrs: Vec<Option<ParamAttr>>
+    pub rets: Vec<IrType>
+    pub ret_mode: CAbiPassMode
+    pub param_modes: Vec<CAbiPassMode>
+}
+
+pub fn CType.as_scalar_ir(t: CType) -> Option<IrType> {
+    match t {
+        .Bool => .Some(.Bool)
+        .I8 => .Some(.I8)
+        .U8 => .Some(.U8)
+        .I16 => .Some(.I16)
+        .U16 => .Some(.U16)
+        .I32 => .Some(.I32)
+        .U32 => .Some(.U32)
+        .I64 => .Some(.I64)
+        .U64 => .Some(.U64)
+        .I128 => .Some(.I128)
+        .U128 => .Some(.U128)
+        .F32 => .Some(.F32)
+        .F64 => .Some(.F64)
+        .Ptr => .Some(.Ptr)
+        _ => .None
+    }
+}
+
+pub fn CStructLayout.compute(fields: Vec<CType>, abi: CAbi) -> CStructLayout fails { IrError } {
+    let offset: u32 = 0
+    let max_align: u32 = 1
+    let offs: Vec<u32> = []
+    for f in fields {
+        let fl = f.layout(abi)?
+        if fl.align > max_align { max_align = fl.align }
+        offset = checked_align_up_u32(offset, fl.align)?
+        offs.push(offset)
+        offset = checked_add_u32(offset, fl.size)?
+    }
+    let size = checked_align_up_u32(offset, max_align)?
+    CStructLayout { size, align: max_align, field_offsets: move offs }
+}
+
+pub fn CType.layout(t: CType, abi: CAbi) -> CLayout fails { IrError } {
+    match t {
+        .Bool | .I8 | .U8 => CLayout { size: 1, align: 1 }
+        .I16 | .U16 => CLayout { size: 2, align: 2 }
+        .I32 | .U32 | .F32 => CLayout { size: 4, align: 4 }
+        .I64 | .U64 | .F64 | .Ptr => CLayout { size: 8, align: 8 }
+        .I128 | .U128 => CLayout { size: 16, align: 16 }
+        .Array { elem, len } => {
+            let el = elem.view().layout(abi)?
+            CLayout { size: checked_mul_u32(el.size, len)?, align: el.align }
+        }
+        .Struct { fields } => {
+            let sl = CStructLayout.compute(fields, abi)?
+            CLayout { size: sl.size, align: sl.align }
+        }
+        .PackedStruct { fields } => {
+            let off: u32 = 0
+            for f in fields { off = checked_add_u32(off, f.layout(abi)?.size)? }
+            CLayout { size: off, align: 1 }
+        }
+        .Union { fields } => {
+            let max_sz: u32 = 0; let max_al: u32 = 1
+            for f in fields {
+                let fl = f.layout(abi)?
+                if fl.size > max_sz { max_sz = fl.size }
+                if fl.align > max_al { max_al = fl.align }
+            }
+            CLayout { size: checked_align_up_u32(max_sz, max_al)?, align: max_al }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SysVClass { NoClass, Sse, Integer }
+
+priv fn merge_sysv(a: SysVClass, b: SysVClass) -> SysVClass {
+    match a {
+        .NoClass => b
+        .Integer => .Integer
+        .Sse => match b { .Integer => .Integer, _ => .Sse }
+    }
+}
+
+priv fn collect_sysv_leaves(ty: CType, base_off: u32, abi: CAbi, mut out: Vec<(u32, u32, SysVClass)>) fails { IrError } {
+    match ty {
+        .F32 => out.push((base_off, 4u32, .Sse))
+        .F64 => out.push((base_off, 8u32, .Sse))
+        .Bool | .I8 | .U8 => out.push((base_off, 1u32, .Integer))
+        .I16 | .U16 => out.push((base_off, 2u32, .Integer))
+        .I32 | .U32 => out.push((base_off, 4u32, .Integer))
+        .I64 | .U64 | .Ptr => out.push((base_off, 8u32, .Integer))
+        .I128 | .U128 => {
+            out.push((base_off, 8u32, .Integer))
+            out.push((base_off + 8u32, 8u32, .Integer))
+        }
+        .Array { elem, len } => {
+            let stride = elem.view().layout(abi)?.size
+            if stride == 0 || len == 0 { return }
+            for i in 0..len.to_u64() {
+                collect_sysv_leaves(elem.view(), base_off + (i.to_u32() * stride), abi, mut out)?
+            }
+        }
+        .Struct { fields } => {
+            let sl = CStructLayout.compute(fields, abi)?
+            for i in 0..fields.len() {
+                collect_sysv_leaves(fields[i], base_off + sl.field_offsets[i], abi, mut out)?
+            }
+        }
+        .PackedStruct { fields } => {
+            let off = base_off
+            for f in fields {
+                collect_sysv_leaves(f, off, abi, mut out)?
+                off += f.layout(abi)?.size
+            }
+        }
+        .Union { fields } => {
+            for f in fields { collect_sysv_leaves(f, base_off, abi, mut out)? }
+        }
+    }
+}
+
+priv fn has_unaligned_field(ty: CType, base_off: u32, abi: CAbi) -> bool fails { IrError } {
+    match ty {
+        .Bool | .I8 | .U8 => false
+        .I16 | .U16 => (base_off % 2u32) != 0
+        .I32 | .U32 | .F32 => (base_off % 4u32) != 0
+        .I64 | .U64 | .F64 | .Ptr => (base_off % 8u32) != 0
+        .I128 | .U128 => (base_off % 16u32) != 0
+        .Array { elem, len } => {
+            if len == 0 { return false }
+            let stride = elem.view().layout(abi)?.size
+            for i in 0..len.to_u64() {
+                if has_unaligned_field(elem.view(), base_off + i.to_u32() * stride, abi)? { return true }
+            }
+            false
+        }
+        .Struct { fields } => {
+            let sl = CStructLayout.compute(fields, abi)?
+            for i in 0..fields.len() {
+                if has_unaligned_field(fields[i], base_off + sl.field_offsets[i], abi)? { return true }
+            }
+            false
+        }
+        .PackedStruct { fields } => {
+            let off = base_off
+            for f in fields {
+                if has_unaligned_field(f, off, abi)? { return true }
+                off += f.layout(abi)?.size
+            }
+            false
+        }
+        .Union { fields } => {
+            for f in fields { if has_unaligned_field(f, base_off, abi)? { return true } }
+            false
+        }
+    }
+}
+
+priv fn classify_sysv64_aggregate(ty: CType, is_return: bool) -> CAbiPassMode fails { IrError } {
+    let layout = ty.layout(.SysV64)?
+    if layout.size == 0 { return .Ignore }
+    if layout.size > 16 || has_unaligned_field(ty, 0u32, .SysV64)? {
+        let attr: ParamAttr = if is_return {
+            .SRet { size: layout.size, align: layout.align }
+        } else {
+            .ByVal { size: layout.size, align: layout.align }
+        }
+        return .Indirect { attr }
+    }
+    let n_eb: u64 = ((layout.size + 7u32) / 8u32).to_u64()
+    let classes: Vec<SysVClass> = [.NoClass, .NoClass]
+    let eb_used: Vec<u32> = [0u32, 0u32]
+    let leaves: Vec<(u32, u32, SysVClass)> = []
+    collect_sysv_leaves(ty, 0u32, .SysV64, mut leaves)?
+
+    for leaf in leaves {
+        let (off, sz, cls) = leaf
+        if sz == 0 { continue }
+        let first_eb = (off / 8u32).to_u64()
+        let last_eb = ((off + sz - 1u32) / 8u32).to_u64()
+        let lim = if last_eb < 1 { last_eb } else { 1u64 }
+        for eb in first_eb..=lim {
+            classes[eb] = merge_sysv(classes[eb], cls)
+            let eb_start = eb.to_u32() * 8u32
+            let end_in_eb = if off + sz > eb_start {
+                let d = (off + sz) - eb_start
+                if d < 8u32 { d } else { 8u32 }
+            } else { 0u32 }
+            if end_in_eb > eb_used[eb] { eb_used[eb] = end_in_eb }
+        }
+    }
+
+    let regs: Vec<IrType> = []
+    for eb in 0..n_eb {
+        let eb_start = eb.to_u32() * 8u32
+        let rem = if layout.size > eb_start {
+            let d = layout.size - eb_start
+            if d < 8u32 { d } else { 8u32 }
+        } else { 0u32 }
+        match classes[eb] {
+            .NoClass => {}
+            .Integer => {
+                let rty: IrType = if rem == 1 { .U8 } else if rem == 2 { .U16 } else if rem <= 4 { .U32 } else { .U64 }
+                regs.push(rty)
+            }
+            .Sse => {
+                let rty: IrType = if eb_used[eb] <= 4 { .F32 } else { .F64 }
+                regs.push(rty)
+            }
+        }
+    }
+    if regs.is_empty() { .Ignore } else { .Direct { types: move regs } }
+}
+
+priv fn collect_hfa_elems(ty: CType, mut out: Vec<IrType>) -> bool fails { IrError } {
+    match ty {
+        .F32 => { out.push(.F32); true }
+        .F64 => { out.push(.F64); true }
+        .Array { elem, len } => {
+            if len == 0 { return true }
+            if elem.view().layout(.Aapcs64)?.size == 0 { return false }
+            for _ in 0..len.to_u64() {
+                if !collect_hfa_elems(elem.view(), mut out)? || out.len() > 4 { return false }
+            }
+            true
+        }
+        .Struct { fields } => {
+            for f in fields { if !collect_hfa_elems(f, mut out)? || out.len() > 4 { return false } }
+            true
+        }
+        .PackedStruct { fields } => {
+            if has_unaligned_field(ty, 0u32, .Aapcs64)? { return false }
+            for f in fields { if !collect_hfa_elems(f, mut out)? || out.len() > 4 { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn classify_aapcs64_aggregate(ty: CType, is_return: bool) -> CAbiPassMode fails { IrError } {
+    let layout = ty.layout(.Aapcs64)?
+    if layout.size == 0 { return .Ignore }
+    let hfa: Vec<IrType> = []
+    if collect_hfa_elems(ty, mut hfa)? && !hfa.is_empty() && hfa.len() <= 4 {
+        let first = hfa[0]
+        let all_same = true
+        for t in hfa { if t != first { all_same = false } }
+        let elem_sz = first.byte_size() ?? 4u32
+        if all_same && layout.size == hfa.len().to_u32() * elem_sz {
+            return .Direct { types: move hfa }
+        }
+    }
+    if layout.size > 16 {
+        if is_return { return .Indirect { attr: .SRet { size: layout.size, align: layout.align } } }
+        return .IndirectCopy { size: layout.size, align: layout.align }
+    }
+    if layout.size <= 8 {
+        let rty: IrType = if layout.size == 1 { .U8 } else if layout.size == 2 { .U16 } else if layout.size <= 4 { .U32 } else { .U64 }
+        .Direct { types: [rty] }
+    } else {
+        .Direct { types: [.U64, .U64] }
+    }
+}
+
+pub fn classify_param(ty: CType, abi: CAbi) -> CAbiPassMode fails { IrError } {
+    if ty.as_scalar_ir() is .Some(s) { return .Direct { types: [s] } }
+    if abi is .SysV64 { classify_sysv64_aggregate(ty, false)? }
+    else { classify_aapcs64_aggregate(ty, false)? }
+}
+
+pub fn classify_return(ty: CType, abi: CAbi) -> CAbiPassMode fails { IrError } {
+    if ty.as_scalar_ir() is .Some(s) { return .Direct { types: [s] } }
+    if abi is .SysV64 { classify_sysv64_aggregate(ty, true)? }
+    else { classify_aapcs64_aggregate(ty, true)? }
+}
+
+priv fn promote_variadic_scalar(p: CType, s: IrType) -> IrType {
+    match p {
+        .F32 => .F64
+        .I8 | .I16 | .U8 | .U16 | .Bool => .I32
+        _ => s
+    }
+}
+
+priv fn lower_param_with_regs(
+    p: CType,
+    abi: CAbi,
+    mut gp_rem: u64,
+    mut fp_rem: u64,
+    is_variadic: bool,
+) -> CAbiPassMode fails { IrError } {
+    if is_variadic && (abi is .Aapcs64Darwin) {
+        if p.as_scalar_ir() is .Some(s) {
+            return .Direct { types: [promote_variadic_scalar(p, s)] }
+        }
+        let m = classify_aapcs64_aggregate(p, false)?
+        match m {
+            .Ignore => return .Ignore
+            .IndirectCopy { size, align } => return .IndirectCopy { size, align }
+            _ => {
+                let l = p.layout(abi)?
+                let words = ((l.size + 7u32) / 8u32).to_u64()
+                let w = if words == 0 { 1u64 } else { words }
+                let ts: Vec<IrType> = []
+                for _ in 0..w { ts.push(.U64) }
+                return .Direct { types: move ts }
+            }
+        }
+    }
+
+    if p.as_scalar_ir() is .Some(s) {
+        let eff = if is_variadic { promote_variadic_scalar(p, s) } else { s }
+        if eff.is_float() {
+            if fp_rem > 0 { fp_rem -= 1 }
+        } else if (eff is .I128) || (eff is .U128) {
+            if abi.is_aapcs64() && (gp_rem % 2u64 == 1u64) { gp_rem -= 1 }
+            gp_rem = if gp_rem >= 2 { gp_rem - 2 } else { 0 }
+        } else {
+            if gp_rem > 0 { gp_rem -= 1 }
+        }
+        return .Direct { types: [eff] }
+    }
+
+    let mode = classify_param(p, abi)?
+    match mode {
+        .Direct { types } => {
+            let need_fp: u64 = 0
+            for t in types { if t.is_float() { need_fp += 1 } }
+            let need_gp = types.len() - need_fp
+            if need_gp <= gp_rem && need_fp <= fp_rem {
+                gp_rem -= need_gp
+                fp_rem -= need_fp
+                return .Direct { types: types.clone() }
+            }
+            let l = p.layout(abi)?
+            let byval: ParamAttr = .ByVal { size: if l.size == 0 { 1u32 } else { l.size }, align: if l.align == 0 { 1u32 } else { l.align } }
+            if abi.is_aapcs64() {
+                let pads: Vec<IrType> = []
+                if need_gp > 0 && gp_rem > 0 {
+                    for _ in 0..gp_rem { pads.push(.U64) }
+                    gp_rem = 0
+                }
+                if need_fp > 0 && fp_rem > 0 {
+                    for _ in 0..fp_rem { pads.push(.F64) }
+                    fp_rem = 0
+                }
+                if pads.is_empty() { return .Indirect { attr: byval } }
+                return .IndirectPadded { attr: byval, pad_regs: move pads }
+            }
+            return .Indirect { attr: byval }
+        }
+        .IndirectCopy { size, align } => {
+            if gp_rem > 0 { gp_rem -= 1 }
+            .IndirectCopy { size, align }
+        }
+        other => other.clone()
+    }
+}
+
+/// Lowers a C function signature (`params -> ret`) under `abi` into flattened Bedrock IR signature.
+pub fn lower_c_signature(params: Vec<CType>, ret: Option<CType>, abi: CAbi) -> LoweredCSig fails { IrError } {
+    let ret_mode: CAbiPassMode = if ret is .Some(r) { classify_return(r, abi)? } else { .Ignore }
+    let ir_params: Vec<IrType> = []
+    let ir_pattrs: Vec<Option<ParamAttr>> = []
+    let ir_rets: Vec<IrType> = []
+
+    let gp_rem: u64 = if abi is .SysV64 { 6u64 } else { 8u64 }
+    let fp_rem: u64 = 8u64
+
+    match ret_mode {
+        .Direct { types } => { for t in types { ir_rets.push(t) } }
+        .Indirect { attr } => {
+            ir_params.push(.Ptr)
+            ir_pattrs.push(.Some(attr))
+            if (abi is .SysV64) && gp_rem > 0 { gp_rem -= 1 }
+        }
+        _ => {}
+    }
+
+    let param_modes: Vec<CAbiPassMode> = []
+    for p in params {
+        let mode = lower_param_with_regs(p, abi, mut gp_rem, mut fp_rem, false)?
+        match mode {
+            .Ignore => {}
+            .Direct { types } => {
+                for t in types { ir_params.push(t); ir_pattrs.push(.None) }
+            }
+            .Indirect { attr } => {
+                ir_params.push(.Ptr); ir_pattrs.push(.Some(attr))
+            }
+            .IndirectCopy { .. } => {
+                ir_params.push(.Ptr); ir_pattrs.push(.None)
+            }
+            .IndirectPadded { attr, pad_regs } => {
+                for pt in pad_regs { ir_params.push(pt); ir_pattrs.push(.None) }
+                ir_params.push(.Ptr); ir_pattrs.push(.Some(attr))
+            }
+        }
+        param_modes.push(move mode)
+    }
+
+    LoweredCSig {
+        params: move ir_params,
+        param_attrs: move ir_pattrs,
+        rets: move ir_rets,
+        ret_mode: move ret_mode,
+        param_modes: move param_modes,
+    }
+}
+
+// ---- C type spec parsing for `bedrock_c_*` ----
+
+priv fn SpecParser.parse_c_list(mut p: SpecParser, depth: u32) -> Vec<CType> fails { IrError } {
+    p.expect_byte('{')?
+    let out: Vec<CType> = []
+    while !(p.peek() is .Some('}')) {
+        out.push(p.parse_c_ty(depth)?)
+        if p.peek() is .Some(',') { p.pos += 1 } else { break }
+    }
+    p.expect_byte('}')?
+    out
+}
+
+priv fn SpecParser.parse_c_ty(mut p: SpecParser, depth: u32) -> CType fails { IrError } {
+    if depth > 32 { fail IrError { code: "E_TYPE_SPEC", message: "C type nesting exceeds maximum depth", span: .None } }
+    if p.peek() is .Some('[') {
+        p.pos += 1
+        let elem = p.parse_c_ty(depth + 1)?
+        p.expect_byte(';')?
+        let len = p.parse_u32()?
+        p.expect_byte(']')?
+        return .Array { elem: Box.new(move elem), len }
+    }
+    let kw = p.parse_ident()?
+    if kw == "bool" { return .Bool }
+    if kw == "i8" { return .I8 }
+    if kw == "u8" { return .U8 }
+    if kw == "i16" { return .I16 }
+    if kw == "u16" { return .U16 }
+    if kw == "i32" { return .I32 }
+    if kw == "u32" { return .U32 }
+    if kw == "i64" { return .I64 }
+    if kw == "u64" { return .U64 }
+    if kw == "i128" { return .I128 }
+    if kw == "u128" { return .U128 }
+    if kw == "f32" { return .F32 }
+    if kw == "f64" { return .F64 }
+    if kw == "ptr" { return .Ptr }
+    if kw == "struct" { return .Struct { fields: p.parse_c_list(depth + 1)? } }
+    if kw == "packed" {
+        let nx = p.parse_ident()?
+        if nx != "struct" { fail IrError { code: "E_TYPE_SPEC", message: "expected `struct` after `packed`", span: .None } }
+        return .PackedStruct { fields: p.parse_c_list(depth + 1)? }
+    }
+    if kw == "union" { return .Union { fields: p.parse_c_list(depth + 1)? } }
+    fail IrError { code: "E_TYPE_SPEC", message: "unknown C ABI type `$kw`", span: .None }
+}
+
+pub fn parse_c_type_list_spec(spec: str) -> Vec<CType> fails { IrError } {
+    let p = SpecParser { src: spec.clone(), pos: 0 }
+    if p.peek() is .None { return [] }
+    let out: Vec<CType> = []
+    loop {
+        out.push(p.parse_c_ty(0)?)
+        if p.peek() is .Some(',') {
+            p.pos += 1
+            if p.peek() is .None { break }
+        } else { break }
+    }
+    if p.peek() is .Some(_) { fail IrError { code: "E_TYPE_SPEC", message: "trailing characters in C param spec", span: .None } }
+    out
+}
+
+pub fn parse_c_ret_spec(spec: str) -> Option<CType> fails { IrError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() || trimmed == "void" { return .None }
+    let p = SpecParser { src: trimmed, pos: 0 }
+    let ct = p.parse_c_ty(0)?
+    if p.peek() is .Some(_) { fail IrError { code: "E_TYPE_SPEC", message: "trailing characters in C ret spec", span: .None } }
+    .Some(move ct)
+}
+
+priv fn push_pass_mode_json(mut out: std.bytes.Bytes, mode: CAbiPassMode) {
+    match mode {
+        .Ignore => out.push_str("{\"mode\":\"ignore\"}")
+        .Direct { types } => {
+            out.push_str("{\"mode\":\"direct\",\"types\":[")
+            for i in 0..types.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('"'); out.push_str(types[i].name()); out.push_byte('"')
+            }
+            out.push_str("]}")
+        }
+        .Indirect { attr } => {
+            match attr {
+                .ByVal { size, align } => {
+                    out.push_str("{\"mode\":\"byval\",\"size\":"); out.push_u64(size.to_u64())
+                    out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
+                }
+                .SRet { size, align } => {
+                    out.push_str("{\"mode\":\"sret\",\"size\":"); out.push_u64(size.to_u64())
+                    out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
+                }
+                .NoAlias { .. } => out.push_str("{\"mode\":\"noalias\"}")
+                .NoUndef => out.push_str("{\"mode\":\"noundef\"}")
+            }
+        }
+        .IndirectCopy { size, align } => {
+            out.push_str("{\"mode\":\"indirect_copy\",\"size\":"); out.push_u64(size.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
+        }
+        .IndirectPadded { attr, pad_regs } => {
+            let (sz, al) = match attr {
+                .ByVal { size, align } | .SRet { size, align } => (size, align)
+                _ => (0u32, 1u32)
+            }
+            out.push_str("{\"mode\":\"indirect_padded\",\"size\":"); out.push_u64(sz.to_u64())
+            out.push_str(",\"align\":"); out.push_u64(al.to_u64()); out.push_str(",\"pad_regs\":[")
+            for i in 0..pad_regs.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('"'); out.push_str(pad_regs[i].name()); out.push_byte('"')
+            }
+            out.push_str("]}")
+        }
+    }
+}
+
+priv fn push_param_attr_json(mut out: std.bytes.Bytes, attr: Option<ParamAttr>) {
+    match attr {
+        .None => out.push_str("null")
+        .Some(a) => match a {
+            .ByVal { size, align } => {
+                out.push_str("{\"kind\":\"byval\",\"size\":"); out.push_u64(size.to_u64())
+                out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
+            }
+            .SRet { size, align } => {
+                out.push_str("{\"kind\":\"sret\",\"size\":"); out.push_u64(size.to_u64())
+                out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
+            }
+            .NoAlias { .. } => out.push_str("{\"kind\":\"noalias\"}")
+            .NoUndef => out.push_str("{\"kind\":\"noundef\"}")
+        }
+    }
+}
+
+/// Computes `bedrock_c_lower_sig` JSON matching `crates/bedrock-capi/src/lib.rs`.
+pub fn compute_c_lower_sig_json(abi: CAbi, params_spec: str, ret_spec: str, variadic: bool) -> str fails { IrError } {
+    let params = parse_c_type_list_spec(params_spec)?
+    let ret = parse_c_ret_spec(ret_spec)?
+    let sig = lower_c_signature(params, ret, abi)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"variadic\":"); out.push_str(if variadic { "true" } else { "false" })
+    out.push_str(",\"params\":[")
+    for i in 0..sig.params.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"'); out.push_str(sig.params[i].name()); out.push_byte('"')
+    }
+    out.push_str("],\"param_attrs\":[")
+    for i in 0..sig.param_attrs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_param_attr_json(mut out, sig.param_attrs[i])
+    }
+    out.push_str("],\"rets\":[")
+    for i in 0..sig.rets.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"'); out.push_str(sig.rets[i].name()); out.push_byte('"')
+    }
+    out.push_str("],\"ret_mode\":"); push_pass_mode_json(mut out, sig.ret_mode)
+    out.push_str(",\"param_modes\":[")
+    for i in 0..sig.param_modes.len() {
+        if i > 0 { out.push_byte(',') }
+        push_pass_mode_json(mut out, sig.param_modes[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn pack_aggregate_to_regs(mut mb: ModuleBuilder, cur: FnCursor, ptr: ValueId, reg_tys: Vec<IrType>, align: u32) -> Vec<ValueId> {
+    let regs: Vec<ValueId> = []
+    let off: u64 = 0
+    for rty in reg_tys {
+        let addr = if off == 0 {
+            ptr
+        } else {
+            let co = mb.iconst_u64(cur, off)
+            mb.ptr_add(cur, ptr, co)
+        }
+        let sz = (rty.byte_size() ?? 8u32).to_u64()
+        let bsz = rty.byte_size() ?? 1u32
+        let load_al = if align < bsz { align } else { bsz }
+        regs.push(mb.load(cur, rty, addr, MemAttrs { align: if load_al == 0 { 1u32 } else { load_al } }))
+        off += if sz < 8 { 8u64 } else { sz }
+    }
+    regs
+}
+
+priv fn unpack_regs_to_aggregate(mut mb: ModuleBuilder, cur: FnCursor, ptr: ValueId, vals: Vec<ValueId>, reg_tys: Vec<IrType>, align: u32) {
+    let off: u64 = 0
+    for i in 0..vals.len() {
+        let rty = reg_tys[i]
+        let addr = if off == 0 {
+            ptr
+        } else {
+            let co = mb.iconst_u64(cur, off)
+            mb.ptr_add(cur, ptr, co)
+        }
+        let sz = (rty.byte_size() ?? 8u32).to_u64()
+        let bsz = rty.byte_size() ?? 1u32
+        let st_al = if align < bsz { align } else { bsz }
+        mb.store(cur, rty, addr, vals[i], MemAttrs { align: if st_al == 0 { 1u32 } else { st_al } })
+        off += if sz < 8 { 8u64 } else { sz }
+    }
+}
+
+/// Emits a verified `.brir` module defining `@wrapper_name` calling external C function `c_symbol`
+/// with full SysV64/AAPCS64 lowering (matching `bedrock_c_emit_extern_wrapper` in `bedrock.h`).
+pub fn emit_c_extern_wrapper_brir(
+    abi: CAbi,
+    wrapper_name: str,
+    c_symbol: str,
+    params_spec: str,
+    ret_spec: str,
+    variadic_specs: Option<str>,
+) -> str fails { IrError } {
+    let fixed_params = parse_c_type_list_spec(params_spec)?
+    let ret = parse_c_ret_spec(ret_spec)?
+    let is_variadic = variadic_specs is .Some(_)
+    let var_params: Vec<CType> = if variadic_specs is .Some(vs) { parse_c_type_list_spec(vs)? } else { [] }
+
+    let sig = lower_c_signature(fixed_params, ret, abi)?
+    let mb = ModuleBuilder.new()
+    let ext_id = mb.declare_extern("__c_${c_symbol}", c_symbol, sig.params, sig.param_attrs, sig.rets, is_variadic)
+
+    // Wrapper uniform ABI: scalars direct, aggregates as `ptr`, aggregate return as trailing `ptr`.
+    let w_params: Vec<IrType> = []
+    let w_pattrs: Vec<Option<ParamAttr>> = []
+    for p in fixed_params {
+        w_params.push(p.as_scalar_ir() ?? .Ptr)
+        w_pattrs.push(.None)
+    }
+    for vp in var_params {
+        w_params.push(vp.as_scalar_ir() ?? .Ptr)
+        w_pattrs.push(.None)
+    }
+    let ret_is_agg = if ret is .Some(r) { r.as_scalar_ir() is .None } else { false }
+    let w_rets: Vec<IrType> = if ret is .Some(r) {
+        if r.as_scalar_ir() is .Some(sr) { [sr] } else { w_params.push(.Ptr); w_pattrs.push(.None); [] }
+    } else { [] }
+
+    let fid = mb.declare_function(wrapper_name, .Export, w_params, w_pattrs, w_rets)
+    let entry = mb.add_block(fid, "entry")
+    let cur = FnCursor { func: fid, block: entry }
+    let fn_params = mb.module.functions[fid.id.to_u64()].params.clone()
+
+    let call_args: Vec<ValueId> = []
+    let call_arg_attrs: Vec<Option<ParamAttr>> = []
+    let sret_out_ptr: Option<ValueId> = if ret_is_agg { .Some(fn_params[fn_params.len() - 1]) } else { .None }
+
+    if sig.ret_mode is .Indirect { .. } {
+        if sret_out_ptr is .Some(op) {
+            call_args.push(op)
+            call_arg_attrs.push(.None)
+        }
+    }
+
+    for i in 0..fixed_params.len() {
+        let wp = fn_params[i]
+        match sig.param_modes[i] {
+            .Ignore => {}
+            .Direct { types } => {
+                if fixed_params[i].as_scalar_ir() is .Some(_) {
+                    call_args.push(wp); call_arg_attrs.push(.None)
+                } else {
+                    let al = fixed_params[i].layout(abi)?.align
+                    let packed = pack_aggregate_to_regs(mut mb, cur, wp, types, al)
+                    for r in packed { call_args.push(r); call_arg_attrs.push(.None) }
+                }
+            }
+            .Indirect { .. } | .IndirectCopy { .. } => {
+                call_args.push(wp); call_arg_attrs.push(.None)
+            }
+            .IndirectPadded { pad_regs, .. } => {
+                for pt in pad_regs {
+                    let z = if pt.is_float() {
+                        let d = mb.module.functions[fid.id.to_u64()].alloc_value(pt)
+                        mb.module.functions[fid.id.to_u64()].push_inst(entry, .FConst { dst: d, ty: pt, bits: 0u64 })
+                        d
+                    } else { mb.iconst(cur, pt, Int128.zero()) }
+                    call_args.push(z); call_arg_attrs.push(.None)
+                }
+                call_args.push(wp); call_arg_attrs.push(.None)
+            }
+        }
+    }
+
+    // Variadic args with default C promotions (f32 -> f64, small ints -> i32).
+    for vi in 0..var_params.len() {
+        let wp = fn_params[fixed_params.len() + vi]
+        let vp = var_params[vi]
+        if vp.as_scalar_ir() is .Some(st) {
+            let prom = promote_variadic_scalar(vp, st)
+            if prom == st {
+                call_args.push(wp); call_arg_attrs.push(.None)
+            } else if prom is .F64 {
+                let d = mb.module.functions[fid.id.to_u64()].alloc_value(.F64)
+                mb.module.functions[fid.id.to_u64()].push_inst(entry, .FpExt { dst: d, dst_ty: .F64, src: wp })
+                call_args.push(d); call_arg_attrs.push(.None)
+            } else {
+                let cop: IntCastOp = if st.is_signed_int() { .SExt } else { .ZExt }
+                let d = mb.module.functions[fid.id.to_u64()].alloc_value(.I32)
+                mb.module.functions[fid.id.to_u64()].push_inst(entry, .IntCast { dst: d, op: cop, dst_ty: .I32, src: wp })
+                call_args.push(d); call_arg_attrs.push(.None)
+            }
+        } else {
+            let l = vp.layout(abi)?
+            let mode = classify_param(vp, abi)?
+            match mode {
+                .Direct { types } => {
+                    let packed = pack_aggregate_to_regs(mut mb, cur, wp, types, l.align)
+                    for r in packed { call_args.push(r); call_arg_attrs.push(.None) }
+                }
+                .Indirect { attr } => {
+                    call_args.push(wp); call_arg_attrs.push(.Some(attr))
+                }
+                _ => { call_args.push(wp); call_arg_attrs.push(.None) }
+            }
+        }
+    }
+
+    let c_res = mb.call(cur, .Extern { id: ext_id }, call_args, call_arg_attrs)
+    if ret_is_agg {
+        match sig.ret_mode {
+            .Direct { types } => {
+                if sret_out_ptr is .Some(op) {
+                    let r_align = if ret is .Some(r) { r.layout(abi)?.align } else { 8u32 }
+                    unpack_regs_to_aggregate(mut mb, cur, op, c_res, types, r_align)
+                }
+            }
+            _ => {}
+        }
+        mb.ret(cur, [])
+    } else if !c_res.is_empty() {
+        mb.ret(cur, c_res)
+    } else {
+        mb.ret(cur, [])
+    }
+
+    let m = mb.finish()
+    verify_module(m)?
+    format_module(m)
+}
+
+/// Emits a verified `.brir` module defining C-ABI exported `@export_c_symbol` forwarding to
+/// uniform Bedrock function `@internal_fn_name` (matching `bedrock_c_emit_export_wrapper`).
+pub fn emit_c_export_wrapper_brir(
+    abi: CAbi,
+    export_c_symbol: str,
+    internal_fn_name: str,
+    params_spec: str,
+    ret_spec: str,
+) -> str fails { IrError } {
+    let params = parse_c_type_list_spec(params_spec)?
+    let ret = parse_c_ret_spec(ret_spec)?
+    let sig = lower_c_signature(params, ret, abi)?
+
+    let mb = ModuleBuilder.new()
+    let int_params: Vec<IrType> = []
+    let int_pattrs: Vec<Option<ParamAttr>> = []
+    for p in params {
+        int_params.push(p.as_scalar_ir() ?? .Ptr)
+        int_pattrs.push(.None)
+    }
+    let ret_is_agg = if ret is .Some(r) { r.as_scalar_ir() is .None } else { false }
+    let int_rets: Vec<IrType> = if ret is .Some(r) {
+        if r.as_scalar_ir() is .Some(sr) { [sr] } else { int_params.push(.Ptr); int_pattrs.push(.None); [] }
+    } else { [] }
+    let int_ext = mb.declare_extern(internal_fn_name, default_linker_symbol(internal_fn_name), int_params, int_pattrs, int_rets, false)
+
+    let fid = mb.declare_function(export_c_symbol, .Export, sig.params, sig.param_attrs, sig.rets)
+    let entry = mb.add_block(fid, "entry")
+    let cur = FnCursor { func: fid, block: entry }
+    let c_params = mb.module.functions[fid.id.to_u64()].params.clone()
+
+    let c_idx: u64 = 0
+    let sret_ptr: Option<ValueId> = if sig.ret_mode is .Indirect { .. } {
+        let p = c_params[0]; c_idx = 1; .Some(p)
+    } else { .None }
+
+    let fwd_args: Vec<ValueId> = []
+    for i in 0..params.len() {
+        match sig.param_modes[i] {
+            .Ignore => {
+                let l = params[i].layout(abi)?
+                let tmp = mb.stack_alloc(cur, if l.size == 0 { 1u64 } else { l.size.to_u64() }, l.align)
+                fwd_args.push(tmp)
+            }
+            .Direct { types } => {
+                if params[i].as_scalar_ir() is .Some(_) {
+                    fwd_args.push(c_params[c_idx]); c_idx += 1
+                } else {
+                    let l = params[i].layout(abi)?
+                    let slot = mb.stack_alloc(cur, if l.size == 0 { 1u64 } else { l.size.to_u64() }, l.align)
+                    let vals: Vec<ValueId> = []
+                    for _ in 0..types.len() { vals.push(c_params[c_idx]); c_idx += 1 }
+                    unpack_regs_to_aggregate(mut mb, cur, slot, vals, types, l.align)
+                    fwd_args.push(slot)
+                }
+            }
+            .Indirect { .. } | .IndirectCopy { .. } => {
+                fwd_args.push(c_params[c_idx]); c_idx += 1
+            }
+            .IndirectPadded { pad_regs, .. } => {
+                c_idx += pad_regs.len()
+                fwd_args.push(c_params[c_idx]); c_idx += 1
+            }
+        }
+    }
+
+    if ret_is_agg {
+        let rl = if ret is .Some(r) { r.layout(abi)? } else { CLayout { size: 8, align: 8 } }
+        let out_slot = if sret_ptr is .Some(sp) { sp } else { mb.stack_alloc(cur, if rl.size == 0 { 1u64 } else { rl.size.to_u64() }, rl.align) }
+        fwd_args.push(out_slot)
+        let _ = mb.call(cur, .Extern { id: int_ext }, fwd_args, [])
+        match sig.ret_mode {
+            .Direct { types } => {
+                let packed = pack_aggregate_to_regs(mut mb, cur, out_slot, types, rl.align)
+                mb.ret(cur, packed)
+            }
+            _ => mb.ret(cur, [])
+        }
+    } else {
+        let res = mb.call(cur, .Extern { id: int_ext }, fwd_args, [])
+        mb.ret(cur, res)
+    }
+
+    let m = mb.finish()
+    verify_module(m)?
+    format_module(m)
+}

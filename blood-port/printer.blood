@@ -1,0 +1,873 @@
+namespace bedrock
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = (b >> 4u8) & 15u8
+    let lo = b & 15u8
+    let hch: u8 = if hi < 10 { '0' + hi } else { 'a' + (hi - 10u8) }
+    let lch: u8 = if lo < 10 { '0' + lo } else { 'a' + (lo - 10u8) }
+    out.push_byte(hch)
+    out.push_byte(lch)
+}
+
+priv fn push_escaped_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '"' { out.push_str("\\\"") }
+        else if b == 0u8 { out.push_str("\\0") }
+        else if b >= 0x20u8 && b <= 0x7eu8 { out.push_byte(b) }
+        else { out.push_str("\\x"); push_hex_byte(mut out, b) }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_val(mut out: std.bytes.Bytes, v: ValueId) {
+    out.push_str("%v")
+    out.push_u64(v.id.to_u64())
+}
+
+priv fn push_type(mut out: std.bytes.Bytes, m: Module, t: IrType) {
+    match t {
+        .Soa { id } => {
+            out.push_str("soa<@")
+            let idx = id.id.to_u64()
+            if idx < m.soas.len() { out.push_str(m.soas[idx].name) } else { out.push_u64(idx) }
+            out.push_byte('>')
+        }
+        _ => out.push_str(t.name())
+    }
+}
+
+priv fn push_ret_types(mut out: std.bytes.Bytes, m: Module, rets: Vec<IrType>) {
+    if rets.is_empty() {
+        out.push_str("void")
+    } else if rets.len() == 1 {
+        push_type(mut out, m, rets[0])
+    } else {
+        out.push_byte('(')
+        for i in 0..rets.len() {
+            if i > 0 { out.push_str(", ") }
+            push_type(mut out, m, rets[i])
+        }
+        out.push_byte(')')
+    }
+}
+
+priv fn push_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
+    match attr {
+        .ByVal { size, align } => {
+            out.push_str(" byval(")
+            out.push_u64(size.to_u64())
+            out.push_str(", ")
+            out.push_u64(align.to_u64())
+            out.push_byte(')')
+        }
+        .SRet { size, align } => {
+            out.push_str(" sret(")
+            out.push_u64(size.to_u64())
+            out.push_str(", ")
+            out.push_u64(align.to_u64())
+            out.push_byte(')')
+        }
+        .NoAlias { readonly, nonnull, deref } => {
+            out.push_str(" noalias")
+            if readonly || nonnull || (deref is .Some(_)) {
+                out.push_byte('(')
+                let first = true
+                if readonly { out.push_str("readonly"); first = false }
+                if nonnull {
+                    if !first { out.push_str(", ") }
+                    out.push_str("nonnull")
+                    first = false
+                }
+                if deref is .Some(d) {
+                    if !first { out.push_str(", ") }
+                    out.push_str("deref=")
+                    out.push_u64(d.to_u64())
+                }
+                out.push_byte(')')
+            }
+        }
+        .NoUndef => out.push_str(" noundef")
+    }
+}
+
+priv fn push_fn_attrs(mut out: std.bytes.Bytes, attrs: FnAttrs) {
+    if attrs.is_default() { return }
+    out.push_str(" [")
+    let first = true
+    match attrs.memory {
+        .None => { out.push_str("pure"); first = false }
+        .Read => { out.push_str("readonly"); first = false }
+        .ArgMemRead => { out.push_str("argmem_read"); first = false }
+        .ArgMemReadWrite => { out.push_str("argmem_readwrite"); first = false }
+        .Default => {}
+    }
+    if attrs.willreturn { if !first { out.push_str(", ") }; out.push_str("willreturn"); first = false }
+    if attrs.speculatable { if !first { out.push_str(", ") }; out.push_str("speculatable"); first = false }
+    if attrs.ret_noundef { if !first { out.push_str(", ") }; out.push_str("noundef"); first = false }
+    match attrs.inline {
+        .NoInline => { if !first { out.push_str(", ") }; out.push_str("noinline"); first = false }
+        .AlwaysInline => { if !first { out.push_str(", ") }; out.push_str("alwaysinline"); first = false }
+        .Default => {}
+    }
+    if attrs.cold { if !first { out.push_str(", ") }; out.push_str("cold") }
+    out.push_byte(']')
+}
+
+priv fn push_opt_loc(mut out: std.bytes.Bytes, loc: Option<SourceLoc>) {
+    if loc is .Some(l) {
+        out.push_str(" @loc(")
+        push_escaped_bytes(mut out, l.file)
+        out.push_byte(':')
+        out.push_u64(l.line.to_u64())
+        out.push_byte(':')
+        out.push_u64(l.col.to_u64())
+        out.push_byte(')')
+    }
+}
+
+priv fn push_fmf(mut out: std.bytes.Bytes, fmf: FastMathFlags) {
+    let s = fmf.format_tokens()
+    if !s.is_empty() {
+        out.push_byte(' ')
+        out.push_str(s)
+    }
+}
+
+priv fn push_mem_attrs(mut out: std.bytes.Bytes, m: Module, attrs: MemAttrs) {
+    let has_any = attrs.align != 1 || attrs.volatile || attrs.readonly || attrs.nonnull
+        || (attrs.alias_region is .Some(_)) || (attrs.range_lo is .Some(_)) || (attrs.tbaa is .Some(_))
+    if !has_any { return }
+    out.push_str(" [")
+    let first = true
+    if attrs.alias_region is .Some(r) {
+        out.push_str("reg="); out.push_u64(r.to_u64()); first = false
+    }
+    if attrs.readonly { if !first { out.push_str(", ") }; out.push_str("readonly"); first = false }
+    if attrs.volatile { if !first { out.push_str(", ") }; out.push_str("volatile"); first = false }
+    if attrs.align != 1 {
+        if !first { out.push_str(", ") }
+        out.push_str("align="); out.push_u64(attrs.align.to_u64()); first = false
+    }
+    if attrs.nonnull { if !first { out.push_str(", ") }; out.push_str("nonnull"); first = false }
+    if attrs.range_lo is .Some(lo) {
+        if attrs.range_hi is .Some(hi) {
+            if !first { out.push_str(", ") }
+            out.push_str("range="); lo.push_signed_dec(mut out); out.push_str(".."); hi.push_signed_dec(mut out)
+            first = false
+        }
+    }
+    if attrs.tbaa is .Some(tid) {
+        if !first { out.push_str(", ") }
+        out.push_str("tbaa=@"); out.push_str(m.tbaa_types[tid.id.to_u64()].name)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_loop_hint(mut out: std.bytes.Bytes, h: LoopHint) {
+    if h.is_empty() { return }
+    out.push_str(" [loop(")
+    let first = true
+    if h.vectorize is .Some(v) {
+        out.push_str(if v { "vectorize=true" } else { "vectorize=false" })
+        first = false
+    }
+    if h.vectorize_width is .Some(w) {
+        if !first { out.push_str(", ") }
+        out.push_str("vectorize_width="); out.push_u64(w.to_u64()); first = false
+    }
+    if h.interleave_count is .Some(c) {
+        if !first { out.push_str(", ") }
+        out.push_str("interleave="); out.push_u64(c.to_u64()); first = false
+    }
+    if h.unroll is .Some(u) {
+        if !first { out.push_str(", ") }
+        match u {
+            .Disable => out.push_str("unroll=disable")
+            .Full => out.push_str("unroll=full")
+            .Count { n } => { out.push_str("unroll="); out.push_u64(n.to_u64()) }
+        }
+        first = false
+    }
+    if h.parallel {
+        if !first { out.push_str(", ") }
+        out.push_str("parallel")
+    }
+    out.push_str(")]")
+}
+
+priv fn push_branch_target(mut out: std.bytes.Bytes, f: Function, target: BranchTarget) {
+    out.push_str(f.blocks[target.block.id.to_u64()].name)
+    if !target.args.is_empty() {
+        out.push_byte('(')
+        for i in 0..target.args.len() {
+            if i > 0 { out.push_str(", ") }
+            push_val(mut out, target.args[i])
+        }
+        out.push_byte(')')
+    }
+}
+
+priv fn push_fconst_lit(mut out: std.bytes.Bytes, ty: IrType, bits: u64) {
+    let f: f64 = if ty is .F32 {
+        std.f32.from_bits(bits.to_u32()).to_f64()
+    } else {
+        std.f64.from_bits(bits)
+    }
+    if f.is_nan() {
+        let sign = if ty is .F32 { (bits >> 31u64) != 0 } else { (bits >> 63u64) != 0 }
+        if sign { out.push_str("-nan") } else { out.push_str("nan") }
+        return
+    }
+    if f.is_infinite() {
+        if f < 0.0 { out.push_str("-inf") } else { out.push_str("inf") }
+        return
+    }
+    out.push_str(std.text.show<f64>(f))
+}
+
+priv fn push_dbg_ty_ref(mut out: std.bytes.Bytes, m: Module, r: DebugTypeRef) {
+    match r {
+        .Primitive { ty } => push_type(mut out, m, ty)
+        .Named { id } => { out.push_byte('@'); out.push_str(m.debug_types[id.id.to_u64()].name) }
+    }
+}
+
+priv fn push_data_item(mut out: std.bytes.Bytes, m: Module, item: DataInit) {
+    match item {
+        .Bytes { bytes } => push_escaped_bytes(mut out, bytes)
+        .Zero { len } => { out.push_str("zero "); out.push_u64(len) }
+        .IntScalar { ty, value } => {
+            out.push_str(ty.name()); out.push_byte(' ')
+            if ty.is_signed_int() { value.push_signed_dec(mut out) } else { value.push_unsigned_dec(mut out) }
+        }
+        .FloatScalar { ty, bits } => {
+            out.push_str(ty.name()); out.push_byte(' '); push_fconst_lit(mut out, ty, bits)
+        }
+        .SymAddr { target, addend } => {
+            match target {
+                .Data { id } => { out.push_str("data @"); out.push_str(m.data[id.id.to_u64()].name) }
+                .Func { id } => { out.push_str("func @"); out.push_str(m.functions[id.id.to_u64()].name) }
+                .TailFunc { id } => { out.push_str("tail_func @"); out.push_str(m.functions[id.id.to_u64()].name) }
+                .Extern { id } => { out.push_str("extern @"); out.push_str(m.externs[id.id.to_u64()].name) }
+            }
+            if addend > 0 { out.push_str(" + "); out.push_i64(addend) }
+            else if addend < 0 { out.push_str(" - "); out.push_i64(-addend) }
+        }
+    }
+}
+
+/// Formats a `Module` into canonical `.brir` text matching `docs/brir-spec.md`.
+pub fn format_module(m: Module) -> str {
+    let out = std.bytes.Bytes.new()
+
+    // 1. Data declarations
+    for d in m.data {
+        match d.linkage {
+            .Export => out.push_str("export ")
+            .LinkOnce => out.push_str("linkonce ")
+            .Extern => out.push_str("extern ")
+            .Local => {}
+        }
+        out.push_str("data ")
+        if d.thread_local { out.push_str("tls ") }
+        if d.writable { out.push_str("mut ") }
+        out.push_byte('@')
+        out.push_str(d.name)
+        if d.linkage is .Extern {
+            if d.symbol != default_linker_symbol(d.name) {
+                out.push_str(" = ")
+                push_escaped_bytes(mut out, d.symbol)
+            }
+            out.push_byte('\n')
+            continue
+        }
+        if d.align != 1 { out.push_str(" align "); out.push_u64(d.align.to_u64()) }
+        out.push_str(" = ")
+        if d.items.len() == 1 {
+            match d.items[0] {
+                .Bytes { .. } | .Zero { .. } => push_data_item(mut out, m, d.items[0])
+                _ => {
+                    out.push_str("[ ")
+                    push_data_item(mut out, m, d.items[0])
+                    out.push_str(" ]")
+                }
+            }
+        } else {
+            out.push_str("[ ")
+            for i in 0..d.items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_data_item(mut out, m, d.items[i])
+            }
+            out.push_str(" ]")
+        }
+        out.push_byte('\n')
+    }
+    if !m.data.is_empty() && (!m.soas.is_empty() || !m.debug_types.is_empty() || !m.tbaa_types.is_empty() || !m.externs.is_empty() || !m.functions.is_empty()) {
+        out.push_byte('\n')
+    }
+
+    // 2. SoA schemas
+    for s in m.soas {
+        out.push_str("soa @"); out.push_str(s.name); out.push_str(" { ")
+        for i in 0..s.fields.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(s.fields[i].name); out.push_str(": "); push_type(mut out, m, s.fields[i].ty)
+        }
+        out.push_str(" }\n")
+    }
+    if !m.soas.is_empty() { out.push_byte('\n') }
+
+    // 3. Composite DWARF debug types
+    for dt in m.debug_types {
+        out.push_str("dbg_type @"); out.push_str(dt.name); out.push_str(" = ")
+        match dt.kind {
+            .Struct { size_bytes, align_bytes, fields } => {
+                out.push_str("struct size "); out.push_u64(size_bytes.to_u64())
+                out.push_str(" align "); out.push_u64(align_bytes.to_u64()); out.push_str(" { ")
+                for i in 0..fields.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(fields[i].name); out.push_str(": ")
+                    push_dbg_ty_ref(mut out, m, fields[i].ty)
+                    out.push_str(" offset "); out.push_u64(fields[i].offset_bytes.to_u64())
+                }
+                out.push_str(" }\n")
+            }
+            .Union { size_bytes, align_bytes, fields } => {
+                out.push_str("union size "); out.push_u64(size_bytes.to_u64())
+                out.push_str(" align "); out.push_u64(align_bytes.to_u64()); out.push_str(" { ")
+                for i in 0..fields.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(fields[i].name); out.push_str(": ")
+                    push_dbg_ty_ref(mut out, m, fields[i].ty)
+                    out.push_str(" offset "); out.push_u64(fields[i].offset_bytes.to_u64())
+                }
+                out.push_str(" }\n")
+            }
+            .Array { elem, len, size_bytes, align_bytes } => {
+                out.push_str("array "); push_dbg_ty_ref(mut out, m, elem)
+                out.push_byte('['); out.push_u64(len.to_u64()); out.push_str("] size ")
+                out.push_u64(size_bytes.to_u64()); out.push_str(" align ")
+                out.push_u64(align_bytes.to_u64()); out.push_byte('\n')
+            }
+            .Ptr { pointee } => {
+                out.push_str("ptr "); push_dbg_ty_ref(mut out, m, pointee); out.push_byte('\n')
+            }
+        }
+    }
+    if !m.debug_types.is_empty() { out.push_byte('\n') }
+
+    // 4. TBAA declarations
+    for tb in m.tbaa_types {
+        out.push_str("tbaa @"); out.push_str(tb.name)
+        if tb.parent is .Some(pid) {
+            out.push_str(" : @"); out.push_str(m.tbaa_types[pid.id.to_u64()].name)
+        }
+        out.push_byte('\n')
+    }
+    if !m.tbaa_types.is_empty() { out.push_byte('\n') }
+
+    // 5. Extern declarations
+    for ext in m.externs {
+        out.push_str("extern fn @"); out.push_str(ext.name)
+        if ext.symbol != default_linker_symbol(ext.name) {
+            out.push_str(" = "); push_escaped_bytes(mut out, ext.symbol)
+        }
+        out.push_byte('(')
+        for i in 0..ext.params.len() {
+            if i > 0 { out.push_str(", ") }
+            push_type(mut out, m, ext.params[i])
+            if i < ext.param_attrs.len() {
+                if ext.param_attrs[i] is .Some(pa) { push_param_attr(mut out, pa) }
+            }
+        }
+        if ext.variadic {
+            if !ext.params.is_empty() { out.push_str(", ") }
+            out.push_str("...")
+        }
+        out.push_str(") -> ")
+        push_ret_types(mut out, m, ext.rets)
+        push_fn_attrs(mut out, ext.attrs)
+        out.push_byte('\n')
+    }
+    if !m.externs.is_empty() && ((m.trap_handler is .Some(_)) || !m.functions.is_empty()) {
+        out.push_byte('\n')
+    }
+
+    // 6. Trap handler
+    if m.trap_handler is .Some(th) {
+        out.push_str("trap_handler @")
+        match th {
+            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
+            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
+        }
+        out.push_str("\n\n")
+    }
+
+    // 7. Functions
+    for fi in 0..m.functions.len() {
+        if fi > 0 { out.push_byte('\n') }
+        let f = m.functions[fi]
+        match f.linkage {
+            .Export => out.push_str("export ")
+            .LinkOnce => out.push_str("linkonce ")
+            .Local => {}
+        }
+        if f.is_tail { out.push_str("tail ") }
+        out.push_str("fn @"); out.push_str(f.name); out.push_byte('(')
+        for pi in 0..f.params.len() {
+            if pi > 0 { out.push_str(", ") }
+            let pv = f.params[pi]
+            push_val(mut out, pv); out.push_str(": ")
+            push_type(mut out, m, f.value_types[pv.id.to_u64()])
+            if pi < f.param_attrs.len() {
+                if f.param_attrs[pi] is .Some(pa) { push_param_attr(mut out, pa) }
+            }
+        }
+        out.push_str(") -> ")
+        push_ret_types(mut out, m, f.rets)
+        push_fn_attrs(mut out, f.attrs)
+        push_opt_loc(mut out, f.loc)
+        out.push_str(" {\n")
+
+        for dv in f.debug_vars {
+            out.push_str("  dbg_var "); push_escaped_bytes(mut out, dv.name)
+            out.push_str(" = "); push_val(mut out, dv.val)
+            if dv.ty is .Some(dt) { out.push_str(" : "); push_dbg_ty_ref(mut out, m, dt) }
+            if dv.arg_index is .Some(a) { out.push_str(" arg "); out.push_u64(a.to_u64()) }
+            push_opt_loc(mut out, dv.loc)
+            out.push_byte('\n')
+        }
+        if !f.debug_vars.is_empty() { out.push_byte('\n') }
+
+        for bi in 0..f.blocks.len() {
+            if bi > 0 { out.push_byte('\n') }
+            let blk = f.blocks[bi]
+            out.push_str("  "); out.push_str(blk.name)
+            if !blk.params.is_empty() {
+                out.push_byte('(')
+                for bpi in 0..blk.params.len() {
+                    if bpi > 0 { out.push_str(", ") }
+                    let bp = blk.params[bpi]
+                    push_val(mut out, bp); out.push_str(": ")
+                    push_type(mut out, m, f.value_types[bp.id.to_u64()])
+                }
+                out.push_byte(')')
+            }
+            out.push_str(":\n")
+
+            for ii in 0..blk.insts.len() {
+                out.push_str("    ")
+                match blk.insts[ii] {
+                    .IConst { dst, ty, value } => {
+                        push_val(mut out, dst); out.push_str(" = iconst "); push_type(mut out, m, ty); out.push_byte(' ')
+                        if ty is .Bool { out.push_str(if value.is_zero() { "false" } else { "true" }) }
+                        else if ty is .Ptr {
+                            if value.is_zero() { out.push_str("null") } else { value.push_unsigned_dec(mut out) }
+                        } else if ty.is_signed_int() { value.push_signed_dec(mut out) }
+                        else { value.push_unsigned_dec(mut out) }
+                    }
+                    .FConst { dst, ty, bits } => {
+                        push_val(mut out, dst); out.push_str(" = fconst "); push_type(mut out, m, ty)
+                        out.push_byte(' '); push_fconst_lit(mut out, ty, bits)
+                    }
+                    .IntBin { dst, op, lhs, rhs, flags } => {
+                        push_val(mut out, dst); out.push_str(" = "); out.push_str(op.name())
+                        if flags.nsw { out.push_str(" nsw") }
+                        if flags.nuw { out.push_str(" nuw") }
+                        out.push_byte(' '); push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs)
+                    }
+                    .IntOverflow { dst_val, dst_ovf, op, lhs, rhs } => {
+                        push_val(mut out, dst_val); out.push_str(", "); push_val(mut out, dst_ovf)
+                        out.push_str(" = "); out.push_str(op.name()); out.push_byte(' ')
+                        push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs)
+                    }
+                    .FloatUnary { dst, op, val, fmf } => {
+                        push_val(mut out, dst); out.push_str(" = "); out.push_str(op.name())
+                        push_fmf(mut out, fmf); out.push_byte(' '); push_val(mut out, val)
+                    }
+                    .FloatBin { dst, op, lhs, rhs, fmf } => {
+                        push_val(mut out, dst); out.push_str(" = "); out.push_str(op.name())
+                        push_fmf(mut out, fmf); out.push_byte(' '); push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs)
+                    }
+                    .Fma { dst, a, b, c, fmf } => {
+                        push_val(mut out, dst); out.push_str(" = fma"); push_fmf(mut out, fmf)
+                        out.push_byte(' '); push_val(mut out, a); out.push_str(", "); push_val(mut out, b); out.push_str(", "); push_val(mut out, c)
+                    }
+                    .VReduceAdd { dst, val, fmf } => {
+                        push_val(mut out, dst); out.push_str(" = vreduce_add"); push_fmf(mut out, fmf)
+                        out.push_byte(' '); push_val(mut out, val)
+                    }
+                    .HalfConvert { dst, op, val } => {
+                        push_val(mut out, dst); out.push_str(" = "); out.push_str(op.name())
+                        out.push_byte(' '); push_val(mut out, val)
+                    }
+                    .Icmp { dst, op, lhs, rhs } => {
+                        push_val(mut out, dst); out.push_str(" = icmp "); out.push_str(op.name())
+                        out.push_byte(' '); push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs)
+                    }
+                    .Fcmp { dst, op, lhs, rhs, fmf } => {
+                        push_val(mut out, dst); out.push_str(" = fcmp"); push_fmf(mut out, fmf)
+                        out.push_byte(' '); out.push_str(op.name()); out.push_byte(' ')
+                        push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs)
+                    }
+                    .Select { dst, cond, on_true, on_false } => {
+                        push_val(mut out, dst); out.push_str(" = select "); push_val(mut out, cond)
+                        out.push_str(", "); push_val(mut out, on_true); out.push_str(", "); push_val(mut out, on_false)
+                    }
+                    .IntCast { dst, op, dst_ty, src } => {
+                        push_val(mut out, dst); out.push_str(" = "); out.push_str(op.name())
+                        out.push_byte(' '); push_type(mut out, m, dst_ty); out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .IntToFloat { dst, dst_ty, src, signed } => {
+                        push_val(mut out, dst); out.push_str(if signed { " = sitofp " } else { " = uitofp " })
+                        push_type(mut out, m, dst_ty); out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .FloatToInt { dst, dst_ty, src, signed } => {
+                        push_val(mut out, dst); out.push_str(if signed { " = fptosi " } else { " = fptoui " })
+                        push_type(mut out, m, dst_ty); out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .FpExt { dst, dst_ty, src } => {
+                        push_val(mut out, dst); out.push_str(" = fpext "); push_type(mut out, m, dst_ty)
+                        out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .FpTrunc { dst, dst_ty, src } => {
+                        push_val(mut out, dst); out.push_str(" = fptrunc "); push_type(mut out, m, dst_ty)
+                        out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .Bitcast { dst, dst_ty, src } => {
+                        push_val(mut out, dst); out.push_str(" = bitcast "); push_type(mut out, m, dst_ty)
+                        out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .PtrToInt { dst, dst_ty, src } => {
+                        push_val(mut out, dst); out.push_str(" = ptr_to_int "); push_type(mut out, m, dst_ty)
+                        out.push_byte(' '); push_val(mut out, src)
+                    }
+                    .IntToPtr { dst, src } => {
+                        push_val(mut out, dst); out.push_str(" = int_to_ptr "); push_val(mut out, src)
+                    }
+                    .Bswap { dst, src } => { push_val(mut out, dst); out.push_str(" = bswap "); push_val(mut out, src) }
+                    .Popcnt { dst, src } => { push_val(mut out, dst); out.push_str(" = popcnt "); push_val(mut out, src) }
+                    .Ctz { dst, src } => { push_val(mut out, dst); out.push_str(" = ctz "); push_val(mut out, src) }
+                    .Clz { dst, src } => { push_val(mut out, dst); out.push_str(" = clz "); push_val(mut out, src) }
+                    .VSplat { dst, dst_ty, val } => {
+                        push_val(mut out, dst); out.push_str(" = vsplat "); push_type(mut out, m, dst_ty)
+                        out.push_byte(' '); push_val(mut out, val)
+                    }
+                    .VScale { dst, dst_ty } => {
+                        push_val(mut out, dst); out.push_str(" = vscale "); push_type(mut out, m, dst_ty)
+                    }
+                    .VBitmask { dst, val } => { push_val(mut out, dst); out.push_str(" = vbitmask "); push_val(mut out, val) }
+                    .VExtract { dst, vec, lane } => {
+                        push_val(mut out, dst); out.push_str(" = vextract "); push_val(mut out, vec)
+                        out.push_str(", "); out.push_u64(lane.to_u64())
+                    }
+                    .VInsert { dst, vec, val, lane } => {
+                        push_val(mut out, dst); out.push_str(" = vinsert "); push_val(mut out, vec)
+                        out.push_str(", "); push_val(mut out, val); out.push_str(", "); out.push_u64(lane.to_u64())
+                    }
+                    .VShuffle { dst, a, b, lanes } => {
+                        push_val(mut out, dst); out.push_str(" = vshuffle "); push_val(mut out, a)
+                        out.push_str(", "); push_val(mut out, b); out.push_str(", [")
+                        for li in 0..lanes.len() {
+                            if li > 0 { out.push_str(", ") }
+                            out.push_u64(lanes[li].to_u64())
+                        }
+                        out.push_byte(']')
+                    }
+                    .VSelect { dst, mask, on_true, on_false } => {
+                        push_val(mut out, dst); out.push_str(" = vselect "); push_val(mut out, mask)
+                        out.push_str(", "); push_val(mut out, on_true); out.push_str(", "); push_val(mut out, on_false)
+                    }
+                    .StackAlloc { dst, size, align } => {
+                        push_val(mut out, dst); out.push_str(" = stack_alloc "); out.push_u64(size)
+                        if align != 8 { out.push_str(", align "); out.push_u64(align.to_u64()) }
+                    }
+                    .DataAddr { dst, data } => {
+                        push_val(mut out, dst); out.push_str(" = data_addr @"); out.push_str(m.data[data.id.to_u64()].name)
+                    }
+                    .FuncAddr { dst, callee } => {
+                        push_val(mut out, dst); out.push_str(" = func_addr @")
+                        match callee {
+                            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
+                            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
+                        }
+                    }
+                    .TailFuncAddr { dst, func } => {
+                        push_val(mut out, dst); out.push_str(" = tail_func_addr @"); out.push_str(m.functions[func.id.to_u64()].name)
+                    }
+                    .PtrAdd { dst, base, offset, inbounds } => {
+                        push_val(mut out, dst); out.push_str(if inbounds { " = ptr_add inbounds " } else { " = ptr_add " })
+                        push_val(mut out, base); out.push_str(", "); push_val(mut out, offset)
+                    }
+                    .Load { dst, ty, addr, attrs } => {
+                        push_val(mut out, dst); out.push_str(" = load "); push_type(mut out, m, ty)
+                        out.push_byte(' '); push_val(mut out, addr); push_mem_attrs(mut out, m, attrs)
+                    }
+                    .Store { ty, addr, val, attrs } => {
+                        out.push_str("store "); push_type(mut out, m, ty); out.push_byte(' ')
+                        push_val(mut out, addr); out.push_str(", "); push_val(mut out, val); push_mem_attrs(mut out, m, attrs)
+                    }
+                    .Memcpy { dst, src, len } => {
+                        out.push_str("memcpy "); push_val(mut out, dst); out.push_str(", "); push_val(mut out, src); out.push_str(", "); push_val(mut out, len)
+                    }
+                    .Memmove { dst, src, len } => {
+                        out.push_str("memmove "); push_val(mut out, dst); out.push_str(", "); push_val(mut out, src); out.push_str(", "); push_val(mut out, len)
+                    }
+                    .Memset { dst, val, len } => {
+                        out.push_str("memset "); push_val(mut out, dst); out.push_str(", "); push_val(mut out, val); out.push_str(", "); push_val(mut out, len)
+                    }
+                    .AtomicLoad { dst, ty, addr, order } => {
+                        push_val(mut out, dst); out.push_str(" = atomic_load "); push_type(mut out, m, ty)
+                        out.push_byte(' '); push_val(mut out, addr); out.push_str(", "); out.push_str(order.name())
+                    }
+                    .AtomicStore { ty, addr, val, order } => {
+                        out.push_str("atomic_store "); push_type(mut out, m, ty); out.push_byte(' ')
+                        push_val(mut out, addr); out.push_str(", "); push_val(mut out, val); out.push_str(", "); out.push_str(order.name())
+                    }
+                    .AtomicRmw { dst, op, addr, val, order } => {
+                        push_val(mut out, dst); out.push_str(" = atomic_rmw "); out.push_str(op.name())
+                        out.push_byte(' '); push_val(mut out, addr); out.push_str(", "); push_val(mut out, val); out.push_str(", "); out.push_str(order.name())
+                    }
+                    .AtomicCmpxchg { dst_old, dst_ok, addr, expected, desired, success, failure } => {
+                        push_val(mut out, dst_old); out.push_str(", "); push_val(mut out, dst_ok)
+                        out.push_str(" = atomic_cmpxchg "); push_val(mut out, addr); out.push_str(", ")
+                        push_val(mut out, expected); out.push_str(", "); push_val(mut out, desired)
+                        out.push_str(", "); out.push_str(success.name()); out.push_str(", "); out.push_str(failure.name())
+                    }
+                    .Fence { order } => { out.push_str("fence "); out.push_str(order.name()) }
+                    .Call { dsts, callee, args, arg_attrs } => {
+                        if !dsts.is_empty() {
+                            for di in 0..dsts.len() {
+                                if di > 0 { out.push_str(", ") }
+                                push_val(mut out, dsts[di])
+                            }
+                            out.push_str(" = ")
+                        }
+                        out.push_str("call @")
+                        match callee {
+                            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
+                            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
+                        }
+                        out.push_byte('(')
+                        for ai in 0..args.len() {
+                            if ai > 0 { out.push_str(", ") }
+                            push_val(mut out, args[ai])
+                            if ai < arg_attrs.len() {
+                                if arg_attrs[ai] is .Some(aa) { push_param_attr(mut out, aa) }
+                            }
+                        }
+                        out.push_byte(')')
+                    }
+                    .CallIndirect { dsts, callee_ptr, param_tys, param_attrs, ret_tys, args } => {
+                        if !dsts.is_empty() {
+                            for di in 0..dsts.len() {
+                                if di > 0 { out.push_str(", ") }
+                                push_val(mut out, dsts[di])
+                            }
+                            out.push_str(" = ")
+                        }
+                        out.push_str("call_indirect "); push_val(mut out, callee_ptr); out.push_byte('(')
+                        for ai in 0..args.len() {
+                            if ai > 0 { out.push_str(", ") }
+                            push_val(mut out, args[ai])
+                        }
+                        out.push_str(") : (")
+                        for pi in 0..param_tys.len() {
+                            if pi > 0 { out.push_str(", ") }
+                            push_type(mut out, m, param_tys[pi])
+                            if pi < param_attrs.len() {
+                                if param_attrs[pi] is .Some(pa) { push_param_attr(mut out, pa) }
+                            }
+                        }
+                        out.push_str(") -> "); push_ret_types(mut out, m, ret_tys)
+                    }
+                    .TrapIf { cond, msg, loc } => {
+                        out.push_str("trap_if "); push_val(mut out, cond); out.push_str(", ")
+                        push_escaped_bytes(mut out, msg); push_opt_loc(mut out, loc)
+                    }
+                    .Assume { cond } => { out.push_str("assume "); push_val(mut out, cond) }
+                    .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect } => {
+                        if !dsts.is_empty() {
+                            for di in 0..dsts.len() {
+                                if di > 0 { out.push_str(", ") }
+                                push_val(mut out, dsts[di])
+                            }
+                            out.push_str(" = ")
+                        }
+                        out.push_str("asm")
+                        if side_effects { out.push_str(" sideeffect") }
+                        if align_stack { out.push_str(" alignstack") }
+                        if intel_dialect { out.push_str(" inteldialect") }
+                        out.push_byte(' '); push_escaped_bytes(mut out, template)
+                        out.push_str(", "); push_escaped_bytes(mut out, constraints); out.push_str(" (")
+                        for ai in 0..args.len() {
+                            if ai > 0 { out.push_str(", ") }
+                            push_val(mut out, args[ai])
+                        }
+                        out.push_byte(')')
+                        if !ret_tys.is_empty() { out.push_str(" -> "); push_ret_types(mut out, m, ret_tys) }
+                    }
+                    .SoaAlloc { dst, schema, count, allocator } => {
+                        push_val(mut out, dst); out.push_str(" = soa_alloc @"); out.push_str(m.soas[schema.id.to_u64()].name)
+                        out.push_str(", "); push_val(mut out, count)
+                        if allocator is .Some(al) { out.push_str(", "); push_val(mut out, al) }
+                    }
+                    .SoaFree { table, deallocator } => {
+                        out.push_str("soa_free "); push_val(mut out, table)
+                        if deallocator is .Some(dl) { out.push_str(", "); push_val(mut out, dl) }
+                    }
+                    .SoaLoad { dst, schema, field, table, index } => {
+                        let sc = m.soas[schema.id.to_u64()]
+                        push_val(mut out, dst); out.push_str(" = soa_load @"); out.push_str(sc.name)
+                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        out.push_byte(' '); push_val(mut out, table); out.push_str(", "); push_val(mut out, index)
+                    }
+                    .SoaStore { schema, field, table, index, val } => {
+                        let sc = m.soas[schema.id.to_u64()]
+                        out.push_str("soa_store @"); out.push_str(sc.name)
+                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        out.push_byte(' '); push_val(mut out, table); out.push_str(", ")
+                        push_val(mut out, index); out.push_str(", "); push_val(mut out, val)
+                    }
+                    .StreamSlice { dst, elem, base, len, alias_region, align } => {
+                        push_val(mut out, dst); out.push_str(" = stream_slice "); out.push_str(elem.to_type().name())
+                        out.push_byte(' '); push_val(mut out, base); out.push_str(", "); push_val(mut out, len)
+                        if (alias_region is .Some(_)) || (align is .Some(_)) {
+                            out.push_str(" [")
+                            let first = true
+                            if alias_region is .Some(r) {
+                                out.push_str("reg="); out.push_u64(r.to_u64()); first = false
+                            }
+                            if align is .Some(a) {
+                                if !first { out.push_str(", ") }
+                                out.push_str("align="); out.push_u64(a.to_u64())
+                            }
+                            out.push_byte(']')
+                        }
+                    }
+                    .StreamSoa { dst, schema, field, table, len } => {
+                        let sc = m.soas[schema.id.to_u64()]
+                        push_val(mut out, dst); out.push_str(" = stream_soa @"); out.push_str(sc.name)
+                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        out.push_byte(' '); push_val(mut out, table); out.push_str(", "); push_val(mut out, len)
+                    }
+                    .StreamRange { dst, start, end } => {
+                        push_val(mut out, dst); out.push_str(" = stream_range "); push_val(mut out, start); out.push_str(", "); push_val(mut out, end)
+                    }
+                    .StreamMap { dst, stream, func, env } => {
+                        push_val(mut out, dst); out.push_str(" = stream_map "); push_val(mut out, stream)
+                        out.push_str(", @"); out.push_str(m.functions[func.id.to_u64()].name)
+                        if !env.is_empty() {
+                            out.push_byte('(')
+                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
+                            out.push_byte(')')
+                        }
+                    }
+                    .StreamFilter { dst, stream, pred, env } => {
+                        push_val(mut out, dst); out.push_str(" = stream_filter "); push_val(mut out, stream)
+                        out.push_str(", @"); out.push_str(m.functions[pred.id.to_u64()].name)
+                        if !env.is_empty() {
+                            out.push_byte('(')
+                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
+                            out.push_byte(')')
+                        }
+                    }
+                    .StreamReduce { dst, stream, init, func, env } => {
+                        push_val(mut out, dst); out.push_str(" = stream_reduce "); push_val(mut out, stream)
+                        out.push_str(", "); push_val(mut out, init); out.push_str(", @"); out.push_str(m.functions[func.id.to_u64()].name)
+                        if !env.is_empty() {
+                            out.push_byte('(')
+                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
+                            out.push_byte(')')
+                        }
+                    }
+                    .StreamCountEq { dst, stream, needle } => {
+                        push_val(mut out, dst); out.push_str(" = stream_count_eq "); push_val(mut out, stream); out.push_str(", "); push_val(mut out, needle)
+                    }
+                    .StreamFindEq { dst, stream, needle } => {
+                        push_val(mut out, dst); out.push_str(" = stream_find_eq "); push_val(mut out, stream); out.push_str(", "); push_val(mut out, needle)
+                    }
+                    .RegionEnter { dst, allocator, deallocator } => {
+                        push_val(mut out, dst); out.push_str(" = region_enter")
+                        if allocator is .Some(a) {
+                            if deallocator is .Some(d) {
+                                out.push_byte('('); push_val(mut out, a); out.push_str(", "); push_val(mut out, d); out.push_byte(')')
+                            }
+                        }
+                    }
+                    .RegionAlloc { dst, reg, size, align } => {
+                        push_val(mut out, dst); out.push_str(" = region_alloc "); push_val(mut out, reg)
+                        out.push_str(", "); push_val(mut out, size); out.push_str(", align "); out.push_u64(align.to_u64())
+                    }
+                    .RegionExit { reg } => {
+                        out.push_str("region_exit "); push_val(mut out, reg)
+                    }
+                }
+                if ii < blk.inst_locs.len() { push_opt_loc(mut out, blk.inst_locs[ii]) }
+                out.push_byte('\n')
+            }
+
+            out.push_str("    ")
+            match blk.term {
+                .Ret { values } => {
+                    out.push_str("ret")
+                    for vi in 0..values.len() {
+                        out.push_str(if vi == 0 { " " } else { ", " })
+                        push_val(mut out, values[vi])
+                    }
+                }
+                .Br { target, loop_hint } => {
+                    out.push_str("br "); push_branch_target(mut out, f, target); push_loop_hint(mut out, loop_hint)
+                }
+                .BrIf { cond, then_target, else_target, loop_hint } => {
+                    out.push_str("br_if "); push_val(mut out, cond); out.push_str(", ")
+                    push_branch_target(mut out, f, then_target); out.push_str(", ")
+                    push_branch_target(mut out, f, else_target); push_loop_hint(mut out, loop_hint)
+                }
+                .Switch { scrutinee, default_target, cases } => {
+                    out.push_str("switch "); push_val(mut out, scrutinee); out.push_str(", default ")
+                    push_branch_target(mut out, f, default_target); out.push_str(", [")
+                    for ci in 0..cases.len() {
+                        if ci > 0 { out.push_str(", ") }
+                        cases[ci].value.push_signed_dec(mut out)
+                        out.push_str(" => ")
+                        push_branch_target(mut out, f, cases[ci].target)
+                    }
+                    out.push_byte(']')
+                }
+                .TailCall { callee, args } => {
+                    out.push_str("tail_call @")
+                    match callee {
+                        .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
+                        .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
+                    }
+                    out.push_byte('(')
+                    for ai in 0..args.len() { if ai > 0 { out.push_str(", ") }; push_val(mut out, args[ai]) }
+                    out.push_byte(')')
+                }
+                .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => {
+                    out.push_str("tail_call_indirect "); push_val(mut out, callee_ptr); out.push_byte('(')
+                    for ai in 0..args.len() { if ai > 0 { out.push_str(", ") }; push_val(mut out, args[ai]) }
+                    out.push_str(") : (")
+                    for pi in 0..param_tys.len() { if pi > 0 { out.push_str(", ") }; push_type(mut out, m, param_tys[pi]) }
+                    out.push_str(") -> "); push_ret_types(mut out, m, ret_tys)
+                }
+                .Trap { msg, loc } => {
+                    out.push_str("trap "); push_escaped_bytes(mut out, msg); push_opt_loc(mut out, loc)
+                }
+                .Unreachable => out.push_str("unreachable")
+            }
+            push_opt_loc(mut out, blk.term_loc)
+            out.push_byte('\n')
+        }
+        out.push_str("}\n")
+    }
+
+    out.to_str() ?? ""
+}
