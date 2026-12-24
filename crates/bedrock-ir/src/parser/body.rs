@@ -1,13 +1,19 @@
 use crate::ir::{
-    AtomicRmwOp, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, HalfConvertOp, IcmpOp, IntBinOp,
-    IntFlags, LoopHint, OverflowOp, ParamAttr, SourceLoc, StreamElem, Type,
+    AtomicRmwOp, BranchHint, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, HalfConvertOp, IcmpOp,
+    IntBinOp, IntFlags, LoopHint, OverflowOp, ParamAttr, SourceLoc, StreamElem, Type,
 };
 
 use super::lexer::{suggest_closest, TokKind, DISCARD_DST, KNOWN_OPCODES};
 use super::raw::{ParsedFuncRaw, RawBlock, RawDebugVar, RawInst, RawTarget, RawTerm};
 use super::{ParseError, Parser, TextLoc};
 
-type ParsedTerm = (RawTerm, Option<SourceLoc>, Option<LoopHint>, TextLoc);
+type ParsedTerm = (
+    RawTerm,
+    Option<SourceLoc>,
+    Option<LoopHint>,
+    Option<BranchHint>,
+    TextLoc,
+);
 
 impl Parser {
     pub(super) fn parse_raw_func(
@@ -471,6 +477,7 @@ impl Parser {
                         },
                         loc,
                         None,
+                        None,
                         span,
                     )))
                 }
@@ -478,15 +485,21 @@ impl Parser {
                     let tok = self.bump();
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
-                    Ok(Some((RawTerm::Unreachable, term_loc, None, span)))
+                    Ok(Some((RawTerm::Unreachable, term_loc, None, None, span)))
                 }
                 "br" => {
                     let tok = self.bump();
                     let target = self.parse_raw_target()?;
-                    let loop_hint = self.parse_opt_loop_hint()?;
+                    let (loop_hint, branch_hint) = self.parse_opt_branch_attrs(false)?;
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
-                    Ok(Some((RawTerm::Br(target), term_loc, loop_hint, span)))
+                    Ok(Some((
+                        RawTerm::Br(target),
+                        term_loc,
+                        loop_hint,
+                        branch_hint,
+                        span,
+                    )))
                 }
                 "br_if" => {
                     let tok = self.bump();
@@ -495,7 +508,7 @@ impl Parser {
                     let then_target = self.parse_raw_target()?;
                     self.expect(&TokKind::Comma)?;
                     let else_target = self.parse_raw_target()?;
-                    let loop_hint = self.parse_opt_loop_hint()?;
+                    let (loop_hint, branch_hint) = self.parse_opt_branch_attrs(true)?;
                     let span = self.span_from(tok.line, tok.col);
                     let term_loc = self.parse_opt_loc()?;
                     Ok(Some((
@@ -508,6 +521,7 @@ impl Parser {
                         },
                         term_loc,
                         loop_hint,
+                        branch_hint,
                         span,
                     )))
                 }
@@ -558,6 +572,7 @@ impl Parser {
                         },
                         term_loc,
                         None,
+                        None,
                         span,
                     )))
                 }
@@ -577,6 +592,7 @@ impl Parser {
                         RawTerm::Ret { vals, line: tok.line, col: tok.col },
                         term_loc,
                         None,
+                        None,
                         span,
                     )))
                 }
@@ -589,6 +605,7 @@ impl Parser {
                     Ok(Some((
                         RawTerm::TailCall { callee, args, line: tok.line, col: tok.col },
                         term_loc,
+                        None,
                         None,
                         span,
                     )))
@@ -625,6 +642,7 @@ impl Parser {
                             col: tok.col,
                         },
                         term_loc,
+                        None,
                         None,
                         span,
                     )))
@@ -705,12 +723,13 @@ impl Parser {
                     term: RawTerm::Recovered,
                     term_loc: None,
                     loop_hint: None,
+                    branch_hint: None,
                     term_span: TextLoc::new(line, col),
                 });
             }
             let step_line = self.peek().line;
             match self.parse_block_step(&name, &mut insts) {
-                Ok(Some((term, term_loc, loop_hint, term_span))) => {
+                Ok(Some((term, term_loc, loop_hint, branch_hint, term_span))) => {
                     return Ok(RawBlock {
                         name,
                         line,
@@ -720,6 +739,7 @@ impl Parser {
                         term,
                         term_loc,
                         loop_hint,
+                        branch_hint,
                         term_span,
                     });
                 }
@@ -1652,6 +1672,36 @@ impl Parser {
                     col,
                 })
             }
+            "memcmp" => {
+                let (lhs, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (rhs, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (len, _, _) = self.expect_local()?;
+                Ok(RawInst::Memcmp {
+                    dst,
+                    lhs,
+                    rhs,
+                    len,
+                    line,
+                    col,
+                })
+            }
+            "memeq" => {
+                let (lhs, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (rhs, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let (len, _, _) = self.expect_local()?;
+                Ok(RawInst::Memeq {
+                    dst,
+                    lhs,
+                    rhs,
+                    len,
+                    line,
+                    col,
+                })
+            }
             "stream_find_eq" => {
                 let (stream, _, _) = self.expect_local()?;
                 self.expect(&TokKind::Comma)?;
@@ -1660,6 +1710,23 @@ impl Parser {
                     dst,
                     stream,
                     needle,
+                    line,
+                    col,
+                })
+            }
+            "stream_find_any" => {
+                let (stream, _, _) = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let mut needles = Vec::with_capacity(4);
+                needles.push(self.expect_local()?.0);
+                while self.peek().kind == TokKind::Comma {
+                    self.bump();
+                    needles.push(self.expect_local()?.0);
+                }
+                Ok(RawInst::StreamFindAny {
+                    dst,
+                    stream,
+                    needles,
                     line,
                     col,
                 })

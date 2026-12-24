@@ -15,6 +15,7 @@ pub enum OptLevel {
     O2
     Speed
     Size
+    SizeMin
 }
 
 pub fn OptLevel.clang_flag(level: OptLevel) -> str {
@@ -24,6 +25,7 @@ pub fn OptLevel.clang_flag(level: OptLevel) -> str {
         .O2 => "-O2"
         .Speed => "-O3"
         .Size => "-Os"
+        .SizeMin => "-Oz"
     }
 }
 
@@ -54,6 +56,7 @@ pub struct BuildOptions {
     pub cpu: Option<str> = .None
     pub features: Vec<str> = []
     pub linker: Option<str> = .None
+    pub strip: bool = false
     pub cache_dir: Option<str> = .None
     pub extra_link_args: Vec<str> = []
 }
@@ -124,6 +127,7 @@ pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fail
         module_name: opts.module_name.clone(),
         target_triple: opts.target_triple.clone(),
         debug_info: opts.debug_info,
+        dso_local: opts.output_kind is .Executable,
     })
 }
 
@@ -341,6 +345,7 @@ pub fn build_modules_native(
             module_name: mname.clone(),
             target_triple: opts.target_triple.clone(),
             debug_info: opts.debug_info,
+            dso_local: opts.output_kind is .Executable,
             x86_bf16_dot,
             x86_bf16_dot_vl,
             arm_bf16_dot,
@@ -366,6 +371,7 @@ pub fn build_modules_native(
         sb.push_str(clang_ver); sb.push_byte('|')
         sb.push_str(effective_opt_flag(opts)); sb.push_byte('|')
         sb.push_str(if opts.debug_info { "g1" } else { "g0" }); sb.push_byte('|')
+        sb.push_str(if opts.output_kind is .Executable { "dso1" } else { "dso0" }); sb.push_byte('|')
         sb.push_str(opts.target_triple ?? ""); sb.push_byte('|')
         sb.push_str(opts.cpu ?? ""); sb.push_byte('|')
         for f in opts.features { sb.push_str(f); sb.push_byte(',') }
@@ -488,11 +494,24 @@ pub fn build_modules_native(
             let ld = std.sys.command(clang)
             if opts.output_kind is .SharedLib { ld.args.push("-shared") }
             if opts.target_triple is .Some(tr) { ld.args.push("--target=$tr") }
+            let using_lld = false
+            let using_mold = false
             if opts.linker is .Some(lk) {
                 ld.args.push("-fuse-ld=$lk")
-            } else if !(opts.lto is .None) && std.os.linux() {
-                if std.sys.which("ld.lld", .AllowScripts) is .Some(_) {
+                using_lld = lk == "lld"
+                using_mold = lk == "mold"
+            } else if target_is_elf(opts) {
+                if !(opts.lto is .None) {
+                    if std.sys.which("ld.lld", .AllowScripts) is .Some(_) {
+                        ld.args.push("-fuse-ld=lld")
+                        using_lld = true
+                    }
+                } else if std.sys.which("mold", .AllowScripts) is .Some(_) {
+                    ld.args.push("-fuse-ld=mold")
+                    using_mold = true
+                } else if std.sys.which("ld.lld", .AllowScripts) is .Some(_) {
                     ld.args.push("-fuse-ld=lld")
+                    using_lld = true
                 }
             }
             match opts.lto {
@@ -500,6 +519,15 @@ pub fn build_modules_native(
                     ld.args.push("-flto=thin")
                     ld.args.push(effective_opt_flag(opts))
                     push_cpu_and_feature_flags(mut ld.args, opts, host_is_arm64)
+                    if opts.cache_dir is .Some(cd) {
+                        let tdir = std.path.join(cd, "thinlto")
+                        let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
+                        if target_is_macos(opts) {
+                            ld.args.push("-Wl,-cache_path_lto,$tdir")
+                        } else if target_is_elf(opts) && using_lld {
+                            ld.args.push("-Wl,--thinlto-cache-dir=$tdir")
+                        }
+                    }
                 }
                 .Full => {
                     ld.args.push("-flto=full")
@@ -523,6 +551,16 @@ pub fn build_modules_native(
                     ld.args.push("-Wl,-dead_strip")
                 } else if target_is_elf(opts) {
                     ld.args.push("-Wl,--gc-sections")
+                }
+            }
+            if opts.optimize && target_is_elf(opts) && (using_lld || using_mold) {
+                ld.args.push("-Wl,--icf=safe")
+            }
+            if opts.strip && !opts.debug_info {
+                if target_is_macos(opts) {
+                    ld.args.push("-Wl,-S")
+                } else if target_is_elf(opts) {
+                    ld.args.push("-Wl,-s")
                 }
             }
             for op in obj_paths { ld.args.push(op.clone()) }

@@ -23,6 +23,7 @@ use crate::diagnostics::{Diagnostic, SourceMap};
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static CACHED_ARCHIVER: OnceLock<String> = OnceLock::new();
 static CACHED_HAS_LLD: OnceLock<bool> = OnceLock::new();
+static CACHED_HAS_MOLD: OnceLock<bool> = OnceLock::new();
 static CACHED_NATIVE_CPU_ID: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Artifact type produced by the Bedrock build driver.
@@ -75,7 +76,10 @@ pub struct BuildConfig {
     pub pgo: PgoMode,
     pub output_kind: OutputKind,
     pub linker: LinkerKind,
-    /// Optional directory for content-hashed incremental `.o` caching.
+    /// Strip symbol tables and debug sections from linked executables/shared libraries
+    /// (`-Wl,-s` on ELF, `-Wl,-S` on macOS; ignored when `debug_info` is true).
+    pub strip: bool,
+    /// Optional directory for content-hashed incremental `.o` caching (and ThinLTO cache).
     pub cache_dir: Option<PathBuf>,
     /// Additional flags forwarded to the system linker (e.g. `["-lm", "-lpthread", "-lz"]`).
     pub extra_link_args: Vec<String>,
@@ -93,6 +97,7 @@ impl Default for BuildConfig {
             pgo: PgoMode::None,
             output_kind: OutputKind::Executable,
             linker: LinkerKind::Default,
+            strip: false,
             cache_dir: None,
             extra_link_args: Vec::new(),
         }
@@ -147,6 +152,7 @@ impl BuildConfig {
             debug_info: self.debug_info,
             lto: self.lto,
             pgo: self.pgo.clone(),
+            dso_local: self.output_kind == OutputKind::Executable,
         }
     }
 }
@@ -517,6 +523,16 @@ fn has_lld_on_path() -> bool {
     })
 }
 
+fn has_mold_on_path() -> bool {
+    *CACHED_HAS_MOLD.get_or_init(|| {
+        Command::new("mold")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
 fn validate_linker_flag(linker: &LinkerKind) -> Result<Option<String>, DriverError> {
     match linker {
         LinkerKind::Default => Ok(None),
@@ -765,11 +781,38 @@ fn compile_modules_owned(
             if let Some(ref triple) = cfg.target.triple {
                 cmd.arg(format!("--target={triple}"));
             }
+            let target_is_windows = match cfg.target.triple.as_deref() {
+                Some(t) => t.contains("windows") || t.contains("msvc"),
+                None => cfg!(target_os = "windows"),
+            };
+            let target_is_wasm = cfg
+                .target
+                .triple
+                .as_deref()
+                .is_some_and(|t| t.contains("wasm"));
+            let target_is_elf = !target_is_macos && !target_is_windows && !target_is_wasm;
+
+            let mut using_lld = false;
+            let mut using_mold = false;
             if let Some(ld_flag) = validate_linker_flag(&cfg.linker)? {
+                using_lld = ld_flag == "-fuse-ld=lld";
+                using_mold = ld_flag == "-fuse-ld=mold";
                 cmd.arg(ld_flag);
-            } else if cfg.lto != LtoMode::None && !target_is_macos && has_lld_on_path() {
-                // On Linux, GNU ld requires LLVMgold.so for LTO; auto-select lld when present.
-                cmd.arg("-fuse-ld=lld");
+            } else if target_is_elf {
+                if cfg.lto != LtoMode::None {
+                    // On Linux, GNU ld requires LLVMgold.so for LTO; auto-select lld when present.
+                    if has_lld_on_path() {
+                        cmd.arg("-fuse-ld=lld");
+                        using_lld = true;
+                    }
+                } else if has_mold_on_path() {
+                    // Auto-prefer mold -> lld on ELF for fast dev & release links.
+                    cmd.arg("-fuse-ld=mold");
+                    using_mold = true;
+                } else if has_lld_on_path() {
+                    cmd.arg("-fuse-ld=lld");
+                    using_lld = true;
+                }
             }
             match cfg.lto {
                 LtoMode::None => {}
@@ -790,6 +833,22 @@ fn compile_modules_owned(
                     }
                 }
             }
+            if cfg.lto == LtoMode::Thin {
+                if let Some(ref cache_dir) = cfg.cache_dir {
+                    let thinlto_dir = cache_dir.join("thinlto");
+                    if fs::create_dir_all(&thinlto_dir).is_ok() {
+                        if target_is_macos {
+                            let mut arg = OsString::from("-Wl,-cache_path_lto,");
+                            arg.push(thinlto_dir.as_os_str());
+                            cmd.arg(arg);
+                        } else if target_is_elf && using_lld {
+                            let mut arg = OsString::from("-Wl,--thinlto-cache-dir=");
+                            arg.push(thinlto_dir.as_os_str());
+                            cmd.arg(arg);
+                        }
+                    }
+                }
+            }
             match &cfg.pgo {
                 PgoMode::Generate(None) => {
                     cmd.arg("-fprofile-generate");
@@ -801,21 +860,25 @@ fn compile_modules_owned(
                 }
                 PgoMode::None | PgoMode::Use(_) => {}
             }
-            let target_is_windows = match cfg.target.triple.as_deref() {
-                Some(t) => t.contains("windows") || t.contains("msvc"),
-                None => cfg!(target_os = "windows"),
-            };
-            let target_is_wasm = cfg
-                .target
-                .triple
-                .as_deref()
-                .is_some_and(|t| t.contains("wasm"));
             if cfg.output_kind == OutputKind::Executable && cfg.effective_opt_level().is_optimized()
             {
                 if target_is_macos {
                     cmd.arg("-Wl,-dead_strip");
-                } else if !target_is_windows && !target_is_wasm {
+                } else if target_is_elf {
                     cmd.arg("-Wl,--gc-sections");
+                }
+            }
+            if cfg.effective_opt_level().is_optimized()
+                && target_is_elf
+                && (using_lld || using_mold)
+            {
+                cmd.arg("-Wl,--icf=safe");
+            }
+            if cfg.strip && !cfg.debug_info {
+                if target_is_macos {
+                    cmd.arg("-Wl,-S");
+                } else if target_is_elf {
+                    cmd.arg("-Wl,-s");
                 }
             }
             for p in &obj_paths {
@@ -1066,6 +1129,7 @@ fn compute_cache_key(
     hasher.update(b"\0");
     hasher.update(opts.opt_level.cache_tag());
     hasher.update(if opts.debug_info { b"g1\0" } else { b"g0\0" });
+    hasher.update(if opts.dso_local { b"dso1\0" } else { b"dso0\0" });
     hasher.update(match opts.lto {
         LtoMode::None => b"ltonone\0",
         LtoMode::Thin => b"ltothin\0",

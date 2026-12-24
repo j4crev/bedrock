@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use crate::ir::{
-    BlockId, Callee, DataDecl, DataId, DataInit, DataLinkage, DataRelocTarget, DebugField,
-    DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, ExternFn, ExternId, FastMathFlags,
-    FnAttrs, FnLinkage, FuncId, InlineHint, LoopHint, MemAttrs, MemOrder, MemoryEffect, Module,
-    ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem, TbaaTypeDecl, TbaaTypeId, Type,
-    UnrollHint,
+    BlockId, BranchHint, Callee, DataDecl, DataId, DataInit, DataLinkage, DataRelocTarget,
+    DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, ExternFn, ExternId,
+    FastMathFlags, FnAttrs, FnLinkage, FuncId, InlineHint, LoopHint, MemAttrs, MemOrder,
+    MemoryEffect, Module, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem,
+    TbaaTypeDecl, TbaaTypeId, Type, UnrollHint,
 };
 
 use self::lexer::{lex_recovering, suggest_closest, TokKind, Token, DISCARD_DST, KNOWN_TYPES};
@@ -859,102 +859,138 @@ impl Parser {
         Ok(attrs)
     }
 
-    fn parse_opt_loop_hint(&mut self) -> Result<Option<LoopHint>, ParseError> {
-        if self.peek().kind != TokKind::LBracket {
-            return Ok(None);
-        }
-        self.bump();
-        let (kw, l, c) = self.expect_ident()?;
-        if kw != "loop" {
-            return Err(ParseError::new(
-                l,
-                c,
-                format!("expected `loop(...)` attribute on branch, got `{kw}`"),
-            )
-            .with_hint(
-                "syntax: `[loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]`",
-            ));
-        }
-        self.expect(&TokKind::LParen)?;
-        let mut hint = LoopHint::new();
-        if self.peek().kind != TokKind::RParen {
-            loop {
-                let (key, kl, kc) = self.expect_ident()?;
-                match key.as_str() {
-                    "vectorize" => {
-                        if self.peek().kind == TokKind::Eq {
-                            self.bump();
-                            let (val, vl, vc) = self.expect_ident()?;
-                            match val.as_str() {
-                                "true" => hint.vectorize = Some(true),
-                                "false" => hint.vectorize = Some(false),
-                                other => {
-                                    return Err(ParseError::new(
-                                        vl,
-                                        vc,
-                                        format!("expected `true` or `false` for `vectorize`, got `{other}`"),
-                                    ));
+    fn parse_opt_branch_attrs(
+        &mut self,
+        allow_branch_hint: bool,
+    ) -> Result<(Option<LoopHint>, Option<BranchHint>), ParseError> {
+        let mut loop_hint: Option<LoopHint> = None;
+        let mut branch_hint: Option<BranchHint> = None;
+        while self.peek().kind == TokKind::LBracket {
+            self.bump();
+            if self.peek().kind != TokKind::RBracket {
+                loop {
+                    let (kw, l, c) = self.expect_ident()?;
+                    match kw.as_str() {
+                        "likely" => {
+                            if !allow_branch_hint {
+                                return Err(ParseError::new(
+                                    l,
+                                    c,
+                                    "`[likely]` is only valid on `br_if` terminators",
+                                ));
+                            }
+                            branch_hint = Some(BranchHint::Likely);
+                        }
+                        "unlikely" => {
+                            if !allow_branch_hint {
+                                return Err(ParseError::new(
+                                    l,
+                                    c,
+                                    "`[unlikely]` is only valid on `br_if` terminators",
+                                ));
+                            }
+                            branch_hint = Some(BranchHint::Unlikely);
+                        }
+                        "loop" => {
+                            self.expect(&TokKind::LParen)?;
+                            let mut hint = loop_hint.unwrap_or_default();
+                            if self.peek().kind != TokKind::RParen {
+                                loop {
+                                    let (key, kl, kc) = self.expect_ident()?;
+                                    match key.as_str() {
+                                        "vectorize" => {
+                                            if self.peek().kind == TokKind::Eq {
+                                                self.bump();
+                                                let (val, vl, vc) = self.expect_ident()?;
+                                                match val.as_str() {
+                                                    "true" => hint.vectorize = Some(true),
+                                                    "false" => hint.vectorize = Some(false),
+                                                    other => {
+                                                        return Err(ParseError::new(
+                                                            vl,
+                                                            vc,
+                                                            format!("expected `true` or `false` for `vectorize`, got `{other}`"),
+                                                        ));
+                                                    }
+                                                }
+                                            } else {
+                                                hint.vectorize = Some(true);
+                                            }
+                                        }
+                                        "vectorize_width" => {
+                                            self.expect(&TokKind::Eq)?;
+                                            let w = self.expect_u32("loop vectorize_width")?;
+                                            hint.vectorize_width = Some(w);
+                                        }
+                                        "interleave" => {
+                                            self.expect(&TokKind::Eq)?;
+                                            let ic = self.expect_u32("loop interleave count")?;
+                                            hint.interleave_count = Some(ic);
+                                        }
+                                        "unroll" => {
+                                            self.expect(&TokKind::Eq)?;
+                                            match &self.peek().kind {
+                                                TokKind::Ident(s) if s == "disable" => {
+                                                    self.bump();
+                                                    hint.unroll = Some(UnrollHint::Disable);
+                                                }
+                                                TokKind::Ident(s) if s == "full" => {
+                                                    self.bump();
+                                                    hint.unroll = Some(UnrollHint::Full);
+                                                }
+                                                _ => {
+                                                    let n = self.expect_u32("loop unroll count")?;
+                                                    hint.unroll = Some(UnrollHint::Count(n));
+                                                }
+                                            }
+                                        }
+                                        "parallel" => {
+                                            hint.parallel = true;
+                                        }
+                                        other => {
+                                            return Err(ParseError::new(
+                                                kl,
+                                                kc,
+                                                format!("unknown loop hint `{other}`"),
+                                            )
+                                            .with_hint(
+                                                "valid loop hints are `vectorize[=true|false]`, `vectorize_width=N`, `interleave=N`, `unroll=disable|full|N`, and `parallel`",
+                                            ));
+                                        }
+                                    }
+                                    if self.peek().kind == TokKind::Comma {
+                                        self.bump();
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
-                        } else {
-                            hint.vectorize = Some(true);
-                        }
-                    }
-                    "vectorize_width" => {
-                        self.expect(&TokKind::Eq)?;
-                        let w = self.expect_u32("loop vectorize_width")?;
-                        hint.vectorize_width = Some(w);
-                    }
-                    "interleave" => {
-                        self.expect(&TokKind::Eq)?;
-                        let ic = self.expect_u32("loop interleave count")?;
-                        hint.interleave_count = Some(ic);
-                    }
-                    "unroll" => {
-                        self.expect(&TokKind::Eq)?;
-                        match &self.peek().kind {
-                            TokKind::Ident(s) if s == "disable" => {
-                                self.bump();
-                                hint.unroll = Some(UnrollHint::Disable);
-                            }
-                            TokKind::Ident(s) if s == "full" => {
-                                self.bump();
-                                hint.unroll = Some(UnrollHint::Full);
-                            }
-                            _ => {
-                                let n = self.expect_u32("loop unroll count")?;
-                                hint.unroll = Some(UnrollHint::Count(n));
+                            self.expect(&TokKind::RParen)?;
+                            if !hint.is_empty() {
+                                loop_hint = Some(hint);
                             }
                         }
+                        other => {
+                            return Err(ParseError::new(
+                                l,
+                                c,
+                                format!("expected `loop(...)`, `likely`, or `unlikely` attribute on branch, got `{other}`"),
+                            )
+                            .with_hint(
+                                "syntax: `[likely]`, `[unlikely]`, or `[loop(vectorize, vectorize_width=4, interleave=2, unroll=4, parallel)]`",
+                            ));
+                        }
                     }
-                    "parallel" => {
-                        hint.parallel = true;
+                    if self.peek().kind == TokKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
                     }
-                    other => {
-                        return Err(ParseError::new(
-                            kl,
-                            kc,
-                            format!("unknown loop hint `{other}`"),
-                        )
-                        .with_hint(
-                            "valid loop hints are `vectorize[=true|false]`, `vectorize_width=N`, `interleave=N`, `unroll=disable|full|N`, and `parallel`",
-                        ));
-                    }
-                }
-                if self.peek().kind == TokKind::Comma {
-                    self.bump();
-                } else {
-                    break;
                 }
             }
+            self.expect(&TokKind::RBracket)?;
         }
-        self.expect(&TokKind::RParen)?;
-        self.expect(&TokKind::RBracket)?;
-        if hint.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(hint))
-        }
+        Ok((loop_hint, branch_hint))
     }
 
     fn parse_mem_attrs(&mut self) -> Result<MemAttrs, ParseError> {
@@ -1065,16 +1101,19 @@ impl Parser {
         let is_byval = matches!(&self.peek().kind, TokKind::Ident(s) if s == "byval");
         let is_sret = matches!(&self.peek().kind, TokKind::Ident(s) if s == "sret");
         let is_noalias = matches!(&self.peek().kind, TokKind::Ident(s) if s == "noalias");
+        let is_nocapture = matches!(&self.peek().kind, TokKind::Ident(s) if s == "nocapture");
         let is_noundef = matches!(&self.peek().kind, TokKind::Ident(s) if s == "noundef");
-        if !is_byval && !is_sret && !is_noalias && !is_noundef {
+        if !is_byval && !is_sret && !is_noalias && !is_nocapture && !is_noundef {
             return Ok(None);
         }
         self.bump();
         if is_noundef {
             return Ok(Some(ParamAttr::NoUndef));
         }
-        if is_noalias {
+        if is_noalias || is_nocapture {
             let mut readonly = false;
+            let mut writeonly = false;
+            let mut nocapture = is_nocapture;
             let mut nonnull = false;
             let mut dereferenceable = 0u32;
             if self.peek().kind == TokKind::LParen {
@@ -1084,19 +1123,21 @@ impl Parser {
                         let (k, l, c) = self.expect_ident()?;
                         match k.as_str() {
                             "readonly" => readonly = true,
+                            "writeonly" => writeonly = true,
+                            "nocapture" if is_noalias => nocapture = true,
                             "nonnull" => nonnull = true,
                             "deref" => {
                                 self.expect(&TokKind::Eq)?;
-                                dereferenceable = self.expect_u32("noalias deref size")?;
+                                dereferenceable = self.expect_u32("pointer deref size")?;
                             }
                             other => {
                                 return Err(ParseError::new(
                                     l,
                                     c,
-                                    format!("unknown noalias modifier `{other}`"),
+                                    format!("unknown pointer attribute modifier `{other}`"),
                                 )
                                 .with_hint(
-                                    "valid modifiers are `readonly`, `nonnull`, and `deref=N`",
+                                    "valid modifiers are `readonly`, `writeonly`, `nocapture`, `nonnull`, and `deref=N`",
                                 ));
                             }
                         }
@@ -1109,8 +1150,18 @@ impl Parser {
                 }
                 self.expect(&TokKind::RParen)?;
             }
-            return Ok(Some(ParamAttr::NoAlias {
+            if is_noalias {
+                return Ok(Some(ParamAttr::NoAlias {
+                    readonly,
+                    writeonly,
+                    nocapture,
+                    nonnull,
+                    dereferenceable,
+                }));
+            }
+            return Ok(Some(ParamAttr::NoCapture {
                 readonly,
+                writeonly,
                 nonnull,
                 dereferenceable,
             }));
@@ -1130,6 +1181,7 @@ impl Parser {
     fn parse_data_decl(&mut self, linkage: DataLinkage) -> Result<ParsedDataRaw, ParseError> {
         let mut writable = false;
         let mut thread_local = false;
+        let mut unnamed_addr = false;
         loop {
             match &self.peek().kind {
                 TokKind::Ident(s) if s == "mut" && !writable => {
@@ -1139,6 +1191,10 @@ impl Parser {
                 TokKind::Ident(s) if s == "tls" && !thread_local => {
                     self.bump();
                     thread_local = true;
+                }
+                TokKind::Ident(s) if s == "unnamed_addr" && !unnamed_addr => {
+                    self.bump();
+                    unnamed_addr = true;
                 }
                 _ => break,
             }
@@ -1166,6 +1222,7 @@ impl Parser {
                 linkage,
                 writable,
                 thread_local,
+                unnamed_addr,
                 align: 1,
                 items: Vec::new(),
                 loc: TextLoc::with_len(nl, nc, name.chars().count() + 1),
@@ -1187,6 +1244,7 @@ impl Parser {
             linkage,
             writable,
             thread_local,
+            unnamed_addr,
             align,
             items,
             loc,
@@ -1933,6 +1991,7 @@ impl Parser {
                 linkage: rd.linkage,
                 writable: rd.writable,
                 thread_local: rd.thread_local,
+                unnamed_addr: rd.unnamed_addr,
                 align: rd.align,
                 items,
             });

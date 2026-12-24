@@ -222,6 +222,9 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
         if p.eat_ident("br") {
             let target = p.parse_branch_target()?
             let lh = p.parse_opt_loop_hint()?
+            if !(lh.branch_hint is .None) {
+                fail IrError { code: "E_PARSE", message: "`[likely]`/`[unlikely]` is only valid on `br_if` terminators", span: .Some(isp) }
+            }
             let tloc = p.parse_opt_loc()?
             return RawBlock { name, params, insts, inst_locs, term: .Br { target, loop_hint: lh }, term_loc: tloc, span: sp }
         }
@@ -677,9 +680,26 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
                 let s = p.expect_local()?; p.expect_comma()?; let n = p.expect_local()?
                 insts.push(.StreamCountEq { dst, stream: s, needle: n, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
             }
+            if op == "memcmp" {
+                let lhs = p.expect_local()?; p.expect_comma()?; let rhs = p.expect_local()?; p.expect_comma()?; let len = p.expect_local()?
+                insts.push(.Memcmp { dst, lhs, rhs, len, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "memeq" {
+                let lhs = p.expect_local()?; p.expect_comma()?; let rhs = p.expect_local()?; p.expect_comma()?; let len = p.expect_local()?
+                insts.push(.Memeq { dst, lhs, rhs, len, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
             if op == "stream_find_eq" {
                 let s = p.expect_local()?; p.expect_comma()?; let n = p.expect_local()?
                 insts.push(.StreamFindEq { dst, stream: s, needle: n, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_find_any" {
+                let s = p.expect_local()?; p.expect_comma()?
+                let needles: Vec<str> = [p.expect_local()?]
+                while p.tokens[p.pos].kind is .Comma {
+                    p.pos += 1
+                    needles.push(p.expect_local()?)
+                }
+                insts.push(.StreamFindAny { dst, stream: s, needles: move needles, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
             }
             if op == "region_enter" {
                 let al: Option<str> = .None
@@ -741,12 +761,19 @@ priv fn Parser.parse_data_item(mut p: Parser) -> RawDataInit fails { IrError } {
 
 priv fn Parser.parse_data_decl(mut p: Parser, linkage: DataLinkage) -> RawDataDecl fails { IrError } {
     let sp = p.peek_span()
-    let tls = p.eat_ident("tls")
-    let writable = p.eat_ident("mut")
+    let tls = false
+    let writable = false
+    let unnamed_addr = false
+    while true {
+        if !tls && p.eat_ident("tls") { tls = true }
+        else if !writable && p.eat_ident("mut") { writable = true }
+        else if !unnamed_addr && p.eat_ident("unnamed_addr") { unnamed_addr = true }
+        else { break }
+    }
     let name = p.expect_global()?
     if linkage is .Extern {
         let symbol = if p.tokens[p.pos].kind is .Eq { p.pos += 1; p.expect_str()? } else { default_linker_symbol(name) }
-        return RawDataDecl { name, symbol, linkage, thread_local: tls, writable, align: 1, items: [], span: sp }
+        return RawDataDecl { name, symbol, linkage, thread_local: tls, writable, unnamed_addr, align: 1, items: [], span: sp }
     }
     let align: u32 = 1
     if p.eat_ident("align") { align = p.parse_u64_lit()?.to_u32() }
@@ -762,7 +789,7 @@ priv fn Parser.parse_data_decl(mut p: Parser, linkage: DataLinkage) -> RawDataDe
     } else {
         items.push(p.parse_data_item()?)
     }
-    RawDataDecl { name, symbol: default_linker_symbol(name), linkage, thread_local: tls, writable, align, items: move items, span: sp }
+    RawDataDecl { name, symbol: default_linker_symbol(name), linkage, thread_local: tls, writable, unnamed_addr, align, items: move items, span: sp }
 }
 
 priv fn Parser.parse_extern_fn(mut p: Parser) -> ExternDecl fails { IrError } {
@@ -1085,6 +1112,7 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
             linkage: rd.linkage,
             thread_local: rd.thread_local,
             writable: rd.writable,
+            unnamed_addr: rd.unnamed_addr,
             align: rd.align,
             items: move items,
         })
@@ -1347,6 +1375,20 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     .Memset { dst, val, len, span } => {
                         insts.push(.Memset { dst: resolve_val(val_map, dst, span)?, val: resolve_val(val_map, val, span)?, len: resolve_val(val_map, len, span)? })
                     }
+                    .Memcmp { dst, lhs, rhs, len, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?
+                        let rv = resolve_val(val_map, rhs, span)?
+                        let nv = resolve_val(val_map, len, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .I32, span)?
+                        insts.push(.Memcmp { dst: d, lhs: lv, rhs: rv, len: nv })
+                    }
+                    .Memeq { dst, lhs, rhs, len, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?
+                        let rv = resolve_val(val_map, rhs, span)?
+                        let nv = resolve_val(val_map, len, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Bool, span)?
+                        insts.push(.Memeq { dst: d, lhs: lv, rhs: rv, len: nv })
+                    }
                     .AtomicLoad { dst, ty, addr, order, span } => {
                         let av = resolve_val(val_map, addr, span)?
                         let d = define_val(mut val_map, mut value_types, dst, ty, span)?
@@ -1466,6 +1508,13 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                         let sv = resolve_val(val_map, stream, span)?; let nv = resolve_val(val_map, needle, span)?
                         let d = define_val(mut val_map, mut value_types, dst, .U64, span)?
                         insts.push(.StreamFindEq { dst: d, stream: sv, needle: nv })
+                    }
+                    .StreamFindAny { dst, stream, needles, span } => {
+                        let sv = resolve_val(val_map, stream, span)?
+                        let nvs: Vec<ValueId> = []
+                        for n in needles { nvs.push(resolve_val(val_map, n, span)?) }
+                        let d = define_val(mut val_map, mut value_types, dst, .U64, span)?
+                        insts.push(.StreamFindAny { dst: d, stream: sv, needles: move nvs })
                     }
                     .RegionEnter { dst, allocator, deallocator, span } => {
                         let al: Option<ValueId> = if allocator is .Some(a) { .Some(resolve_val(val_map, a, span)?) } else { .None }

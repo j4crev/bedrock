@@ -73,12 +73,46 @@ priv fn push_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
             out.push_u64(align.to_u64())
             out.push_byte(')')
         }
-        .NoAlias { readonly, nonnull, deref } => {
+        .NoAlias { readonly, writeonly, nocapture, nonnull, deref } => {
             out.push_str(" noalias")
-            if readonly || nonnull || (deref is .Some(_)) {
+            if readonly || writeonly || nocapture || nonnull || (deref is .Some(_)) {
                 out.push_byte('(')
                 let first = true
                 if readonly { out.push_str("readonly"); first = false }
+                if writeonly {
+                    if !first { out.push_str(", ") }
+                    out.push_str("writeonly")
+                    first = false
+                }
+                if nocapture {
+                    if !first { out.push_str(", ") }
+                    out.push_str("nocapture")
+                    first = false
+                }
+                if nonnull {
+                    if !first { out.push_str(", ") }
+                    out.push_str("nonnull")
+                    first = false
+                }
+                if deref is .Some(d) {
+                    if !first { out.push_str(", ") }
+                    out.push_str("deref=")
+                    out.push_u64(d.to_u64())
+                }
+                out.push_byte(')')
+            }
+        }
+        .NoCapture { readonly, writeonly, nonnull, deref } => {
+            out.push_str(" nocapture")
+            if readonly || writeonly || nonnull || (deref is .Some(_)) {
+                out.push_byte('(')
+                let first = true
+                if readonly { out.push_str("readonly"); first = false }
+                if writeonly {
+                    if !first { out.push_str(", ") }
+                    out.push_str("writeonly")
+                    first = false
+                }
                 if nonnull {
                     if !first { out.push_str(", ") }
                     out.push_str("nonnull")
@@ -170,6 +204,11 @@ priv fn push_mem_attrs(mut out: std.bytes.Bytes, m: Module, attrs: MemAttrs) {
 }
 
 priv fn push_loop_hint(mut out: std.bytes.Bytes, h: LoopHint) {
+    match h.branch_hint {
+        .Likely => out.push_str(" [likely]")
+        .Unlikely => out.push_str(" [unlikely]")
+        .None => {}
+    }
     if h.is_empty() { return }
     out.push_str(" [loop(")
     let first = true
@@ -277,6 +316,7 @@ pub fn format_module(m: Module) -> str {
         out.push_str("data ")
         if d.thread_local { out.push_str("tls ") }
         if d.writable { out.push_str("mut ") }
+        if d.unnamed_addr { out.push_str("unnamed_addr ") }
         out.push_byte('@')
         out.push_str(d.name)
         if d.linkage is .Extern {
@@ -626,6 +666,12 @@ pub fn format_module(m: Module) -> str {
                     .Memset { dst, val, len } => {
                         out.push_str("memset "); push_val(mut out, dst); out.push_str(", "); push_val(mut out, val); out.push_str(", "); push_val(mut out, len)
                     }
+                    .Memcmp { dst, lhs, rhs, len } => {
+                        push_val(mut out, dst); out.push_str(" = memcmp "); push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs); out.push_str(", "); push_val(mut out, len)
+                    }
+                    .Memeq { dst, lhs, rhs, len } => {
+                        push_val(mut out, dst); out.push_str(" = memeq "); push_val(mut out, lhs); out.push_str(", "); push_val(mut out, rhs); out.push_str(", "); push_val(mut out, len)
+                    }
                     .AtomicLoad { dst, ty, addr, order } => {
                         push_val(mut out, dst); out.push_str(" = atomic_load "); push_type(mut out, m, ty)
                         out.push_byte(' '); push_val(mut out, addr); out.push_str(", "); out.push_str(order.name())
@@ -796,6 +842,10 @@ pub fn format_module(m: Module) -> str {
                     }
                     .StreamFindEq { dst, stream, needle } => {
                         push_val(mut out, dst); out.push_str(" = stream_find_eq "); push_val(mut out, stream); out.push_str(", "); push_val(mut out, needle)
+                    }
+                    .StreamFindAny { dst, stream, needles } => {
+                        push_val(mut out, dst); out.push_str(" = stream_find_any "); push_val(mut out, stream)
+                        for n in needles { out.push_str(", "); push_val(mut out, n) }
                     }
                     .RegionEnter { dst, allocator, deallocator } => {
                         push_val(mut out, dst); out.push_str(" = region_enter")

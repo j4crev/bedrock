@@ -500,6 +500,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 );
                                 let old_term_loc = func.blocks[cur_bi].term_loc.take();
                                 let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
+                                let old_branch_hint = func.blocks[cur_bi].branch_hint.take();
                                 func.blocks[cur_bi].set_insts_with_locs(
                                     std::mem::take(&mut new_insts),
                                     std::mem::take(&mut new_locs),
@@ -557,6 +558,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     }),
                                     term_loc: loc.clone(),
                                     loop_hint: None,
+                                    branch_hint: None,
                                 });
 
                                 let p_custom = func.alloc_value(Type::Ptr, None);
@@ -578,6 +580,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     }),
                                     term_loc: loc.clone(),
                                     loop_hint: None,
+                                    branch_hint: None,
                                 });
 
                                 func.blocks.push(Block {
@@ -588,6 +591,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                     term: old_term,
                                     term_loc: old_term_loc,
                                     loop_hint: old_loop_hint,
+                                    branch_hint: old_branch_hint,
                                 });
                                 cur_bi = merge_id.0 as usize;
                             }
@@ -711,6 +715,7 @@ pub fn lower_soa_module(module: &mut Module) {
                             );
                             let old_term_loc = func.blocks[cur_bi].term_loc.take();
                             let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
+                            let old_branch_hint = func.blocks[cur_bi].branch_hint.take();
                             func.blocks[cur_bi].set_insts_with_locs(
                                 std::mem::take(&mut new_insts),
                                 std::mem::take(&mut new_locs),
@@ -767,6 +772,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 }),
                                 term_loc: loc.clone(),
                                 loop_hint: None,
+                                branch_hint: None,
                             });
 
                             func.blocks.push(Block {
@@ -787,6 +793,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 }),
                                 term_loc: loc.clone(),
                                 loop_hint: None,
+                                branch_hint: None,
                             });
 
                             func.blocks.push(Block {
@@ -797,6 +804,7 @@ pub fn lower_soa_module(module: &mut Module) {
                                 term: old_term,
                                 term_loc: old_term_loc,
                                 loop_hint: old_loop_hint,
+                                branch_hint: old_branch_hint,
                             });
                             cur_bi = cont_id.0 as usize;
                             continue;

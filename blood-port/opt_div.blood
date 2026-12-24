@@ -70,7 +70,7 @@ priv fn is_div_forbidden_inst(inst: Inst) -> bool {
         | .SoaAlloc { .. } | .SoaFree { .. } | .SoaLoad { .. } | .SoaStore { .. }
         | .StreamSlice { .. } | .StreamSoa { .. } | .StreamRange { .. }
         | .StreamMap { .. } | .StreamFilter { .. } | .StreamReduce { .. }
-        | .StreamCountEq { .. } | .StreamFindEq { .. } => true
+        | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. } => true
         _ => false
     }
 }

@@ -47,6 +47,9 @@ enum Sink {
     FindEq {
         needle: ValueId,
     },
+    FindAny {
+        needles: Vec<ValueId>,
+    },
 }
 
 /// Fuses all declarative `stream_*` pipelines into single zero-allocation loops:
@@ -68,7 +71,8 @@ pub fn lower_pipelines_module(module: &mut Module) {
                     | Inst::StreamSoa { .. }
                     | Inst::StreamRange { .. }
                     | Inst::StreamCountEq { .. }
-                    | Inst::StreamFindEq { .. } => {
+                    | Inst::StreamFindEq { .. }
+                    | Inst::StreamFindAny { .. } => {
                         has_streams = true;
                     }
                     Inst::StreamMap { func, .. } | Inst::StreamReduce { func, .. } => {
@@ -195,7 +199,7 @@ fn lower_pipelines_in_func(
                 );
                 continue;
             }
-            // Fast path 2: raw `stream_slice` of integer/ptr scalars + `stream_find_eq`
+            // Fast path 2: raw `stream_slice` of integer/ptr scalars + `stream_find_eq` / `stream_find_any`
             // -> pure-IR widened OR-skip SIMD + `ctz` + scalar tail!
             if let (
                 Source::Slice {
@@ -217,7 +221,36 @@ fn lower_pipelines_in_func(
                         dst,
                         *base,
                         *len,
-                        *needle,
+                        &[*needle],
+                        spec,
+                        *alias_region,
+                        *align,
+                        tag,
+                    );
+                    continue;
+                }
+            }
+            if let (
+                Source::Slice {
+                    elem,
+                    base,
+                    len,
+                    alias_region,
+                    align,
+                },
+                Sink::FindAny { needles },
+            ) = (&source, &sink)
+            {
+                if let Some(spec) = FindSimdSpec::for_elem(*elem) {
+                    lower_auto_simd_find_typed(
+                        func,
+                        &mut used_block_names,
+                        bi,
+                        ii,
+                        dst,
+                        *base,
+                        *len,
+                        needles,
                         spec,
                         *alias_region,
                         *align,
@@ -303,6 +336,21 @@ fn find_next_sink(
                     stream,
                     needle,
                 } => return Some((bi, ii, *dst, *stream, Sink::FindEq { needle: *needle })),
+                Inst::StreamFindAny {
+                    dst,
+                    stream,
+                    needles,
+                } => {
+                    return Some((
+                        bi,
+                        ii,
+                        *dst,
+                        *stream,
+                        Sink::FindAny {
+                            needles: needles.clone(),
+                        },
+                    ))
+                }
                 _ => {}
             }
         }
@@ -410,6 +458,7 @@ fn split_block_at_sink(
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
     let old_loop_hint = func.blocks[bi].loop_hint.take();
+    let old_branch_hint = func.blocks[bi].branch_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let cont_name = fresh_block_name(used_block_names, format!("pipe{tag}_cont"));
@@ -421,6 +470,7 @@ fn split_block_at_sink(
         term: old_term,
         term_loc: old_term_loc,
         loop_hint: old_loop_hint,
+        branch_hint: old_branch_hint,
     });
     (cont_id, sink_loc)
 }
@@ -1208,9 +1258,78 @@ fn emit_ctz_as_u64(
     }
 }
 
-/// Pure-IR auto-SIMD `stream_find_eq` for all integer & pointer element types:
-/// unrolled wide OR-skip (`2×v64u8` / `4×v8u16` / `2×v16i32` / `4×v2i64`) + single wide +
-/// optional narrow (`v16u8` / `v4i32`) + `ctz` + scalar tail.
+fn emit_vec_eq_any(
+    func: &mut Function,
+    out: &mut Vec<Inst>,
+    vec_val: ValueId,
+    vneedles: &[ValueId],
+    vec_ty: Type,
+) -> ValueId {
+    let mut acc = func.alloc_value(vec_ty, None);
+    out.push(Inst::Icmp {
+        dst: acc,
+        op: IcmpOp::Eq,
+        lhs: vec_val,
+        rhs: vneedles[0],
+    });
+    for &vn in &vneedles[1..] {
+        let eq = func.alloc_value(vec_ty, None);
+        let merged = func.alloc_value(vec_ty, None);
+        out.push(Inst::Icmp {
+            dst: eq,
+            op: IcmpOp::Eq,
+            lhs: vec_val,
+            rhs: vn,
+        });
+        out.push(Inst::IntBin {
+            dst: merged,
+            op: IntBinOp::Or,
+            lhs: acc,
+            rhs: eq,
+            flags: IntFlags::NONE,
+        });
+        acc = merged;
+    }
+    acc
+}
+
+fn emit_scalar_eq_any(
+    func: &mut Function,
+    out: &mut Vec<Inst>,
+    elem: ValueId,
+    needles: &[ValueId],
+) -> ValueId {
+    let mut acc = func.alloc_value(Type::Bool, None);
+    out.push(Inst::Icmp {
+        dst: acc,
+        op: IcmpOp::Eq,
+        lhs: elem,
+        rhs: needles[0],
+    });
+    for &n in &needles[1..] {
+        let eq = func.alloc_value(Type::Bool, None);
+        let merged = func.alloc_value(Type::Bool, None);
+        out.push(Inst::Icmp {
+            dst: eq,
+            op: IcmpOp::Eq,
+            lhs: elem,
+            rhs: n,
+        });
+        out.push(Inst::IntBin {
+            dst: merged,
+            op: IntBinOp::Or,
+            lhs: acc,
+            rhs: eq,
+            flags: IntFlags::NONE,
+        });
+        acc = merged;
+    }
+    acc
+}
+
+/// Pure-IR auto-SIMD `stream_find_eq` / `stream_find_any` (1..=4 needles) for all integer & pointer
+/// element types: unrolled wide OR-skip (`4×v64u8` / `4×v8u16` / `2×v16i32` / `4×v2i64`) + single
+/// wide + optional narrow (`v16u8` / `v4i32`) + `ctz` + scalar tail.
 #[allow(clippy::too_many_arguments)]
 fn lower_auto_simd_find_typed(
     func: &mut Function,
@@ -1220,7 +1339,7 @@ fn lower_auto_simd_find_typed(
     dst: ValueId,
     base: ValueId,
     len: ValueId,
-    needle: ValueId,
+    needles: &[ValueId],
     spec: FindSimdSpec,
     alias_region: Option<u32>,
     base_align: Option<u32>,
@@ -1285,38 +1404,43 @@ fn lower_auto_simd_find_typed(
         None
     };
 
-    let lane_needle = if spec.elem_ty == spec.lane_ty {
-        needle
-    } else if spec.elem_ty == Type::Ptr {
-        let v = func.alloc_value(Type::I64, None);
-        pre_insts.push(Inst::PtrToInt {
-            dst: v,
-            ty: Type::I64,
-            val: needle,
-        });
-        v
-    } else {
-        let v = func.alloc_value(spec.lane_ty, None);
-        pre_insts.push(Inst::Bitcast {
-            dst: v,
-            ty: spec.lane_ty,
-            val: needle,
-        });
-        v
-    };
+    let mut lane_needles = Vec::with_capacity(needles.len());
+    let mut vneedles_wide = Vec::with_capacity(needles.len());
+    for &needle in needles {
+        let lane_needle = if spec.elem_ty == spec.lane_ty {
+            needle
+        } else if spec.elem_ty == Type::Ptr {
+            let v = func.alloc_value(Type::I64, None);
+            pre_insts.push(Inst::PtrToInt {
+                dst: v,
+                ty: Type::I64,
+                val: needle,
+            });
+            v
+        } else {
+            let v = func.alloc_value(spec.lane_ty, None);
+            pre_insts.push(Inst::Bitcast {
+                dst: v,
+                ty: spec.lane_ty,
+                val: needle,
+            });
+            v
+        };
+        lane_needles.push(lane_needle);
 
-    let vneedle_wide = func.alloc_value(spec.wide_vec, None);
-    pre_insts.push(Inst::VSplat {
-        dst: vneedle_wide,
-        ty: spec.wide_vec,
-        val: lane_needle,
-    });
+        let vw = func.alloc_value(spec.wide_vec, None);
+        pre_insts.push(Inst::VSplat {
+            dst: vw,
+            ty: spec.wide_vec,
+            val: lane_needle,
+        });
+        vneedles_wide.push(vw);
+    }
 
     let narrow_setup = spec.narrow_vec.map(|nvec| {
         let nmask_ty = nvec.bitmask_type().unwrap();
         let c_nlanes = func.alloc_value(Type::U64, None);
         let c_nzero = func.alloc_value(nmask_ty, None);
-        let vn = func.alloc_value(nvec, None);
         pre_insts.push(Inst::IConst {
             dst: c_nlanes,
             ty: Type::U64,
@@ -1327,12 +1451,17 @@ fn lower_auto_simd_find_typed(
             ty: nmask_ty,
             value: 0,
         });
-        pre_insts.push(Inst::VSplat {
-            dst: vn,
-            ty: nvec,
-            val: lane_needle,
-        });
-        (nvec, nmask_ty, c_nlanes, c_nzero, vn)
+        let mut vneedles_narrow = Vec::with_capacity(lane_needles.len());
+        for &ln in &lane_needles {
+            let vn = func.alloc_value(nvec, None);
+            pre_insts.push(Inst::VSplat {
+                dst: vn,
+                ty: nvec,
+                val: ln,
+            });
+            vneedles_narrow.push(vn);
+        }
+        (nvec, nmask_ty, c_nlanes, c_nzero, vneedles_narrow)
     });
 
     // Reserve BlockIds in exact emission order.
@@ -1463,19 +1592,13 @@ fn lower_auto_simd_find_typed(
     let mut eqs = Vec::with_capacity(spec.unroll);
     for &p in &ptrs {
         let c = func.alloc_value(spec.wide_vec, None);
-        let eq = func.alloc_value(spec.wide_vec, None);
         u_insts.push(Inst::Load {
             dst: c,
             ty: spec.wide_vec,
             addr: p,
             attrs: wide_load_attrs,
         });
-        u_insts.push(Inst::Icmp {
-            dst: eq,
-            op: IcmpOp::Eq,
-            lhs: c,
-            rhs: vneedle_wide,
-        });
+        let eq = emit_vec_eq_any(func, &mut u_insts, c, &vneedles_wide, spec.wide_vec);
         eqs.push(eq);
     }
     let (or01, combined) = if spec.unroll == 2 {
@@ -1820,23 +1943,17 @@ fn lower_auto_simd_find_typed(
     let mut s_insts = Vec::new();
     let sp = emit_scaled_ptr(func, &mut s_insts, base, si, spec.elem_bytes, stride_const);
     let sc = func.alloc_value(spec.wide_vec, None);
-    let seq = func.alloc_value(spec.wide_vec, None);
     let sm = func.alloc_value(wide_mask_ty, None);
     let shit = func.alloc_value(Type::Bool, None);
     let si_next = func.alloc_value(Type::U64, None);
+    s_insts.push(Inst::Load {
+        dst: sc,
+        ty: spec.wide_vec,
+        addr: sp,
+        attrs: wide_load_attrs,
+    });
+    let seq = emit_vec_eq_any(func, &mut s_insts, sc, &vneedles_wide, spec.wide_vec);
     s_insts.extend([
-        Inst::Load {
-            dst: sc,
-            ty: spec.wide_vec,
-            addr: sp,
-            attrs: wide_load_attrs,
-        },
-        Inst::Icmp {
-            dst: seq,
-            op: IcmpOp::Eq,
-            lhs: sc,
-            rhs: vneedle_wide,
-        },
         Inst::VBitmask { dst: sm, val: seq },
         Inst::Icmp {
             dst: shit,
@@ -1893,7 +2010,7 @@ fn lower_auto_simd_find_typed(
 
     // 5. optional narrow_loop(ni): 16B remainder (`v16u8` / `v4i32`)
     if let (
-        Some((nvec, nmask_ty, c_nlanes, c_nzero, vneedle_narrow)),
+        Some((nvec, nmask_ty, c_nlanes, c_nzero, vneedles_narrow)),
         Some((n_loop_id, n_body_id, n_hit_id)),
     ) = (narrow_setup, narrow_ids)
     {
@@ -1935,23 +2052,17 @@ fn lower_auto_simd_find_typed(
         let mut n_insts = Vec::new();
         let np = emit_scaled_ptr(func, &mut n_insts, base, ni, spec.elem_bytes, stride_const);
         let nc = func.alloc_value(nvec, None);
-        let neq = func.alloc_value(nvec, None);
         let nm = func.alloc_value(nmask_ty, None);
         let nhit = func.alloc_value(Type::Bool, None);
         let ni_next = func.alloc_value(Type::U64, None);
+        n_insts.push(Inst::Load {
+            dst: nc,
+            ty: nvec,
+            addr: np,
+            attrs: narrow_load_attrs,
+        });
+        let neq = emit_vec_eq_any(func, &mut n_insts, nc, &vneedles_narrow, nvec);
         n_insts.extend([
-            Inst::Load {
-                dst: nc,
-                ty: nvec,
-                addr: np,
-                attrs: narrow_load_attrs,
-            },
-            Inst::Icmp {
-                dst: neq,
-                op: IcmpOp::Eq,
-                lhs: nc,
-                rhs: vneedle_narrow,
-            },
             Inst::VBitmask { dst: nm, val: neq },
             Inst::Icmp {
                 dst: nhit,
@@ -2036,21 +2147,13 @@ fn lower_auto_simd_find_typed(
     let mut t_insts = Vec::new();
     let taddr = emit_scaled_ptr(func, &mut t_insts, base, ti, spec.elem_bytes, stride_const);
     let telem = func.alloc_value(spec.elem_ty, None);
-    let teq = func.alloc_value(Type::Bool, None);
-    t_insts.extend([
-        Inst::Load {
-            dst: telem,
-            ty: spec.elem_ty,
-            addr: taddr,
-            attrs: tail_load_attrs,
-        },
-        Inst::Icmp {
-            dst: teq,
-            op: IcmpOp::Eq,
-            lhs: telem,
-            rhs: needle,
-        },
-    ]);
+    t_insts.push(Inst::Load {
+        dst: telem,
+        ty: spec.elem_ty,
+        addr: taddr,
+        attrs: tail_load_attrs,
+    });
+    let teq = emit_scalar_eq_any(func, &mut t_insts, telem, needles);
     let tail_body_name = fresh_block_name(used_block_names, format!("find{tag}_tail_body"));
     func.blocks.push(Block::with_parts(
         tail_body_name,
@@ -2156,7 +2259,7 @@ fn lower_fused_loop(
     let init_acc = match &sink {
         Sink::Reduce { init, .. } => *init,
         Sink::CountEq { .. } => zero,
-        Sink::FindEq { .. } => end_idx,
+        Sink::FindEq { .. } | Sink::FindAny { .. } => end_idx,
     };
 
     let hdr_id = BlockId(func.blocks.len() as u32);
@@ -2392,6 +2495,32 @@ fn lower_fused_loop(
             let is_eq = emit_eq_cmp(func, cur_bi, cur_elem, needle);
             func.blocks[cur_bi].term = Term::BrIf {
                 cond: is_eq,
+                then_target: BranchTarget {
+                    block: cont_id,
+                    args: vec![idx],
+                },
+                else_target: BranchTarget {
+                    block: step_next_id,
+                    args: vec![acc],
+                },
+            };
+        }
+        Sink::FindAny { needles } => {
+            let mut any_eq = emit_eq_cmp(func, cur_bi, cur_elem, needles[0]);
+            for &n in &needles[1..] {
+                let eq = emit_eq_cmp(func, cur_bi, cur_elem, n);
+                let merged = func.alloc_value(Type::Bool, None);
+                func.blocks[cur_bi].insts.push(Inst::IntBin {
+                    dst: merged,
+                    op: IntBinOp::Or,
+                    lhs: any_eq,
+                    rhs: eq,
+                    flags: IntFlags::NONE,
+                });
+                any_eq = merged;
+            }
+            func.blocks[cur_bi].term = Term::BrIf {
+                cond: any_eq,
                 then_target: BranchTarget {
                     block: cont_id,
                     args: vec![idx],

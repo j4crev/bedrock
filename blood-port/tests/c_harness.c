@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
     assert(opts.struct_size == sizeof(BedrockBuildOptions));
     assert(opts.optimize == true);
     assert(opts.debug_info == false);
+    assert(opts.strip == false);
 
     /* 3. bedrock_check (invalid args, parse err, verify err, multi-module valid + link mismatch) */
     char *diag = NULL;
@@ -114,7 +115,7 @@ int main(int argc, char **argv) {
     char *ll_out = NULL;
     st = bedrock_emit_llvm(&mods[0], &dbg_opts, &ll_out, &diag);
     assert(st == BEDROCK_OK && diag == NULL && ll_out != NULL);
-    assert(strstr(ll_out, "define i64 @fib(") != NULL && strstr(ll_out, "DICompileUnit") != NULL);
+    assert(strstr(ll_out, "define dso_local i64 @fib(") != NULL && strstr(ll_out, "DICompileUnit") != NULL);
     bedrock_string_free(ll_out);
 
     /* 6. bedrock_build (multi-module + incremental .o cache!) */

@@ -147,6 +147,16 @@ impl FnAttrs {
     }
 }
 
+/// Static branch-prediction hint for `Term::BrIf` (`[likely]` / `[unlikely]`), lowering to
+/// LLVM `!prof !{!"branch_weights", ...}` metadata for cold error-path outlining.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BranchHint {
+    /// True branch (`then_target`) is hot (`2000 : 1`).
+    Likely,
+    /// True branch (`then_target`) is cold (`1 : 2000`).
+    Unlikely,
+}
+
 /// Loop unrolling optimization hint attached to a loop back-edge branch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnrollHint {
@@ -526,9 +536,19 @@ pub enum ParamAttr {
     /// Hidden caller-allocated return buffer of `size` bytes (alignment `align`) for C ABI struct return (`sret`).
     SRet { size: u32, align: u32 },
     /// Pointer parameter does not alias other pointers (`noalias`), with optional `readonly`,
-    /// `nonnull`, and `dereferenceable(N)` (0 = unspecified) guarantees.
+    /// `writeonly`, `nocapture`, `nonnull`, and `dereferenceable(N)` (0 = unspecified) guarantees.
     NoAlias {
         readonly: bool,
+        writeonly: bool,
+        nocapture: bool,
+        nonnull: bool,
+        dereferenceable: u32,
+    },
+    /// Pointer parameter does not escape the callee (`nocapture`), with optional `readonly`,
+    /// `writeonly`, `nonnull`, and `dereferenceable(N)` (0 = unspecified) guarantees.
+    NoCapture {
+        readonly: bool,
+        writeonly: bool,
         nonnull: bool,
         dereferenceable: u32,
     },
@@ -543,16 +563,70 @@ impl fmt::Display for ParamAttr {
             ParamAttr::SRet { size, align } => write!(f, "sret({size}, {align})"),
             ParamAttr::NoAlias {
                 readonly,
+                writeonly,
+                nocapture,
                 nonnull,
                 dereferenceable,
             } => {
-                if !readonly && !nonnull && dereferenceable == 0 {
+                if !readonly && !writeonly && !nocapture && !nonnull && dereferenceable == 0 {
                     f.write_str("noalias")
                 } else {
                     f.write_str("noalias(")?;
                     let mut first = true;
                     if readonly {
                         f.write_str("readonly")?;
+                        first = false;
+                    }
+                    if writeonly {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("writeonly")?;
+                        first = false;
+                    }
+                    if nocapture {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("nocapture")?;
+                        first = false;
+                    }
+                    if nonnull {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("nonnull")?;
+                        first = false;
+                    }
+                    if dereferenceable > 0 {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "deref={dereferenceable}")?;
+                    }
+                    f.write_str(")")
+                }
+            }
+            ParamAttr::NoCapture {
+                readonly,
+                writeonly,
+                nonnull,
+                dereferenceable,
+            } => {
+                if !readonly && !writeonly && !nonnull && dereferenceable == 0 {
+                    f.write_str("nocapture")
+                } else {
+                    f.write_str("nocapture(")?;
+                    let mut first = true;
+                    if readonly {
+                        f.write_str("readonly")?;
+                        first = false;
+                    }
+                    if writeonly {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("writeonly")?;
                         first = false;
                     }
                     if nonnull {
@@ -1041,6 +1115,8 @@ pub struct DataDecl {
     pub linkage: DataLinkage,
     pub writable: bool,
     pub thread_local: bool,
+    /// Address is not significant (`unnamed_addr`), allowing cross-module linker merging of identical constants.
+    pub unnamed_addr: bool,
     pub align: u32,
     pub items: Vec<DataInit>,
 }
@@ -1064,6 +1140,7 @@ impl DataDecl {
             linkage: DataLinkage::Local,
             writable,
             thread_local: false,
+            unnamed_addr: false,
             align: 1,
             items: vec![DataInit::Bytes(bytes)],
         }
@@ -1555,6 +1632,20 @@ pub enum Inst {
         val: ValueId,
         len: ValueId,
     },
+    /// `%cmp = memcmp %lhs, %rhs, %len` (lexicographical byte compare: `(ptr, ptr, u64) -> i32`)
+    Memcmp {
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        len: ValueId,
+    },
+    /// `%eq = memeq %lhs, %rhs, %len` (byte-slice equality: `(ptr, ptr, u64) -> bool`)
+    Memeq {
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        len: ValueId,
+    },
     /// `%dst = atomic_load <ty> %addr, <order>`
     AtomicLoad {
         dst: ValueId,
@@ -1697,6 +1788,13 @@ pub enum Inst {
         stream: ValueId,
         needle: ValueId,
     },
+    /// High-IR Pipeline Sink: `%dst = stream_find_any %stream, %n0, %n1 [, %n2 [, %n3]]` -> `u64`
+    /// Returns index of first element matching any of 2..=4 needles, or `len` if not found (auto-SIMD + `ctz`).
+    StreamFindAny {
+        dst: ValueId,
+        stream: ValueId,
+        needles: Vec<ValueId>,
+    },
     /// High-IR Scoped Region: `%r = region_enter[(%alloc_fn, %free_fn)]` -> `region`
     /// Optional `allocator` is a C-ABI function pointer `(u64 /*align*/, u64 /*size*/) -> ptr`
     /// and optional `deallocator` is `(ptr) -> void` (falling back to libc `malloc`/`free` if omitted or null).
@@ -1768,8 +1866,11 @@ impl Inst {
             | Inst::StreamMap { dst, .. }
             | Inst::StreamFilter { dst, .. }
             | Inst::StreamReduce { dst, .. }
+            | Inst::Memcmp { dst, .. }
+            | Inst::Memeq { dst, .. }
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
+            | Inst::StreamFindAny { dst, .. }
             | Inst::RegionEnter { dst, .. }
             | Inst::RegionAlloc { dst, .. }
             | Inst::VScale { dst, .. } => std::slice::from_ref(dst),
@@ -1908,6 +2009,11 @@ impl Inst {
                 f(*val);
                 f(*len);
             }
+            Inst::Memcmp { lhs, rhs, len, .. } | Inst::Memeq { lhs, rhs, len, .. } => {
+                f(*lhs);
+                f(*rhs);
+                f(*len);
+            }
             Inst::AtomicLoad { addr, .. } => f(*addr),
             Inst::AtomicStore { addr, val, .. } | Inst::AtomicRmw { addr, val, .. } => {
                 f(*addr);
@@ -1993,6 +2099,14 @@ impl Inst {
             | Inst::StreamFindEq { stream, needle, .. } => {
                 f(*stream);
                 f(*needle);
+            }
+            Inst::StreamFindAny {
+                stream, needles, ..
+            } => {
+                f(*stream);
+                for n in needles {
+                    f(*n);
+                }
             }
             Inst::RegionAlloc { region, size, .. } => {
                 f(*region);
@@ -2115,6 +2229,11 @@ impl Inst {
                 f(val);
                 f(len);
             }
+            Inst::Memcmp { lhs, rhs, len, .. } | Inst::Memeq { lhs, rhs, len, .. } => {
+                f(lhs);
+                f(rhs);
+                f(len);
+            }
             Inst::AtomicLoad { addr, .. } => f(addr),
             Inst::AtomicStore { addr, val, .. } | Inst::AtomicRmw { addr, val, .. } => {
                 f(addr);
@@ -2201,6 +2320,14 @@ impl Inst {
                 f(stream);
                 f(needle);
             }
+            Inst::StreamFindAny {
+                stream, needles, ..
+            } => {
+                f(stream);
+                for n in needles {
+                    f(n);
+                }
+            }
             Inst::RegionAlloc { region, size, .. } => {
                 f(region);
                 f(size);
@@ -2260,8 +2387,11 @@ impl Inst {
             | Inst::StreamMap { dst, .. }
             | Inst::StreamFilter { dst, .. }
             | Inst::StreamReduce { dst, .. }
+            | Inst::Memcmp { dst, .. }
+            | Inst::Memeq { dst, .. }
             | Inst::StreamCountEq { dst, .. }
             | Inst::StreamFindEq { dst, .. }
+            | Inst::StreamFindAny { dst, .. }
             | Inst::RegionEnter { dst, .. }
             | Inst::RegionAlloc { dst, .. }
             | Inst::VScale { dst, .. } => f(dst),
@@ -2522,6 +2652,8 @@ pub struct Block {
     pub term_loc: Option<SourceLoc>,
     /// Optional `!llvm.loop.*` optimization hints attached to a `br` / `br_if` back-edge terminator.
     pub loop_hint: Option<LoopHint>,
+    /// Optional `[likely]` / `[unlikely]` branch-weight hint attached to a `br_if` terminator.
+    pub branch_hint: Option<BranchHint>,
 }
 
 impl Block {
@@ -2535,6 +2667,7 @@ impl Block {
             term: Term::Unterminated,
             term_loc: None,
             loop_hint: None,
+            branch_hint: None,
         }
     }
 
@@ -2553,6 +2686,7 @@ impl Block {
             term,
             term_loc: None,
             loop_hint: None,
+            branch_hint: None,
         }
     }
 

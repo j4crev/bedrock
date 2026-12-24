@@ -1,6 +1,135 @@
 namespace bedrock
 
-/// Lowers verified `region_enter` / `region_alloc` / `region_exit` instructions into pure-IR
+priv fn region_block_in_cycle_avoiding(f: Function, start_bi: u64, barrier_bi: u64) -> bool {
+    let n = f.blocks.len()
+    let visited: Vec<bool> = []
+    for _ in 0..n { visited.push(false) }
+    let stack: Vec<u64> = []
+    for s_bid in term_successors(f.blocks[start_bi].term) {
+        let s = s_bid.id.to_u64()
+        if s == start_bi { return true }
+        if s != barrier_bi && s < n && !visited[s] {
+            visited[s] = true
+            stack.push(s)
+        }
+    }
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? 0u64
+        for s_bid in term_successors(f.blocks[cur].term) {
+            let s = s_bid.id.to_u64()
+            if s == start_bi { return true }
+            if s != barrier_bi && s < n && !visited[s] {
+                visited[s] = true
+                stack.push(s)
+            }
+        }
+    }
+    false
+}
+
+/// Promotes default-allocator `region_enter` scopes whose `region_alloc`s all have constant sizes
+/// outside inner loops (totaling `<= 4096` bytes) straight into `Inst.StackAlloc`s.
+priv fn promote_small_regions_in_func(mut f: Function) {
+    if f.is_tail || f.blocks.is_empty() { return }
+    let cands: Vec<(ValueId, u64)> = []
+    let cand_set: Set<ValueId> = Set.new()
+    let const_sizes: Map<ValueId, u64> = Map.new()
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .RegionEnter { dst, allocator: .None, deallocator: .None } => {
+                    cands.push((dst, bi))
+                    let _ = cand_set.insert(dst)
+                }
+                .IConst { dst, ty: .U64, value } => {
+                    if value.hi == 0u64 && value.lo <= 4096u64 {
+                        const_sizes.insert(dst, value.lo)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() { return }
+
+    let allocs_by_reg: Map<ValueId, Vec<(u64, Option<u64>, u32)>> = Map.new()
+    let bad_regs: Set<ValueId> = Set.new()
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            match inst {
+                .RegionAlloc { reg, size, align, .. } => {
+                    if cand_set.contains(reg) {
+                        let list = allocs_by_reg.get_cloned(reg) ?? []
+                        list.push((bi, const_sizes.get_cloned(size), align))
+                        allocs_by_reg.insert(reg, move list)
+                    }
+                }
+                .RegionExit { reg } => { let _ = reg }
+                other => {
+                    for u in inst_uses(other) {
+                        if cand_set.contains(u) { let _ = bad_regs.insert(u) }
+                    }
+                }
+            }
+        }
+        for u in term_uses(f.blocks[bi].term) {
+            if cand_set.contains(u) { let _ = bad_regs.insert(u) }
+        }
+    }
+
+    let promoted: Set<ValueId> = Set.new()
+    for pair in cands {
+        let (reg, enter_bi) = pair
+        if bad_regs.contains(reg) { continue }
+        let allocs = allocs_by_reg.get_cloned(reg) ?? []
+        let total: u64 = 0u64
+        let ok = for a in allocs {
+            let (alloc_bi, csz, align) = a
+            let .Some(sz) = csz else { break false }
+            if align == 0u32 || (align & (align - 1u32)) != 0u32 || align > 64u32 { break false }
+            if region_block_in_cycle_avoiding(f, alloc_bi, enter_bi) { break false }
+            let eff = if sz == 0u64 { 1u64 } else { sz }
+            total += eff
+            if total > 4096u64 { break false }
+        } else { true }
+        if ok { let _ = promoted.insert(reg) }
+    }
+    if promoted.is_empty() { return }
+
+    for blk in mut f.blocks {
+        let old_i = blk.insts.clone()
+        let old_l = blk.inst_locs.clone()
+        let new_i: Vec<Inst> = []
+        let new_l: Vec<Option<SourceLoc>> = []
+        for ii in 0..old_i.len() {
+            let iloc: Option<SourceLoc> = if ii < old_l.len() { old_l[ii].clone() } else { .None }
+            match old_i[ii] {
+                .RegionEnter { dst, .. } => {
+                    if !promoted.contains(dst) { new_i.push(old_i[ii].clone()); new_l.push(iloc) }
+                }
+                .RegionExit { reg } => {
+                    if !promoted.contains(reg) { new_i.push(old_i[ii].clone()); new_l.push(iloc) }
+                }
+                .RegionAlloc { dst, reg, size, align } => {
+                    if promoted.contains(reg) {
+                        let sz = const_sizes.get_cloned(size) ?? 1u64
+                        let eff = if sz == 0u64 { 1u64 } else { sz }
+                        new_i.push(.StackAlloc { dst, size: eff, align })
+                        new_l.push(iloc)
+                    } else {
+                        new_i.push(old_i[ii].clone()); new_l.push(iloc)
+                    }
+                }
+                other => { new_i.push(other.clone()); new_l.push(iloc) }
+            }
+        }
+        blk.insts = move new_i
+        blk.inst_locs = move new_l
+    }
+}
+
+/// Lowers verified `region_enter` / `region_alloc` / `region_exit` instructions into either
+/// direct `stack_alloc`s (for small constant-size default-allocator regions) or pure-IR
 /// O(1) bump-pointer arenas (1024-byte stack fast-path + chained overflow chunks backed by
 /// optional custom allocator/deallocator function pointers or libc `malloc`/`free`).
 pub fn lower_regions_module(mut m: Module) {
@@ -15,6 +144,22 @@ pub fn lower_regions_module(mut m: Module) {
         }
     }
     if !has_regions { return }
+
+    for func in mut m.functions {
+        promote_small_regions_in_func(mut func)
+    }
+
+    let still_has_regions = false
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if (inst is .RegionEnter) || (inst is .RegionAlloc) || (inst is .RegionExit) {
+                    still_has_regions = true
+                }
+            }
+        }
+    }
+    if !still_has_regions { return }
 
     let malloc_callee = ensure_libc_extern(mut m, "malloc", [.U64], [.Ptr])
     let free_callee = ensure_libc_extern(mut m, "free", [.Ptr], [])
@@ -159,7 +304,7 @@ pub fn lower_regions_module(mut m: Module) {
                         cond: fits,
                         then_target: BranchTarget { block: fast_bb, args: [] },
                         else_target: BranchTarget { block: slow_bb, args: [] },
-                        loop_hint: LoopHint {},
+                        loop_hint: LoopHint { branch_hint: .Likely },
                     }
 
                     // Fast path: preserve pointer provenance by deriving `fast_res` and `next_p`

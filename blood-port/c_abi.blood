@@ -552,6 +552,7 @@ priv fn push_pass_mode_json(mut out: std.bytes.Bytes, mode: CAbiPassMode) {
                     out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
                 }
                 .NoAlias { .. } => out.push_str("{\"mode\":\"noalias\"}")
+                .NoCapture { .. } => out.push_str("{\"mode\":\"nocapture\"}")
                 .NoUndef => out.push_str("{\"mode\":\"noundef\"}")
             }
         }
@@ -588,6 +589,7 @@ priv fn push_param_attr_json(mut out: std.bytes.Bytes, attr: Option<ParamAttr>) 
                 out.push_str(",\"align\":"); out.push_u64(align.to_u64()); out.push_byte('}')
             }
             .NoAlias { .. } => out.push_str("{\"kind\":\"noalias\"}")
+            .NoCapture { .. } => out.push_str("{\"kind\":\"nocapture\"}")
             .NoUndef => out.push_str("{\"kind\":\"noundef\"}")
         }
     }

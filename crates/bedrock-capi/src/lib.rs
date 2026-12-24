@@ -64,6 +64,7 @@ pub const BEDROCK_OPT_O1: u32 = 2;
 pub const BEDROCK_OPT_O2: u32 = 3;
 pub const BEDROCK_OPT_SPEED: u32 = 4;
 pub const BEDROCK_OPT_SIZE: u32 = 5;
+pub const BEDROCK_OPT_SIZE_MIN: u32 = 6;
 
 /// Target C ABI selectors matching `enum BedrockCAbi` in `bedrock.h`.
 pub const BEDROCK_CABI_HOST: u32 = 0;
@@ -100,6 +101,7 @@ pub struct BedrockBuildOptions {
     pub opt_level: u32,
     pub pgo_mode: u32,
     pub pgo_path: *const c_char,
+    pub strip: bool,
 }
 
 /// Incremental build statistics matching `struct BedrockBuildStats` in `bedrock.h`.
@@ -416,6 +418,7 @@ unsafe fn options_to_build_config(
         BEDROCK_OPT_O2 => Some(OptLevel::O2),
         BEDROCK_OPT_SPEED => Some(OptLevel::Speed),
         BEDROCK_OPT_SIZE => Some(OptLevel::Size),
+        BEDROCK_OPT_SIZE_MIN => Some(OptLevel::SizeMin),
         other => {
             return Err(ApiError::simple(
                 BedrockStatus::ErrInvalidArg,
@@ -425,6 +428,7 @@ unsafe fn options_to_build_config(
         }
     };
     cfg.debug_info = opts.debug_info;
+    cfg.strip = opts.strip;
 
     cfg.output_kind = match opts.output_kind {
         BEDROCK_OUTPUT_EXECUTABLE => OutputKind::Executable,
@@ -578,6 +582,7 @@ pub extern "C" fn bedrock_build_options_default() -> BedrockBuildOptions {
         opt_level: BEDROCK_OPT_DEFAULT,
         pgo_mode: BEDROCK_PGO_NONE,
         pgo_path: ptr::null(),
+        strip: false,
     }
 }
 
@@ -1122,6 +1127,9 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
             format!("{{\"mode\":\"sret\",\"size\":{size},\"align\":{align}}}")
         }
         CAbiPassMode::Indirect(ParamAttr::NoAlias { .. }) => "{\"mode\":\"noalias\"}".to_string(),
+        CAbiPassMode::Indirect(ParamAttr::NoCapture { .. }) => {
+            "{\"mode\":\"nocapture\"}".to_string()
+        }
         CAbiPassMode::Indirect(ParamAttr::NoUndef) => "{\"mode\":\"noundef\"}".to_string(),
         CAbiPassMode::IndirectCopy { size, align } => {
             format!("{{\"mode\":\"indirect_copy\",\"size\":{size},\"align\":{align}}}")
@@ -1135,7 +1143,9 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
                 ParamAttr::ByVal { size, align } | ParamAttr::SRet { size, align } => {
                     (*size, *align)
                 }
-                ParamAttr::NoAlias { .. } | ParamAttr::NoUndef => (0, 1),
+                ParamAttr::NoAlias { .. } | ParamAttr::NoCapture { .. } | ParamAttr::NoUndef => {
+                    (0, 1)
+                }
             };
             format!(
                 "{{\"mode\":\"indirect_padded\",\"size\":{size},\"align\":{align},\"pad_regs\":[{}]}}",
@@ -1155,6 +1165,7 @@ fn format_param_attr_json(attr: Option<ParamAttr>) -> String {
             format!("{{\"kind\":\"sret\",\"size\":{size},\"align\":{align}}}")
         }
         Some(ParamAttr::NoAlias { .. }) => "{\"kind\":\"noalias\"}".to_string(),
+        Some(ParamAttr::NoCapture { .. }) => "{\"kind\":\"nocapture\"}".to_string(),
         Some(ParamAttr::NoUndef) => "{\"kind\":\"noundef\"}".to_string(),
     }
 }
@@ -1789,7 +1800,7 @@ fn @main() -> i32 {
             );
             assert!(diag.is_null());
             let ll = take_cstr(ll_ptr).unwrap();
-            assert!(ll.contains("define i32 @main("), "{ll}");
+            assert!(ll.contains("define dso_local i32 @main("), "{ll}");
             assert!(ll.contains("!DICompileUnit"), "{ll}");
         }
     }

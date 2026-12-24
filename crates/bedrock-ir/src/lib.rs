@@ -13,12 +13,13 @@ pub const BRIR_SPEC: &str = include_str!("../brir-spec.md");
 pub use builder::{FnBuilder, IrBuilder, ModuleBuilder};
 pub use cfg::CfgInfo;
 pub use ir::{
-    AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
-    DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
-    ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
-    FuncId, Function, HalfConvertOp, IcmpOp, InlineHint, Inst, IntBinOp, IntFlags, LoopHint,
-    MemAttrs, MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema,
-    SourceLoc, StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint, ValueId,
+    AtomicRmwOp, Block, BlockId, BranchHint, BranchTarget, Callee, DataDecl, DataId, DataInit,
+    DataLinkage, DataRelocTarget, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind,
+    DebugTypeRef, DebugVar, ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp,
+    FnAttrs, FnLinkage, FuncId, Function, HalfConvertOp, IcmpOp, InlineHint, Inst, IntBinOp,
+    IntFlags, LoopHint, MemAttrs, MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SoaField,
+    SoaId, SoaSchema, SourceLoc, StreamElem, TbaaTypeDecl, TbaaTypeId, Term, Type, UnrollHint,
+    ValueId,
 };
 pub use parser::{
     parse_module, parse_module_recovering, parse_module_with_spans, parse_module_with_spans_all,
@@ -1629,6 +1630,8 @@ export fn @scalable_demo(%x: f32, %y: f32, %k: i32) -> (f32, u64) [pure, willret
                 Type::Ptr,
                 Some(ParamAttr::NoAlias {
                     readonly: false,
+                    writeonly: false,
+                    nocapture: true,
                     nonnull: true,
                     dereferenceable: 8,
                 }),

@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     }
     char *llvm_ir = NULL;
     st = bedrock_emit_llvm(&modules[0], &opts, &llvm_ir, &diag);
-    if (st != BEDROCK_OK || !llvm_ir || strstr(llvm_ir, "define i32 @compute(") == NULL) {
+    if (st != BEDROCK_OK || !llvm_ir || strstr(llvm_ir, "define dso_local i32 @compute(") == NULL) {
         fprintf(stderr, "emit_llvm failed (%d): %s\n", (int)st, diag ? diag : "(null)");
         bedrock_string_free(llvm_ir);
         bedrock_string_free(diag);

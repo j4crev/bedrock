@@ -222,7 +222,7 @@ test "write_llvm_file and CLI check work under MemFs" {
         let ll = pipeline_emit_llvm(FIB_BRIR, "fib", true)?
         write_llvm_file("fib.ll", ll)?
         let stored = std.sys.Fs.read_text("fib.ll")?
-        assert stored.contains("define i64 @fib(")
+        assert stored.contains("define dso_local i64 @fib(")
         assert stored.contains("phi i64")
     }
 }
@@ -389,5 +389,154 @@ test "bf16_dot parses, verifies, emits portable and native LLVM, and computes ex
         build_native(src, exe_nat, BuildOptions { module_name: "bf16_nat", optimize: true, cpu: .Some("native") })?
         let out_n = std.sys.Process.run_status(std.sys.command(exe_nat))?
         assert out_n.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "CLI/systems features: unnamed_addr, nocapture/writeonly, branch hints, select bounds, region promotion, memeq/memcmp, stream_find_any, -Oz/--strip" {
+    provide { std.sys.Host } {
+        let src = """
+        data unnamed_addr @flag_a = "--json"
+        data unnamed_addr @flag_b = "--yaml"
+
+        fn @copy_u32(%src: ptr nocapture(readonly, nonnull, deref=4), %dst: ptr noalias(writeonly, nocapture, nonnull)) -> bool [noinline] {
+          entry:
+            %v = load u32 %src [align=4]
+            store u32 %dst, %v [align=4]
+            %z = iconst u32 0
+            %ok = icmp ne %v, %z
+            br_if %ok, hot(), cold() [likely]
+          hot:
+            %t = iconst bool true
+            ret %t
+          cold:
+            %f = iconst bool false
+            ret %f
+        }
+
+        fn @check_bounds(%len: u64, %start: u64, %end: u64, %i: u64) -> u64 [noinline] {
+          entry:
+            %c64 = iconst u64 64
+            %lt = icmp ult %len, %c64
+            %chunk = select %lt, %len, %c64
+            %bad1 = icmp ugt %chunk, %len
+            trap_if %bad1, "min_u <= len"
+            %bad2 = icmp ugt %chunk, %c64
+            trap_if %bad2, "min_u <= 64"
+            %ok1 = icmp ule %start, %end
+            %ok2 = icmp ule %end, %len
+            %ok = and %ok1, %ok2
+            br_if %ok, sub_ok(), done() [likely]
+          sub_ok:
+            %sub = sub %end, %start
+            %oki = icmp ult %i, %sub
+            br_if %oki, check_add(), done() [likely]
+          check_add:
+            %abs = add %start, %i
+            %oob = icmp uge %abs, %len
+            trap_if %oob, "subslice oob"
+            ret %abs
+          done:
+            ret %chunk
+        }
+
+        fn @small_reg(%x: u64) -> u64 [noinline] {
+          entry:
+            %r = region_enter
+            %sz = iconst u64 8
+            %p = region_alloc %r, %sz, align 8
+            store u64 %p, %x [align=8]
+            %v = load u64 %p [align=8]
+            region_exit %r
+            ret %v
+        }
+
+        fn @find_any3(%p: ptr nocapture(readonly), %len: u64) -> u64 [noinline] {
+          entry:
+            %s = stream_slice u8 %p, %len [region=1]
+            %c1 = iconst u8 44
+            %c2 = iconst u8 10
+            %c3 = iconst u8 34
+            %idx = stream_find_any %s, %c1, %c2, %c3
+            ret %idx
+        }
+
+        export fn @main() -> i32 {
+          entry:
+            %s1 = stack_alloc 4, align 4
+            %s2 = stack_alloc 4, align 4
+            %c9 = iconst u32 9
+            store u32 %s1, %c9 [align=4]
+            %ok = call @copy_u32(%s1, %s2)
+            %f = iconst bool false
+            %bad_ok = icmp eq %ok, %f
+            trap_if %bad_ok, "copy_u32"
+
+            %pa = data_addr @flag_a
+            %pb = data_addr @flag_b
+            %l6 = iconst u64 6
+            %eq1 = memeq %pa, %pa, %l6
+            %bad_e1 = icmp eq %eq1, %f
+            trap_if %bad_e1, "memeq self"
+            %eq2 = memeq %pa, %pb, %l6
+            trap_if %eq2, "memeq diff"
+            %cmp = memcmp %pa, %pb, %l6
+            %z32 = iconst i32 0
+            %bad_c = icmp sge %cmp, %z32
+            trap_if %bad_c, "memcmp < 0"
+
+            %c42 = iconst u64 42
+            %rv = call @small_reg(%c42)
+            %bad_r = icmp ne %rv, %c42
+            trap_if %bad_r, "small_reg"
+
+            %buf = stack_alloc 300, align 16
+            %fa = iconst u8 97
+            %sz300 = iconst u64 300
+            memset %buf, %fa, %sz300
+            %o270 = iconst u64 270
+            %p270 = ptr_add inbounds %buf, %o270
+            %q = iconst u8 34
+            store u8 %p270, %q [align=1]
+            %hit = call @find_any3(%buf, %sz300)
+            %bad_h = icmp ne %hit, %o270
+            trap_if %bad_h, "find_any3"
+
+            %o10 = iconst u64 10
+            %o20 = iconst u64 20
+            %o5 = iconst u64 5
+            %o15 = iconst u64 15
+            %bv = call @check_bounds(%sz300, %o10, %o20, %o5)
+            %bad_b = icmp ne %bv, %o15
+            trap_if %bad_b, "check_bounds"
+            ret %z32
+        }
+        """
+
+        let opt_m = parse_module(src)?
+        optimize_module(mut opt_m)
+        let opt_brir = format_module(opt_m)
+        assert !opt_brir.contains("min_u <= len")
+        assert !opt_brir.contains("min_u <= 64")
+        assert !opt_brir.contains("subslice oob")
+
+        let ll = pipeline_emit_llvm_with_options(src, BuildOptions { module_name: "cli_sys", optimize: true })?
+        assert ll.contains("unnamed_addr constant")
+        assert ll.contains("define dso_local i32 @main(")
+        assert ll.contains("nocapture readonly nonnull dereferenceable(4)")
+        assert ll.contains("noalias writeonly nocapture nonnull")
+        assert ll.contains("!\"branch_weights\", i32 2000, i32 1")
+        assert !ll.contains("@malloc(")
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-cli-sys")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exe = std.path.join(tmp.path(), "cli_sys_oz")
+        build_native(src, exe, BuildOptions {
+            module_name: "cli_sys_oz",
+            optimize: true,
+            opt_level: .SizeMin,
+            strip: true,
+        })?
+        let out = std.sys.Process.run_status(std.sys.command(exe))?
+        assert out.status is std.sys.Exit.Code { code: 0 }
     }
 }

@@ -404,7 +404,8 @@ pub fn FnAttrs.is_default(a: FnAttrs) -> bool {
 pub enum ParamAttr {
     ByVal { size: u32, align: u32 }
     SRet { size: u32, align: u32 }
-    NoAlias { readonly: bool, nonnull: bool, deref: Option<u32> }
+    NoAlias { readonly: bool, writeonly: bool = false, nocapture: bool = false, nonnull: bool, deref: Option<u32> }
+    NoCapture { readonly: bool, writeonly: bool = false, nonnull: bool, deref: Option<u32> }
     NoUndef
 }
 
@@ -459,12 +460,20 @@ pub enum UnrollHint {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub enum BranchHint {
+    None
+    Likely
+    Unlikely
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub struct LoopHint {
     pub vectorize: Option<bool> = .None
     pub vectorize_width: Option<u32> = .None
     pub interleave_count: Option<u32> = .None
     pub unroll: Option<UnrollHint> = .None
     pub parallel: bool = false
+    pub branch_hint: BranchHint = .None
 }
 
 pub fn LoopHint.is_empty(h: LoopHint) -> bool {
@@ -764,6 +773,7 @@ pub struct DataDecl {
     pub linkage: DataLinkage
     pub thread_local: bool
     pub writable: bool
+    pub unnamed_addr: bool = false
     pub align: u32
     pub items: Vec<DataInit>
 }
@@ -872,6 +882,8 @@ pub enum Inst {
     Memcpy { dst: ValueId, src: ValueId, len: ValueId }
     Memmove { dst: ValueId, src: ValueId, len: ValueId }
     Memset { dst: ValueId, val: ValueId, len: ValueId }
+    Memcmp { dst: ValueId, lhs: ValueId, rhs: ValueId, len: ValueId }
+    Memeq { dst: ValueId, lhs: ValueId, rhs: ValueId, len: ValueId }
     AtomicLoad { dst: ValueId, ty: IrType, addr: ValueId, order: MemOrder }
     AtomicStore { ty: IrType, addr: ValueId, val: ValueId, order: MemOrder }
     AtomicRmw { dst: ValueId, op: AtomicRmwOp, addr: ValueId, val: ValueId, order: MemOrder }
@@ -896,6 +908,7 @@ pub enum Inst {
     StreamReduce { dst: ValueId, stream: ValueId, init: ValueId, func: FuncId, env: Vec<ValueId> }
     StreamCountEq { dst: ValueId, stream: ValueId, needle: ValueId }
     StreamFindEq { dst: ValueId, stream: ValueId, needle: ValueId }
+    StreamFindAny { dst: ValueId, stream: ValueId, needles: Vec<ValueId> }
     // High-IR: Scoped Regions
     RegionEnter { dst: ValueId, allocator: Option<ValueId>, deallocator: Option<ValueId> }
     RegionAlloc { dst: ValueId, reg: ValueId, size: ValueId, align: u32 }
@@ -1041,7 +1054,8 @@ pub fn inst_results(inst: Inst) -> Vec<ValueId> {
         | .AtomicRmw { dst, .. } | .SoaAlloc { dst, .. } | .SoaLoad { dst, .. }
         | .StreamSlice { dst, .. } | .StreamSoa { dst, .. } | .StreamRange { dst, .. }
         | .StreamMap { dst, .. } | .StreamFilter { dst, .. } | .StreamReduce { dst, .. }
-        | .StreamCountEq { dst, .. } | .StreamFindEq { dst, .. } | .RegionEnter { dst, .. }
+        | .StreamCountEq { dst, .. } | .StreamFindEq { dst, .. } | .StreamFindAny { dst, .. }
+        | .Memcmp { dst, .. } | .Memeq { dst, .. } | .RegionEnter { dst, .. }
         | .RegionAlloc { dst, .. } => [dst]
         .IntOverflow { dst_val, dst_ovf, .. } => [dst_val, dst_ovf]
         .AtomicCmpxchg { dst_old, dst_ok, .. } => [dst_old, dst_ok]
@@ -1077,6 +1091,7 @@ pub fn inst_uses(inst: Inst) -> Vec<ValueId> {
         .Store { addr, val, .. } | .AtomicStore { addr, val, .. } | .AtomicRmw { addr, val, .. } => [addr, val]
         .Memcpy { dst, src, len } | .Memmove { dst, src, len } => [dst, src, len]
         .Memset { dst, val, len } => [dst, val, len]
+        .Memcmp { lhs, rhs, len, .. } | .Memeq { lhs, rhs, len, .. } => [lhs, rhs, len]
         .AtomicCmpxchg { addr, expected, desired, .. } => [addr, expected, desired]
         .Call { args, .. } | .InlineAsm { args, .. } => args.clone()
         .CallIndirect { callee_ptr, args, .. } => {
@@ -1111,6 +1126,11 @@ pub fn inst_uses(inst: Inst) -> Vec<ValueId> {
             out
         }
         .StreamCountEq { stream, needle, .. } | .StreamFindEq { stream, needle, .. } => [stream, needle]
+        .StreamFindAny { stream, needles, .. } => {
+            let out: Vec<ValueId> = [stream]
+            for n in needles { out.push(n) }
+            out
+        }
         .RegionEnter { allocator, deallocator, .. } => {
             let out: Vec<ValueId> = []
             if allocator is .Some(a) { out.push(a) }

@@ -461,7 +461,28 @@ pub(super) fn verify_param_attrs(
                 }
                 (size, align)
             }
-            ParamAttr::NoAlias { .. } | ParamAttr::NoUndef => continue,
+            ParamAttr::NoAlias {
+                readonly,
+                writeonly,
+                ..
+            }
+            | ParamAttr::NoCapture {
+                readonly,
+                writeonly,
+                ..
+            } => {
+                if readonly && writeonly {
+                    return Err(VerifyError::TypeMismatch {
+                        func: fn_name.to_string(),
+                        block: block_name.to_string(),
+                        detail: format!(
+                            "parameter #{idx} attribute `{attr}` cannot combine `readonly` and `writeonly`"
+                        ),
+                    });
+                }
+                continue;
+            }
+            ParamAttr::NoUndef => continue,
         };
         if size == 0 || align == 0 || !align.is_power_of_two() {
             return Err(VerifyError::TypeMismatch {
@@ -599,6 +620,15 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
                 error: VerifyError::InvalidDataDecl {
                     name: d.name.clone(),
                     detail: "extern data declaration cannot have an initializer".into(),
+                },
+                site,
+            });
+        }
+        if d.unnamed_addr && (d.writable || d.thread_local || d.linkage == DataLinkage::Extern) {
+            errors.push(LocatedVerifyError {
+                error: VerifyError::InvalidDataDecl {
+                    name: d.name.clone(),
+                    detail: "`unnamed_addr` is only valid on defined read-only non-TLS data".into(),
                 },
                 site,
             });
@@ -1738,6 +1768,17 @@ fn verify_function_all(
                     site: Some(VerifySite::Term(fid, bid)),
                 });
             }
+        }
+        if block.branch_hint.is_some() && !matches!(block.term, Term::BrIf { .. }) {
+            errors.push(LocatedVerifyError {
+                error: VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: block.name.clone(),
+                    detail: "`[likely]`/`[unlikely]` hints are only valid on `br_if` terminators"
+                        .into(),
+                },
+                site: Some(VerifySite::Term(fid, bid)),
+            });
         }
     }
     if let Err(error) = verify_fn_attrs(&func.name, "<fn>", func.attrs, &func.rets, false) {

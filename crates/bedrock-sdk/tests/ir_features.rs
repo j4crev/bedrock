@@ -1326,3 +1326,336 @@ export fn @bad(%acc: v16f32, %a: v32u8, %b: v32u8) -> v16f32 {
         "mismatched bf16_dot types must fail verification"
     );
 }
+
+#[test]
+fn cli_systems_features_memcmp_memeq_stream_find_any_branch_hints_attrs_and_region_promotion() {
+    use bedrock_sdk::{compile_and_link, emit_llvm_text_with_config, OutputKind};
+    use std::process::Command;
+
+    let src = r#"
+data unnamed_addr @flag_json = "--json"
+data unnamed_addr @flag_yaml = "--yaml"
+
+fn @check_attrs(%src: ptr nocapture(readonly, nonnull, deref=4), %dst: ptr noalias(writeonly, nocapture, nonnull)) -> bool [noinline] {
+  entry:
+    %v = load u32 %src [align=4]
+    store u32 %dst, %v [align=4]
+    %z = iconst u32 0
+    %ok = icmp ne %v, %z
+    br_if %ok, hot(), cold() [likely]
+  hot:
+    %t = iconst bool true
+    ret %t
+  cold:
+    %f = iconst bool false
+    ret %f
+}
+
+fn @clamped_and_subslice(%buf: ptr nocapture(readonly), %len: u64, %start: u64, %end: u64, %i: u64) -> u8 [noinline] {
+  entry:
+    ; Clamp chunk size with select min_u(len, 64) -> proves chunk <=u len and chunk <=u 64
+    %c64 = iconst u64 64
+    %lt64 = icmp ult %len, %c64
+    %chunk = select %lt64, %len, %c64
+    %bad_chunk1 = icmp ugt %chunk, %len
+    trap_if %bad_chunk1, "min_u <= len"
+    %bad_chunk2 = icmp ugt %chunk, %c64
+    trap_if %bad_chunk2, "min_u <= 64"
+
+    ; Dynamic subslice bounds: start <= end <= len && i < end - start => start + i < len
+    %ok_se = icmp ule %start, %end
+    %ok_el = icmp ule %end, %len
+    %ok_both = and %ok_se, %ok_el
+    br_if %ok_both, in_range(), fallback() [likely]
+  in_range:
+    %sub_len = sub %end, %start
+    %ok_i = icmp ult %i, %sub_len
+    br_if %ok_i, do_load(), fallback() [likely]
+  do_load:
+    %abs = add %start, %i
+    %oob = icmp uge %abs, %len
+    trap_if %oob, "subslice oob"
+    %p = ptr_add inbounds %buf, %abs
+    %b = load u8 %p [align=1]
+    ret %b
+  fallback:
+    %z8 = iconst u8 0
+    ret %z8
+}
+
+fn @small_region_sum(%x: u64, %y: u64) -> u64 [noinline] {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 16
+    %p = region_alloc %r, %sz, align 8
+    %c8 = iconst u64 8
+    %p2 = ptr_add inbounds %p, %c8
+    store u64 %p, %x [align=8]
+    store u64 %p2, %y [align=8]
+    %a = load u64 %p [align=8]
+    %b = load u64 %p2 [align=8]
+    %sum = add %a, %b
+    region_exit %r
+    ret %sum
+}
+
+fn @find_delim3(%p: ptr nocapture(readonly), %len: u64) -> u64 [noinline] {
+  entry:
+    %s = stream_slice u8 %p, %len [region=1]
+    %c_comma = iconst u8 44
+    %c_nl = iconst u8 10
+    %c_quote = iconst u8 34
+    %idx = stream_find_any %s, %c_comma, %c_nl, %c_quote
+    ret %idx
+}
+
+fn @add_one(%x: u8) -> u8 {
+  entry:
+    %one = iconst u8 1
+    %r = add %x, %one
+    ret %r
+}
+
+fn @find_fused_any2(%p: ptr nocapture(readonly), %len: u64) -> u64 [noinline] {
+  entry:
+    %s = stream_slice u8 %p, %len [region=1]
+    %m = stream_map %s, @add_one
+    %t1 = iconst u8 11
+    %t2 = iconst u8 45
+    %idx = stream_find_any %m, %t1, %t2
+    ret %idx
+}
+
+; Two identical address-taken functions to verify `--icf=safe` preserves distinct addresses.
+fn @id_fn_a(%x: i32) -> i32 [noinline] {
+  entry:
+    %one = iconst i32 1
+    %r = add %x, %one
+    ret %r
+}
+
+fn @id_fn_b(%x: i32) -> i32 [noinline] {
+  entry:
+    %one = iconst i32 1
+    %r = add %x, %one
+    ret %r
+}
+
+export fn @main() -> i32 {
+  entry:
+    ; 1. nocapture / writeonly / likely attr check
+    %in_slot = stack_alloc 4, align 4
+    %out_slot = stack_alloc 4, align 4
+    %c77 = iconst u32 77
+    store u32 %in_slot, %c77 [align=4]
+    %attr_ok = call @check_attrs(%in_slot, %out_slot)
+    %bad_attr = icmp eq %attr_ok, %attr_ok
+    %f_bool = iconst bool false
+    %not_ok = icmp eq %attr_ok, %f_bool
+    trap_if %not_ok, "check_attrs failed"
+    %got_out = load u32 %out_slot [align=4]
+    %bad_out = icmp ne %got_out, %c77
+    trap_if %bad_out, "writeonly copy failed"
+
+    ; 2. small_region_sum (promoted to stack_alloc, zero malloc)
+    %r10 = iconst u64 10
+    %r32 = iconst u64 32
+    %r42 = iconst u64 42
+    %rsum = call @small_region_sum(%r10, %r32)
+    %bad_rsum = icmp ne %rsum, %r42
+    trap_if %bad_rsum, "small_region_sum mismatch"
+
+    ; 3. memeq & memcmp on equal and distinct strings
+    %p_json = data_addr @flag_json
+    %p_yaml = data_addr @flag_yaml
+    %len6 = iconst u64 6
+    %eq_self = memeq %p_json, %p_json, %len6
+    %bad_eq1 = icmp eq %eq_self, %f_bool
+    trap_if %bad_eq1, "memeq self failed"
+    %eq_diff = memeq %p_json, %p_yaml, %len6
+    trap_if %eq_diff, "memeq diff failed"
+    %cmp_lt = memcmp %p_json, %p_yaml, %len6
+    %z32 = iconst i32 0
+    %not_lt = icmp sge %cmp_lt, %z32
+    trap_if %not_lt, "memcmp expected < 0"
+    %cmp_eq = memcmp %p_json, %p_json, %len6
+    %not_eq = icmp ne %cmp_eq, %z32
+    trap_if %not_eq, "memcmp expected == 0"
+
+    ; 4. stream_find_any across 256B/64B/16B/scalar boundaries + fused pipeline + bounds check elim
+    %buf = stack_alloc 320, align 16
+    %fill_a = iconst u8 97
+    %sz320 = iconst u64 320
+    memset %buf, %fill_a, %sz320
+    %nf = call @find_delim3(%buf, %sz320)
+    %bad_nf = icmp ne %nf, %sz320
+    trap_if %bad_nf, "find_delim3 not-found mismatch"
+
+    ; Place '"' at offset 290, ',' at offset 260, '\n' at offset 70 -> expect 70 first
+    %q = iconst u8 34
+    %cm = iconst u8 44
+    %nl = iconst u8 10
+    %o290 = iconst u64 290
+    %o260 = iconst u64 260
+    %o70 = iconst u64 70
+    %p290 = ptr_add inbounds %buf, %o290
+    store u8 %p290, %q [align=1]
+    %hit290 = call @find_delim3(%buf, %sz320)
+    %bad290 = icmp ne %hit290, %o290
+    trap_if %bad290, "find_delim3 290 mismatch"
+
+    %p260 = ptr_add inbounds %buf, %o260
+    store u8 %p260, %cm [align=1]
+    %hit260 = call @find_delim3(%buf, %sz320)
+    %bad260 = icmp ne %hit260, %o260
+    trap_if %bad260, "find_delim3 260 mismatch"
+
+    %p70 = ptr_add inbounds %buf, %o70
+    store u8 %p70, %nl [align=1]
+    %hit70 = call @find_delim3(%buf, %sz320)
+    %bad70 = icmp ne %hit70, %o70
+    trap_if %bad70, "find_delim3 70 mismatch"
+
+    ; Fused map(+1) -> stream_find_any(11, 45) finds '\n' (10+1=11) at offset 70!
+    %fhit = call @find_fused_any2(%buf, %sz320)
+    %bad_fhit = icmp ne %fhit, %o70
+    trap_if %bad_fhit, "fused find_any mismatch"
+
+    ; Test clamped_and_subslice reading byte at start=60, end=80, i=10 -> offset 70 ('\n' = 10)
+    %o60 = iconst u64 60
+    %o80 = iconst u64 80
+    %o10 = iconst u64 10
+    %got_b = call @clamped_and_subslice(%buf, %sz320, %o60, %o80, %o10)
+    %bad_b = icmp ne %got_b, %nl
+    trap_if %bad_b, "subslice byte mismatch"
+
+    ; 5. Verify `--icf=safe` preserves distinct addresses for address-taken identical functions
+    %fa = func_addr @id_fn_a
+    %fb = func_addr @id_fn_b
+    %same_fn = icmp eq %fa, %fb
+    trap_if %same_fn, "icf=safe folded address-taken functions"
+
+    %ign = select %bad_attr, %z32, %z32
+    ret %ign
+}
+"#;
+
+    let module = parse_module(src).expect("parse cli systems features module");
+    module.verify().expect("verify cli systems features module");
+
+    // Round-trip print -> reparse -> verify
+    let printed = module.to_string();
+    assert!(printed.contains("unnamed_addr @flag_json"));
+    assert!(printed.contains("nocapture(readonly, nonnull, deref=4)"));
+    assert!(printed.contains("noalias(writeonly, nocapture, nonnull)"));
+    assert!(printed.contains("[likely]"));
+    assert!(printed.contains("stream_find_any "));
+    assert!(printed.contains("memeq "));
+    assert!(printed.contains("memcmp "));
+    let reparsed = parse_module(&printed).expect("reparse printed module");
+    reparsed.verify().expect("verify reparsed module");
+
+    // Check optimized LLVM IR for executables (`dso_local`, `unnamed_addr`, `nocapture`, `writeonly`,
+    // `!prof` branch weights, zero `malloc`/`free` from promoted region, zero `trap` in `clamped_and_subslice`).
+    let exe_cfg = BuildConfig {
+        optimize: true,
+        output_kind: OutputKind::Executable,
+        ..BuildConfig::default()
+    };
+    let ll = emit_llvm_text_with_config(&module, &exe_cfg).expect("emit executable LLVM IR");
+    assert!(
+        ll.contains("unnamed_addr constant"),
+        "expected unnamed_addr:\n{ll}"
+    );
+    assert!(
+        ll.contains("define dso_local i32 @main("),
+        "expected dso_local main:\n{ll}"
+    );
+    assert!(
+        ll.contains("nocapture readonly nonnull dereferenceable(4)"),
+        "expected nocapture:\n{ll}"
+    );
+    assert!(
+        ll.contains("noalias writeonly nocapture nonnull"),
+        "expected writeonly+nocapture:\n{ll}"
+    );
+    assert!(
+        ll.contains("!\"branch_weights\", i32 2000, i32 1"),
+        "expected likely branch weights:\n{ll}"
+    );
+    assert!(
+        !ll.contains("@malloc("),
+        "small constant region should stack-promote with zero malloc:\n{ll}"
+    );
+    assert!(
+        !ll.contains("@free("),
+        "small constant region should stack-promote with zero free:\n{ll}"
+    );
+    assert!(
+        !ll.contains("min_u <= len"),
+        "select min_u trap should be eliminated:\n{ll}"
+    );
+    assert!(
+        !ll.contains("min_u <= 64"),
+        "select min_u const trap should be eliminated:\n{ll}"
+    );
+    assert!(
+        !ll.contains("subslice oob"),
+        "dynamic subslice trap should be eliminated:\n{ll}"
+    );
+
+    // SharedLib output must NOT emit `dso_local` on exported functions.
+    let so_cfg = BuildConfig {
+        optimize: true,
+        output_kind: OutputKind::SharedLib,
+        ..BuildConfig::default()
+    };
+    let so_ll = emit_llvm_text_with_config(&module, &so_cfg).expect("emit shared-lib LLVM IR");
+    assert!(
+        !so_ll.contains("define dso_local "),
+        "shared lib should not force dso_local:\n{so_ll}"
+    );
+
+    // Compile & run with `-Oz`, `--strip`, and `ThinLTO` + `cache_dir`!
+    let tmp_dir = std::env::temp_dir().join(format!("bedrock-cli-sys-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cache_dir = tmp_dir.join("cache");
+    let exe_oz = tmp_dir.join("cli_sys_oz");
+
+    let oz_cfg = BuildConfig {
+        optimize: true,
+        opt_level: Some(OptLevel::SizeMin),
+        strip: true,
+        lto: LtoMode::Thin,
+        cache_dir: Some(cache_dir.clone()),
+        ..BuildConfig::default()
+    };
+    compile_and_link(&module, &exe_oz, &oz_cfg).expect("compile -Oz --strip ThinLTO binary");
+    let run_out = Command::new(&exe_oz).output().expect("run -Oz binary");
+    assert!(
+        run_out.status.success(),
+        "cli_sys_oz failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        cache_dir.join("thinlto").is_dir(),
+        "ThinLTO cache_dir/thinlto directory should be created"
+    );
+
+    // Negative verifier checks: readonly + writeonly, unnamed_addr on mut data, stream_find_any with 1 needle.
+    let bad_rw = "fn @bad(%p: ptr nocapture(readonly, writeonly)) -> void { entry: ret }";
+    assert!(parse_module(bad_rw).unwrap().verify().is_err());
+    let bad_ua = "data mut unnamed_addr @x = \"hi\"";
+    assert!(parse_module(bad_ua).unwrap().verify().is_err());
+    let bad_fa = r#"
+fn @bad(%p: ptr, %n: u64, %b: u8) -> u64 {
+  entry:
+    %s = stream_slice u8 %p, %n
+    %r = stream_find_any %s, %b
+    ret %r
+}"#;
+    assert!(parse_module(bad_fa).unwrap().verify().is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

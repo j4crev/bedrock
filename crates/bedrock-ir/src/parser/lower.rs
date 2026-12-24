@@ -234,6 +234,7 @@ pub(super) fn lower_raw_func_recovering(
             term: Term::Unterminated,
             term_loc: b.term_loc,
             loop_hint: b.loop_hint,
+            branch_hint: b.branch_hint,
         };
         spans.terms.insert((fid, bid), b.term_span);
         for (ri, inst_loc, inst_span) in b.insts {
@@ -1063,6 +1064,44 @@ pub(super) fn lower_raw_func_recovering(
                             len: len_id,
                         });
                     }
+                    RawInst::Memcmp {
+                        dst,
+                        lhs,
+                        rhs,
+                        len,
+                        line,
+                        col,
+                    } => {
+                        let lhs_id = resolve_val(&vals, &lhs, line, col)?;
+                        let rhs_id = resolve_val(&vals, &rhs, line, col)?;
+                        let len_id = resolve_val(&vals, &len, line, col)?;
+                        let id = define_val(&mut func, &mut vals, dst, Type::I32, line, col)?;
+                        insts.push(Inst::Memcmp {
+                            dst: id,
+                            lhs: lhs_id,
+                            rhs: rhs_id,
+                            len: len_id,
+                        });
+                    }
+                    RawInst::Memeq {
+                        dst,
+                        lhs,
+                        rhs,
+                        len,
+                        line,
+                        col,
+                    } => {
+                        let lhs_id = resolve_val(&vals, &lhs, line, col)?;
+                        let rhs_id = resolve_val(&vals, &rhs, line, col)?;
+                        let len_id = resolve_val(&vals, &len, line, col)?;
+                        let id = define_val(&mut func, &mut vals, dst, Type::Bool, line, col)?;
+                        insts.push(Inst::Memeq {
+                            dst: id,
+                            lhs: lhs_id,
+                            rhs: rhs_id,
+                            len: len_id,
+                        });
+                    }
                     RawInst::AtomicLoad {
                         dst,
                         ty,
@@ -1550,6 +1589,25 @@ pub(super) fn lower_raw_func_recovering(
                             dst: id,
                             stream: stream_id,
                             needle: needle_id,
+                        });
+                    }
+                    RawInst::StreamFindAny {
+                        dst,
+                        stream,
+                        needles,
+                        line,
+                        col,
+                    } => {
+                        let stream_id = resolve_val(&vals, &stream, line, col)?;
+                        let mut needle_ids = Vec::with_capacity(needles.len());
+                        for n in needles {
+                            needle_ids.push(resolve_val(&vals, &n, line, col)?);
+                        }
+                        let id = define_val(&mut func, &mut vals, dst, Type::U64, line, col)?;
+                        insts.push(Inst::StreamFindAny {
+                            dst: id,
+                            stream: stream_id,
+                            needles: needle_ids,
                         });
                     }
                     RawInst::RegionEnter {

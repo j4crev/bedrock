@@ -478,8 +478,35 @@ priv fn emit_ctz_u64(mut f: Function, bb: BlockId, mask: ValueId, mask_ty: IrTyp
     }
 }
 
-/// Lowers raw `stream_slice` + `stream_find_eq` into pure-IR widened OR-skip SIMD
-/// (`2×v64u8` / `4×v8u16` / `2×v16i32` / `4×v2i64`) + single wide + optional narrow + `ctz` + scalar tail.
+priv fn emit_vec_eq_any(mut f: Function, bb: BlockId, v: ValueId, vneedles: Vec<ValueId>, vec_ty: IrType) -> ValueId {
+    let acc = f.alloc_value(vec_ty)
+    f.push_inst(bb, .Icmp { dst: acc, op: .Eq, lhs: v, rhs: vneedles[0] })
+    for k in 1..vneedles.len() {
+        let eq = f.alloc_value(vec_ty)
+        f.push_inst(bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: vneedles[k] })
+        let merged = f.alloc_value(vec_ty)
+        f.push_inst(bb, .IntBin { dst: merged, op: .Or, lhs: acc, rhs: eq, flags: IntFlags {} })
+        acc = merged
+    }
+    acc
+}
+
+priv fn emit_scalar_eq_any(mut f: Function, bb: BlockId, v: ValueId, needles: Vec<ValueId>) -> ValueId {
+    let acc = f.alloc_value(.Bool)
+    f.push_inst(bb, .Icmp { dst: acc, op: .Eq, lhs: v, rhs: needles[0] })
+    for k in 1..needles.len() {
+        let eq = f.alloc_value(.Bool)
+        f.push_inst(bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: needles[k] })
+        let merged = f.alloc_value(.Bool)
+        f.push_inst(bb, .IntBin { dst: merged, op: .Or, lhs: acc, rhs: eq, flags: IntFlags {} })
+        acc = merged
+    }
+    acc
+}
+
+/// Lowers raw `stream_slice` + `stream_find_eq` / `stream_find_any` (1..=4 needles) into pure-IR
+/// widened OR-skip SIMD (`4×v64u8` / `4×v8u16` / `2×v16i32` / `4×v2i64`) + single wide + optional
+/// narrow + `ctz` + scalar tail.
 priv fn lower_simd_find_eq(
     mut f: Function,
     bi: u64,
@@ -488,7 +515,7 @@ priv fn lower_simd_find_eq(
     cont_bb: BlockId,
     base: ValueId,
     len: ValueId,
-    needle: ValueId,
+    needles: Vec<ValueId>,
     spec: FindSimdSpec,
     alias_region: Option<u32>,
     base_align: Option<u32>,
@@ -518,31 +545,39 @@ priv fn lower_simd_find_eq(
         .Some(c)
     } else { .None }
 
-    let lane_needle = if spec.elem_ty == spec.lane_ty {
-        needle
-    } else if spec.elem_ty is .Ptr {
-        let v = f.alloc_value(.I64)
-        prefix_insts.push(.PtrToInt { dst: v, dst_ty: .I64, src: needle }); prefix_locs.push(.None)
-        v
-    } else {
-        let v = f.alloc_value(spec.lane_ty)
-        prefix_insts.push(.Bitcast { dst: v, dst_ty: spec.lane_ty, src: needle }); prefix_locs.push(.None)
-        v
+    let lane_needles: Vec<ValueId> = []
+    let vneedles_wide: Vec<ValueId> = []
+    for needle in needles {
+        let ln = if spec.elem_ty == spec.lane_ty {
+            needle
+        } else if spec.elem_ty is .Ptr {
+            let v = f.alloc_value(.I64)
+            prefix_insts.push(.PtrToInt { dst: v, dst_ty: .I64, src: needle }); prefix_locs.push(.None)
+            v
+        } else {
+            let v = f.alloc_value(spec.lane_ty)
+            prefix_insts.push(.Bitcast { dst: v, dst_ty: spec.lane_ty, src: needle }); prefix_locs.push(.None)
+            v
+        }
+        lane_needles.push(ln)
+        let vw = f.alloc_value(spec.wide_vec)
+        prefix_insts.push(.VSplat { dst: vw, dst_ty: spec.wide_vec, val: ln }); prefix_locs.push(.None)
+        vneedles_wide.push(vw)
     }
-
-    let vneedle_wide = f.alloc_value(spec.wide_vec)
-    prefix_insts.push(.VSplat { dst: vneedle_wide, dst_ty: spec.wide_vec, val: lane_needle }); prefix_locs.push(.None)
 
     let c_nlanes = zero
     let c_nzero = c_wide_zero_mask
-    let vneedle_narrow = vneedle_wide
+    let vneedles_narrow: Vec<ValueId> = []
     if spec.has_narrow {
         c_nlanes = f.alloc_value(.U64)
         c_nzero = f.alloc_value(spec.narrow_mask_ty)
-        vneedle_narrow = f.alloc_value(spec.narrow_vec)
         prefix_insts.push(.IConst { dst: c_nlanes, ty: .U64, value: Int128.from_u64(spec.narrow_lanes) }); prefix_locs.push(.None)
         prefix_insts.push(.IConst { dst: c_nzero, ty: spec.narrow_mask_ty, value: Int128.zero() }); prefix_locs.push(.None)
-        prefix_insts.push(.VSplat { dst: vneedle_narrow, dst_ty: spec.narrow_vec, val: lane_needle }); prefix_locs.push(.None)
+        for ln in lane_needles {
+            let vn = f.alloc_value(spec.narrow_vec)
+            prefix_insts.push(.VSplat { dst: vn, dst_ty: spec.narrow_vec, val: ln }); prefix_locs.push(.None)
+            vneedles_narrow.push(vn)
+        }
     }
 
     let u_prep = f.add_block("find${tag}_u_prep")
@@ -610,8 +645,7 @@ priv fn lower_simd_find_eq(
         }
         let v = f.alloc_value(spec.wide_vec)
         f.push_inst(u_body, .Load { dst: v, ty: spec.wide_vec, addr: cur_p, attrs: wide_load_attrs })
-        let eq = f.alloc_value(spec.wide_vec)
-        f.push_inst(u_body, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: vneedle_wide })
+        let eq = emit_vec_eq_any(mut f, u_body, v, vneedles_wide, spec.wide_vec)
         eqs.push(eq)
     }
     let or01 = f.alloc_value(spec.wide_vec)
@@ -751,8 +785,7 @@ priv fn lower_simd_find_eq(
     let sp = emit_scaled_ptr(mut f, s_body, base, si, spec.elem_bytes, stride_const)
     let sv = f.alloc_value(spec.wide_vec)
     f.push_inst(s_body, .Load { dst: sv, ty: spec.wide_vec, addr: sp, attrs: wide_load_attrs })
-    let seq = f.alloc_value(spec.wide_vec)
-    f.push_inst(s_body, .Icmp { dst: seq, op: .Eq, lhs: sv, rhs: vneedle_wide })
+    let seq = emit_vec_eq_any(mut f, s_body, sv, vneedles_wide, spec.wide_vec)
     let smask = f.alloc_value(spec.wide_mask_ty)
     f.push_inst(s_body, .VBitmask { dst: smask, val: seq })
     let sfound = f.alloc_value(.Bool)
@@ -788,8 +821,7 @@ priv fn lower_simd_find_eq(
         let np = emit_scaled_ptr(mut f, n_body, base, ni, spec.elem_bytes, stride_const)
         let nv = f.alloc_value(spec.narrow_vec)
         f.push_inst(n_body, .Load { dst: nv, ty: spec.narrow_vec, addr: np, attrs: narrow_load_attrs })
-        let neq = f.alloc_value(spec.narrow_vec)
-        f.push_inst(n_body, .Icmp { dst: neq, op: .Eq, lhs: nv, rhs: vneedle_narrow })
+        let neq = emit_vec_eq_any(mut f, n_body, nv, vneedles_narrow, spec.narrow_vec)
         let nmask = f.alloc_value(spec.narrow_mask_ty)
         f.push_inst(n_body, .VBitmask { dst: nmask, val: neq })
         let nfound = f.alloc_value(.Bool)
@@ -822,8 +854,7 @@ priv fn lower_simd_find_eq(
     let tp = emit_scaled_ptr(mut f, t_body, base, ti, spec.elem_bytes, stride_const)
     let tv = f.alloc_value(spec.elem_ty)
     f.push_inst(t_body, .Load { dst: tv, ty: spec.elem_ty, addr: tp, attrs: scalar_load_attrs })
-    let teq = f.alloc_value(.Bool)
-    f.push_inst(t_body, .Icmp { dst: teq, op: .Eq, lhs: tv, rhs: needle })
+    let teq = emit_scalar_eq_any(mut f, t_body, tv, needles)
     let ti_next = f.alloc_value(.U64)
     f.push_inst(t_body, .IntBin { dst: ti_next, op: .Add, lhs: ti, rhs: one, flags: IntFlags { nuw: true } })
     f.set_term(t_body, .BrIf {
@@ -1043,7 +1074,7 @@ pub fn lower_streams_module(mut m: Module) {
         for b in m.functions[fi].blocks {
             for inst in b.insts {
                 match inst {
-                    .StreamReduce { .. } | .StreamCountEq { .. } | .StreamFindEq { .. } => has_stream = true
+                    .StreamReduce { .. } | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. } => has_stream = true
                     _ => {}
                 }
             }
@@ -1084,7 +1115,7 @@ pub fn lower_streams_module(mut m: Module) {
         while bi < m.functions[fi].blocks.len() {
             let sink_idx: Option<u64> = for ii in 0..m.functions[fi].blocks[bi].insts.len() {
                 match m.functions[fi].blocks[bi].insts[ii] {
-                    .StreamReduce { .. } | .StreamCountEq { .. } | .StreamFindEq { .. } => break .Some(ii)
+                    .StreamReduce { .. } | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. } => break .Some(ii)
                     _ => {}
                 }
             } else { .None }
@@ -1096,6 +1127,7 @@ pub fn lower_streams_module(mut m: Module) {
                 .StreamReduce { dst, stream, .. } => (stream, dst)
                 .StreamCountEq { dst, stream, .. } => (stream, dst)
                 .StreamFindEq { dst, stream, .. } => (stream, dst)
+                .StreamFindAny { dst, stream, .. } => (stream, dst)
                 _ => { bi += 1; continue }
             }
 
@@ -1150,7 +1182,28 @@ pub fn lower_streams_module(mut m: Module) {
                                 cont_bb,
                                 base,
                                 len,
-                                needle,
+                                [needle],
+                                spec,
+                                alias_region,
+                                align,
+                                tag,
+                            )
+                            bi += 1
+                            continue
+                        }
+                    } else if sink is .StreamFindAny { needles, .. } {
+                        if find_simd_spec(elem) is .Some(spec) {
+                            let tag = seq
+                            seq += 1
+                            lower_simd_find_eq(
+                                mut m.functions[fi],
+                                bi,
+                                move prefix_insts,
+                                move prefix_locs,
+                                cont_bb,
+                                base,
+                                len,
+                                needles.clone(),
                                 spec,
                                 alias_region,
                                 align,
@@ -1208,7 +1261,7 @@ pub fn lower_streams_module(mut m: Module) {
                     prefix_insts.push(.IConst { dst: z, ty: .U64, value: Int128.zero() }); prefix_locs.push(.None)
                     (z, IrType.U64)
                 }
-                .StreamFindEq { .. } => (limit_val, IrType.U64)
+                .StreamFindEq { .. } | .StreamFindAny { .. } => (limit_val, IrType.U64)
                 _ => (init_idx, IrType.U64)
             }
 
@@ -1307,6 +1360,15 @@ pub fn lower_streams_module(mut m: Module) {
                     m.functions[fi].push_inst(cur_bb, .Icmp { dst: eq, op: .Eq, lhs: elem_val, rhs: needle })
                     m.functions[fi].set_term(cur_bb, .BrIf {
                         cond: eq,
+                        then_target: BranchTarget { block: cont_bb, args: [idx_param] },
+                        else_target: BranchTarget { block: hdr_bb, args: [next_idx, acc_param] },
+                        loop_hint: LoopHint {},
+                    })
+                }
+                .StreamFindAny { needles, .. } => {
+                    let any_eq = emit_scalar_eq_any(mut m.functions[fi], cur_bb, elem_val, needles.clone())
+                    m.functions[fi].set_term(cur_bb, .BrIf {
+                        cond: any_eq,
                         then_target: BranchTarget { block: cont_bb, args: [idx_param] },
                         else_target: BranchTarget { block: hdr_bb, args: [next_idx, acc_param] },
                         loop_hint: LoopHint {},

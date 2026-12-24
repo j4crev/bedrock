@@ -80,18 +80,102 @@ priv fn record_icmp_fact(
     }
 }
 
+priv fn record_bool_fact(
+    mut facts: BoundsFacts,
+    cond: ValueId,
+    is_true: bool,
+    const_u64: Map<ValueId, u64>,
+    icmp_def: Map<ValueId, (IcmpOp, ValueId, ValueId)>,
+    bool_and: Map<ValueId, (ValueId, ValueId)>,
+    bool_or: Map<ValueId, (ValueId, ValueId)>,
+    depth: u64,
+) {
+    if depth >= 8u64 { return }
+    if is_true {
+        facts.proven_true.insert(cond)
+    } else {
+        facts.proven_false.insert(cond)
+    }
+    if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
+        let eff = if is_true { op } else { negate_icmp_op(op) }
+        record_icmp_fact(mut facts, eff, lhs, rhs, const_u64)
+        return
+    }
+    if is_true {
+        if bool_and.get_cloned(cond) is .Some((a, b)) {
+            record_bool_fact(mut facts, a, true, const_u64, icmp_def, bool_and, bool_or, depth + 1u64)
+            record_bool_fact(mut facts, b, true, const_u64, icmp_def, bool_and, bool_or, depth + 1u64)
+        }
+    } else if bool_or.get_cloned(cond) is .Some((a, b)) {
+        record_bool_fact(mut facts, a, false, const_u64, icmp_def, bool_and, bool_or, depth + 1u64)
+        record_bool_fact(mut facts, b, false, const_u64, icmp_def, bool_and, bool_or, depth + 1u64)
+    }
+}
+
+priv fn check_subslice_ult(
+    facts: BoundsFacts,
+    a: ValueId,
+    b: ValueId,
+    add_dyn: Map<ValueId, (ValueId, ValueId)>,
+    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
+) -> bool {
+    if add_dyn.get_cloned(a) is .Some((x, y)) {
+        for entry in sub_dyn {
+            let (end_v, sub_v, st) = entry
+            let end_le_b = end_v == b || facts.ule.contains(pair_key(end_v, b))
+            if !end_le_b { continue }
+            let st_le_end = st == end_v || facts.ule.contains(pair_key(st, end_v))
+            if !st_le_end { continue }
+            if st == x && facts.ult.contains(pair_key(y, sub_v)) {
+                return true
+            }
+            if st == y && facts.ult.contains(pair_key(x, sub_v)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_subslice_ule(
+    facts: BoundsFacts,
+    a: ValueId,
+    b: ValueId,
+    add_dyn: Map<ValueId, (ValueId, ValueId)>,
+    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
+) -> bool {
+    if add_dyn.get_cloned(a) is .Some((x, y)) {
+        for entry in sub_dyn {
+            let (end_v, sub_v, st) = entry
+            let end_le_b = end_v == b || facts.ule.contains(pair_key(end_v, b))
+            if !end_le_b { continue }
+            let st_le_end = st == end_v || facts.ule.contains(pair_key(st, end_v))
+            if !st_le_end { continue }
+            if st == x && (y == sub_v || facts.ule.contains(pair_key(y, sub_v))) {
+                return true
+            }
+            if st == y && (x == sub_v || facts.ule.contains(pair_key(x, sub_v))) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn is_icmp_provably_false(
     facts: BoundsFacts,
     op: IcmpOp,
     lhs: ValueId,
     rhs: ValueId,
     const_u64: Map<ValueId, u64>,
+    add_dyn: Map<ValueId, (ValueId, ValueId)>,
+    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
 ) -> bool {
     // An icmp is provably false iff its negation is provably true.
     match op {
         .Uge => {
             // False iff lhs <u rhs
-            if facts.ult.contains(pair_key(lhs, rhs)) { return true }
+            if facts.ult.contains(pair_key(lhs, rhs)) || check_subslice_ult(facts, lhs, rhs, add_dyn, sub_dyn) { return true }
             if const_u64.get_cloned(lhs) is .Some(lv) {
                 if lv == 0u64 && facts.nonzero.contains(rhs) { return true }
             }
@@ -99,11 +183,11 @@ priv fn is_icmp_provably_false(
         }
         .Ugt => {
             // False iff lhs <=u rhs
-            lhs == rhs || facts.ule.contains(pair_key(lhs, rhs))
+            lhs == rhs || facts.ule.contains(pair_key(lhs, rhs)) || check_subslice_ule(facts, lhs, rhs, add_dyn, sub_dyn)
         }
         .Ult => {
             // False iff rhs <=u lhs
-            if lhs == rhs || facts.ule.contains(pair_key(rhs, lhs)) { return true }
+            if lhs == rhs || facts.ule.contains(pair_key(rhs, lhs)) || check_subslice_ule(facts, rhs, lhs, add_dyn, sub_dyn) { return true }
             // `x <u 1` is false when `x != 0`
             if const_u64.get_cloned(rhs) is .Some(rv) {
                 if rv == 1u64 && facts.nonzero.contains(lhs) { return true }
@@ -112,7 +196,7 @@ priv fn is_icmp_provably_false(
         }
         .Ule => {
             // False iff rhs <u lhs
-            if facts.ult.contains(pair_key(rhs, lhs)) { return true }
+            if facts.ult.contains(pair_key(rhs, lhs)) || check_subslice_ult(facts, rhs, lhs, add_dyn, sub_dyn) { return true }
             if const_u64.get_cloned(rhs) is .Some(rv) {
                 if rv == 0u64 && facts.nonzero.contains(lhs) { return true }
             }
@@ -141,6 +225,36 @@ priv fn is_icmp_provably_false(
     }
 }
 
+priv fn is_bool_provably_false(
+    facts: BoundsFacts,
+    cond: ValueId,
+    const_bool: Map<ValueId, bool>,
+    const_u64: Map<ValueId, u64>,
+    icmp_def: Map<ValueId, (IcmpOp, ValueId, ValueId)>,
+    bool_and: Map<ValueId, (ValueId, ValueId)>,
+    bool_or: Map<ValueId, (ValueId, ValueId)>,
+    add_dyn: Map<ValueId, (ValueId, ValueId)>,
+    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
+    depth: u64,
+) -> bool {
+    if depth >= 8u64 { return false }
+    if (const_bool.get_cloned(cond) ?? true) == false || facts.proven_false.contains(cond) {
+        return true
+    }
+    if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
+        return is_icmp_provably_false(facts, op, lhs, rhs, const_u64, add_dyn, sub_dyn)
+    }
+    if bool_and.get_cloned(cond) is .Some((a, b)) {
+        return is_bool_provably_false(facts, a, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, depth + 1u64)
+            || is_bool_provably_false(facts, b, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, depth + 1u64)
+    }
+    if bool_or.get_cloned(cond) is .Some((a, b)) {
+        return is_bool_provably_false(facts, a, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, depth + 1u64)
+            && is_bool_provably_false(facts, b, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, depth + 1u64)
+    }
+    false
+}
+
 priv fn bounds_dfs_block(
     mut f: Function,
     bi: u64,
@@ -148,6 +262,10 @@ priv fn bounds_dfs_block(
     const_bool: Map<ValueId, bool>,
     const_u64: Map<ValueId, u64>,
     icmp_def: Map<ValueId, (IcmpOp, ValueId, ValueId)>,
+    bool_and: Map<ValueId, (ValueId, ValueId)>,
+    bool_or: Map<ValueId, (ValueId, ValueId)>,
+    add_dyn: Map<ValueId, (ValueId, ValueId)>,
+    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
     mut facts: BoundsFacts,
 ) -> bool {
     let removed_any = false
@@ -161,31 +279,17 @@ priv fn bounds_dfs_block(
         let iloc: Option<SourceLoc> = if ii < old_locs.len() { old_locs[ii].clone() } else { .None }
         match old_insts[ii] {
             .TrapIf { cond, .. } => {
-                let proven_false = (const_bool.get_cloned(cond) ?? true) == false || facts.proven_false.contains(cond)
-                if !proven_false {
-                    if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
-                        if is_icmp_provably_false(facts, op, lhs, rhs, const_u64) {
-                            proven_false = true
-                        }
-                    }
-                }
-                if proven_false {
+                if is_bool_provably_false(facts, cond, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, 0u64) {
                     removed_any = true
                     removed_in_blk = true
                 } else {
-                    facts.proven_false.insert(cond)
-                    if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
-                        record_icmp_fact(mut facts, negate_icmp_op(op), lhs, rhs, const_u64)
-                    }
+                    record_bool_fact(mut facts, cond, false, const_u64, icmp_def, bool_and, bool_or, 0u64)
                     kept.push(old_insts[ii].clone())
                     kept_locs.push(iloc)
                 }
             }
             .Assume { cond } => {
-                facts.proven_true.insert(cond)
-                if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
-                    record_icmp_fact(mut facts, op, lhs, rhs, const_u64)
-                }
+                record_bool_fact(mut facts, cond, true, const_u64, icmp_def, bool_and, bool_or, 0u64)
                 kept.push(old_insts[ii].clone())
                 kept_locs.push(iloc)
             }
@@ -212,20 +316,14 @@ priv fn bounds_dfs_block(
                 let eb = else_target.block.id.to_u64()
                 if tb != eb {
                     if child == tb {
-                        child_facts.proven_true.insert(cond)
-                        if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
-                            record_icmp_fact(mut child_facts, op, lhs, rhs, const_u64)
-                        }
+                        record_bool_fact(mut child_facts, cond, true, const_u64, icmp_def, bool_and, bool_or, 0u64)
                     } else if child == eb {
-                        child_facts.proven_false.insert(cond)
-                        if icmp_def.get_cloned(cond) is .Some((op, lhs, rhs)) {
-                            record_icmp_fact(mut child_facts, negate_icmp_op(op), lhs, rhs, const_u64)
-                        }
+                        record_bool_fact(mut child_facts, cond, false, const_u64, icmp_def, bool_and, bool_or, 0u64)
                     }
                 }
             }
         }
-        if bounds_dfs_block(mut f, child, dom, const_bool, const_u64, icmp_def, mut child_facts) {
+        if bounds_dfs_block(mut f, child, dom, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, mut child_facts) {
             removed_any = true
         }
     }
@@ -252,7 +350,22 @@ pub fn eliminate_redundant_traps(mut m: Module) -> bool {
         let const_bool: Map<ValueId, bool> = Map.new()
         let const_u64: Map<ValueId, u64> = Map.new()
         let icmp_def: Map<ValueId, (IcmpOp, ValueId, ValueId)> = Map.new()
-        for blk in m.functions[fi].blocks {
+        let bool_and: Map<ValueId, (ValueId, ValueId)> = Map.new()
+        let bool_or: Map<ValueId, (ValueId, ValueId)> = Map.new()
+        let add_dyn: Map<ValueId, (ValueId, ValueId)> = Map.new()
+        let sub_dyn: Vec<(ValueId, ValueId, ValueId)> = []
+        let facts = BoundsFacts {
+            proven_false: Set.new(),
+            proven_true: Set.new(),
+            ult: Set.new(),
+            ule: Set.new(),
+            slt: Set.new(),
+            sle: Set.new(),
+            nonzero: Set.new(),
+        }
+        let dom = compute_dom_tree(m.functions[fi])
+        for bi_rpo in dom.rpo {
+            let blk = m.functions[fi].blocks[bi_rpo]
             for inst in blk.insts {
                 match inst {
                     .IConst { dst, ty, value } => {
@@ -267,22 +380,71 @@ pub fn eliminate_redundant_traps(mut m: Module) -> bool {
                             icmp_def.insert(dst, (op, lhs, rhs))
                         }
                     }
+                    .IntBin { dst, op: .And, lhs, rhs, .. } => {
+                        if m.functions[fi].value_types[dst.id.to_u64()] is .Bool {
+                            bool_and.insert(dst, (lhs, rhs))
+                        }
+                    }
+                    .IntBin { dst, op: .Or, lhs, rhs, .. } => {
+                        if m.functions[fi].value_types[dst.id.to_u64()] is .Bool {
+                            bool_or.insert(dst, (lhs, rhs))
+                        }
+                    }
+                    .IntBin { dst, op: .Add, lhs, rhs, .. } => {
+                        add_dyn.insert(dst, (lhs, rhs))
+                    }
+                    .IntBin { dst, op: .Sub, lhs, rhs, .. } => {
+                        sub_dyn.push((lhs, dst, rhs))
+                    }
+                    .Select { dst, cond, on_true, on_false } => {
+                        if icmp_def.get_cloned(cond) is .Some((op, l, r)) {
+                            match op {
+                                .Ult | .Ule => {
+                                    if l == on_true && r == on_false {
+                                        let _ = facts.ule.insert(pair_key(dst, l))
+                                        let _ = facts.ule.insert(pair_key(dst, r))
+                                    } else if l == on_false && r == on_true {
+                                        let _ = facts.ule.insert(pair_key(l, dst))
+                                        let _ = facts.ule.insert(pair_key(r, dst))
+                                    }
+                                }
+                                .Ugt | .Uge => {
+                                    if l == on_false && r == on_true {
+                                        let _ = facts.ule.insert(pair_key(dst, l))
+                                        let _ = facts.ule.insert(pair_key(dst, r))
+                                    } else if l == on_true && r == on_false {
+                                        let _ = facts.ule.insert(pair_key(l, dst))
+                                        let _ = facts.ule.insert(pair_key(r, dst))
+                                    }
+                                }
+                                .Slt | .Sle => {
+                                    if l == on_true && r == on_false {
+                                        let _ = facts.sle.insert(pair_key(dst, l))
+                                        let _ = facts.sle.insert(pair_key(dst, r))
+                                    } else if l == on_false && r == on_true {
+                                        let _ = facts.sle.insert(pair_key(l, dst))
+                                        let _ = facts.sle.insert(pair_key(r, dst))
+                                    }
+                                }
+                                .Sgt | .Sge => {
+                                    if l == on_false && r == on_true {
+                                        let _ = facts.sle.insert(pair_key(dst, l))
+                                        let _ = facts.sle.insert(pair_key(dst, r))
+                                    } else if l == on_true && r == on_false {
+                                        let _ = facts.sle.insert(pair_key(l, dst))
+                                        let _ = facts.sle.insert(pair_key(r, dst))
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
 
-        let dom = compute_dom_tree(m.functions[fi])
-        let facts = BoundsFacts {
-            proven_false: Set.new(),
-            proven_true: Set.new(),
-            ult: Set.new(),
-            ule: Set.new(),
-            slt: Set.new(),
-            sle: Set.new(),
-            nonzero: Set.new(),
-        }
-        if bounds_dfs_block(mut m.functions[fi], 0u64, dom, const_bool, const_u64, icmp_def, mut facts) {
+        if bounds_dfs_block(mut m.functions[fi], 0u64, dom, const_bool, const_u64, icmp_def, bool_and, bool_or, add_dyn, sub_dyn, mut facts) {
             any_removed = true
         }
     }

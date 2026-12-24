@@ -69,7 +69,9 @@ typedef enum BedrockOptLevel {
     /** `-O3`: aggressive speed optimizations. */
     BEDROCK_OPT_SPEED   = 4,
     /** `-Os`: optimize for binary size. */
-    BEDROCK_OPT_SIZE    = 5
+    BEDROCK_OPT_SIZE     = 5,
+    /** `-Oz`: aggressively minimize binary size. */
+    BEDROCK_OPT_SIZE_MIN = 6
 } BedrockOptLevel;
 
 /** Target C ABI selector for layout calculation and C FFI wrapper generation. */
@@ -135,6 +137,8 @@ typedef struct BedrockBuildOptions {
     uint32_t           pgo_mode;
     /** Optional PGO path (output dir for `BEDROCK_PGO_GENERATE`, or `.profdata` file for `BEDROCK_PGO_USE`). */
     const char        *pgo_path;
+    /** Strip symbol tables from linked executables/shared libraries (`-Wl,-s`/`-Wl,-S`; ignored with `debug_info`). */
+    bool               strip;
 } BedrockBuildOptions;
 
 /** Incremental compilation statistics returned by `bedrock_build()`. */

@@ -201,6 +201,7 @@ fn inline_small_self_recursive_functions(module: &mut Module) {
                 let orig_term = std::mem::replace(&mut func.blocks[bi].term, Term::Unreachable);
                 let orig_term_loc = func.blocks[bi].term_loc.take();
                 let orig_loop_hint = func.blocks[bi].loop_hint.take();
+                let orig_branch_hint = func.blocks[bi].branch_hint.take();
 
                 let mut prefix_insts = Vec::with_capacity(ci);
                 let mut prefix_locs = Vec::with_capacity(ci);
@@ -234,6 +235,7 @@ fn inline_small_self_recursive_functions(module: &mut Module) {
                 cont_block.set_insts_with_locs(suffix_insts, suffix_locs);
                 cont_block.term_loc = orig_term_loc;
                 cont_block.loop_hint = orig_loop_hint;
+                cont_block.branch_hint = orig_branch_hint;
                 func.blocks.push(cont_block);
 
                 // Remap values and blocks of `orig` into `func`.
@@ -338,6 +340,7 @@ fn inline_small_self_recursive_functions(module: &mut Module) {
                     func.blocks[dst_bi].term_loc =
                         src_blk.term_loc.clone().or_else(|| call_loc.clone());
                     func.blocks[dst_bi].loop_hint = src_blk.loop_hint;
+                    func.blocks[dst_bi].branch_hint = src_blk.branch_hint;
                 }
 
                 // Suffix of `bi` moved into `cont_id`; scan it in the same round for sibling self-calls.
@@ -411,6 +414,7 @@ fn can_self_inline(func: &Function, fi: usize) -> bool {
                     | Inst::StreamReduce { .. }
                     | Inst::StreamCountEq { .. }
                     | Inst::StreamFindEq { .. }
+                    | Inst::StreamFindAny { .. }
             ) {
                 return false;
             }
@@ -527,6 +531,7 @@ fn inline_tail_calls_and_eliminate_self_tail_calls(module: &mut Module) {
                     func.blocks[bi].term_loc =
                         callee.blocks[0].term_loc.clone().or(caller_term_loc);
                     func.blocks[bi].loop_hint = callee.blocks[0].loop_hint;
+                    func.blocks[bi].branch_hint = callee.blocks[0].branch_hint;
                 }
             }
         }
@@ -723,6 +728,7 @@ fn can_inline_single_block_tail(callee: &Function, callee_idx: usize, max_insts:
                 | Inst::StreamReduce { .. }
                 | Inst::StreamCountEq { .. }
                 | Inst::StreamFindEq { .. }
+                | Inst::StreamFindAny { .. }
         )
     })
 }
@@ -754,6 +760,7 @@ pub(crate) fn can_inline_single_block(callee: &Function, max_insts: usize) -> bo
                 | Inst::StreamReduce { .. }
                 | Inst::StreamCountEq { .. }
                 | Inst::StreamFindEq { .. }
+                | Inst::StreamFindAny { .. }
         )
     })
 }

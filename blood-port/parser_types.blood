@@ -34,6 +34,7 @@ pub struct RawDataDecl {
     pub linkage: DataLinkage
     pub thread_local: bool
     pub writable: bool
+    pub unnamed_addr: bool = false
     pub align: u32
     pub items: Vec<RawDataInit>
     pub span: Span
@@ -91,6 +92,8 @@ pub enum RawInst {
     Memcpy { dst: str, src: str, len: str, span: Span }
     Memmove { dst: str, src: str, len: str, span: Span }
     Memset { dst: str, val: str, len: str, span: Span }
+    Memcmp { dst: str, lhs: str, rhs: str, len: str, span: Span }
+    Memeq { dst: str, lhs: str, rhs: str, len: str, span: Span }
     AtomicLoad { dst: str, ty: IrType, addr: str, order: MemOrder, span: Span }
     AtomicStore { ty: IrType, addr: str, val: str, order: MemOrder, span: Span }
     AtomicRmw { dst: str, op: AtomicRmwOp, addr: str, val: str, order: MemOrder, span: Span }
@@ -113,6 +116,7 @@ pub enum RawInst {
     StreamReduce { dst: str, stream: str, init: str, func: str, env: Vec<str>, span: Span }
     StreamCountEq { dst: str, stream: str, needle: str, span: Span }
     StreamFindEq { dst: str, stream: str, needle: str, span: Span }
+    StreamFindAny { dst: str, stream: str, needles: Vec<str>, span: Span }
     RegionEnter { dst: str, allocator: Option<str>, deallocator: Option<str>, span: Span }
     RegionAlloc { dst: str, reg: str, size: str, align: u32, span: Span }
     RegionExit { reg: str, span: Span }
@@ -341,24 +345,33 @@ pub fn Parser.parse_opt_param_attr(mut p: Parser) -> Option<ParamAttr> fails { I
     if p.eat_ident("noundef") {
         return .Some(.NoUndef)
     }
-    if p.eat_ident("noalias") {
+    let is_noalias = p.eat_ident("noalias")
+    let is_nocapture = if !is_noalias { p.eat_ident("nocapture") } else { false }
+    if is_noalias || is_nocapture {
         let readonly = false
+        let writeonly = false
+        let nocapture = is_nocapture
         let nonnull = false
         let deref: Option<u32> = .None
         if p.tokens[p.pos].kind is .LParen {
             p.pos += 1
             while !(p.tokens[p.pos].kind is .RParen) {
                 let sp = p.peek_span()
-                let k = p.expect_ident("noalias modifier")?
+                let k = p.expect_ident("pointer attribute modifier")?
                 if k == "readonly" { readonly = true }
+                else if k == "writeonly" { writeonly = true }
+                else if k == "nocapture" && is_noalias { nocapture = true }
                 else if k == "nonnull" { nonnull = true }
                 else if k == "deref" { p.expect_eq()?; deref = .Some(p.parse_u64_lit()?.to_u32()) }
-                else { fail IrError { code: "E_PARSE", message: "unknown noalias modifier `$k`", span: .Some(sp) } }
+                else { fail IrError { code: "E_PARSE", message: "unknown pointer attribute modifier `$k`", span: .Some(sp) } }
                 if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
             }
             p.expect_rparen()?
         }
-        return .Some(.NoAlias { readonly, nonnull, deref })
+        if is_noalias {
+            return .Some(.NoAlias { readonly, writeonly, nocapture, nonnull, deref })
+        }
+        return .Some(.NoCapture { readonly, writeonly, nonnull, deref })
     }
     .None
 }
@@ -432,40 +445,52 @@ pub fn Parser.parse_mem_order(mut p: Parser) -> MemOrder fails { IrError } {
 
 pub fn Parser.parse_opt_loop_hint(mut p: Parser) -> LoopHint fails { IrError } {
     let h = LoopHint {}
-    if !(p.tokens[p.pos].kind is .LBracket) { return h }
-    p.pos += 1
-    let kw = p.expect_ident("`loop`")?
-    if kw != "loop" { fail IrError { code: "E_PARSE", message: "expected `loop(...)`", span: .Some(p.peek_span()) } }
-    p.expect_lparen()?
-    while !(p.tokens[p.pos].kind is .RParen) {
-        let sp = p.peek_span()
-        let k = p.expect_ident("loop hint")?
-        if k == "parallel" { h.parallel = true }
-        else if k == "vectorize" {
-            if p.tokens[p.pos].kind is .Eq {
-                p.pos += 1
-                if p.eat_ident("true") { h.vectorize = .Some(true) }
-                else if p.eat_ident("false") { h.vectorize = .Some(false) }
-                else { fail IrError { code: "E_PARSE", message: "expected true/false", span: .Some(p.peek_span()) } }
+    while p.tokens[p.pos].kind is .LBracket {
+        p.pos += 1
+        while !(p.tokens[p.pos].kind is .RBracket) {
+            let sp = p.peek_span()
+            let kw = p.expect_ident("branch attribute")?
+            if kw == "likely" {
+                h.branch_hint = .Likely
+            } else if kw == "unlikely" {
+                h.branch_hint = .Unlikely
+            } else if kw == "loop" {
+                p.expect_lparen()?
+                while !(p.tokens[p.pos].kind is .RParen) {
+                    let ksp = p.peek_span()
+                    let k = p.expect_ident("loop hint")?
+                    if k == "parallel" { h.parallel = true }
+                    else if k == "vectorize" {
+                        if p.tokens[p.pos].kind is .Eq {
+                            p.pos += 1
+                            if p.eat_ident("true") { h.vectorize = .Some(true) }
+                            else if p.eat_ident("false") { h.vectorize = .Some(false) }
+                            else { fail IrError { code: "E_PARSE", message: "expected true/false", span: .Some(p.peek_span()) } }
+                        } else {
+                            h.vectorize = .Some(true)
+                        }
+                    } else if k == "vectorize_width" {
+                        p.expect_eq()?; h.vectorize_width = .Some(p.parse_u64_lit()?.to_u32())
+                    } else if k == "interleave" {
+                        p.expect_eq()?; h.interleave_count = .Some(p.parse_u64_lit()?.to_u32())
+                    } else if k == "unroll" {
+                        p.expect_eq()?
+                        if p.eat_ident("disable") { h.unroll = .Some(.Disable) }
+                        else if p.eat_ident("full") { h.unroll = .Some(.Full) }
+                        else { h.unroll = .Some(.Count { n: p.parse_u64_lit()?.to_u32() }) }
+                    } else {
+                        fail IrError { code: "E_PARSE", message: "unknown loop hint `$k`", span: .Some(ksp) }
+                    }
+                    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+                }
+                p.expect_rparen()?
             } else {
-                h.vectorize = .Some(true)
+                fail IrError { code: "E_PARSE", message: "expected `loop(...)`, `likely`, or `unlikely`, got `$kw`", span: .Some(sp) }
             }
-        } else if k == "vectorize_width" {
-            p.expect_eq()?; h.vectorize_width = .Some(p.parse_u64_lit()?.to_u32())
-        } else if k == "interleave" {
-            p.expect_eq()?; h.interleave_count = .Some(p.parse_u64_lit()?.to_u32())
-        } else if k == "unroll" {
-            p.expect_eq()?
-            if p.eat_ident("disable") { h.unroll = .Some(.Disable) }
-            else if p.eat_ident("full") { h.unroll = .Some(.Full) }
-            else { h.unroll = .Some(.Count { n: p.parse_u64_lit()?.to_u32() }) }
-        } else {
-            fail IrError { code: "E_PARSE", message: "unknown loop hint `$k`", span: .Some(sp) }
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
         }
-        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        p.expect_rbracket()?
     }
-    p.expect_rparen()?
-    p.expect_rbracket()?
     h
 }
 

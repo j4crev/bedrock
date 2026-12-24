@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    AtomicRmwOp, Block, BlockId, BranchTarget, Callee, DataDecl, DataId, DataInit, DataLinkage,
-    DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar, ExternFn,
-    ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage, FuncId,
-    Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs, MemOrder,
-    Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem, TbaaTypeDecl,
-    TbaaTypeId, Term, Type, ValueId,
+    AtomicRmwOp, Block, BlockId, BranchHint, BranchTarget, Callee, DataDecl, DataId, DataInit,
+    DataLinkage, DebugField, DebugTypeDecl, DebugTypeId, DebugTypeKind, DebugTypeRef, DebugVar,
+    ExternFn, ExternId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp, FnAttrs, FnLinkage,
+    FuncId, Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, IntFlags, LoopHint, MemAttrs,
+    MemOrder, Module, OverflowOp, ParamAttr, SoaField, SoaId, SoaSchema, SourceLoc, StreamElem,
+    TbaaTypeDecl, TbaaTypeId, Term, Type, ValueId,
 };
 use crate::ssa::{SsaBuilder, SsaError, VarId};
 
@@ -61,6 +61,7 @@ impl ModuleBuilder {
             linkage,
             writable,
             thread_local: false,
+            unnamed_addr: false,
             align,
             items,
         });
@@ -85,6 +86,7 @@ impl ModuleBuilder {
             linkage,
             writable,
             thread_local: true,
+            unnamed_addr: false,
             align,
             items,
         });
@@ -106,6 +108,7 @@ impl ModuleBuilder {
             linkage: DataLinkage::Extern,
             writable,
             thread_local: false,
+            unnamed_addr: false,
             align: 1,
             items: Vec::new(),
         });
@@ -127,6 +130,7 @@ impl ModuleBuilder {
             linkage: DataLinkage::Extern,
             writable,
             thread_local: true,
+            unnamed_addr: false,
             align: 1,
             items: Vec::new(),
         });
@@ -147,8 +151,14 @@ impl ModuleBuilder {
         };
         let owned = bytes.to_vec();
         let id = self.declare_data(name, owned.clone(), false);
+        self.module.data[id.0 as usize].unnamed_addr = true;
         self.interned_data.insert(owned, id);
         id
+    }
+
+    /// Marks a read-only non-TLS data declaration as `unnamed_addr` for linker string/constant merging.
+    pub fn set_data_unnamed_addr(&mut self, id: DataId, unnamed_addr: bool) {
+        self.module.data[id.0 as usize].unnamed_addr = unnamed_addr;
     }
 
     /// Interns a NUL-terminated UTF-8 C string, deduplicating identical strings across the module.
@@ -861,6 +871,16 @@ impl FnBuilder {
         mb.func_mut(self.func_id).blocks[block.0 as usize].loop_hint = hint;
     }
 
+    /// Attaches a `[likely]` / `[unlikely]` branch-weight hint to `block`'s `br_if` terminator.
+    pub fn set_branch_hint(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        hint: Option<BranchHint>,
+    ) {
+        mb.func_mut(self.func_id).blocks[block.0 as usize].branch_hint = hint;
+    }
+
     pub fn icmp(
         &self,
         mb: &mut ModuleBuilder,
@@ -1158,6 +1178,38 @@ impl FnBuilder {
         f.blocks[block.0 as usize]
             .insts
             .push(Inst::Memset { dst, val, len });
+    }
+
+    pub fn memcmp(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        lhs: ValueId,
+        rhs: ValueId,
+        len: ValueId,
+    ) -> ValueId {
+        let f = mb.func_mut(self.func_id);
+        let dst = f.alloc_value(Type::I32, None);
+        f.blocks[block.0 as usize]
+            .insts
+            .push(Inst::Memcmp { dst, lhs, rhs, len });
+        dst
+    }
+
+    pub fn memeq(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        lhs: ValueId,
+        rhs: ValueId,
+        len: ValueId,
+    ) -> ValueId {
+        let f = mb.func_mut(self.func_id);
+        let dst = f.alloc_value(Type::Bool, None);
+        f.blocks[block.0 as usize]
+            .insts
+            .push(Inst::Memeq { dst, lhs, rhs, len });
+        dst
     }
 
     pub fn vsplat(
@@ -1874,6 +1926,23 @@ impl FnBuilder {
             dst,
             stream,
             needle,
+        });
+        dst
+    }
+
+    pub fn stream_find_any(
+        &self,
+        mb: &mut ModuleBuilder,
+        block: BlockId,
+        stream: ValueId,
+        needles: Vec<ValueId>,
+    ) -> ValueId {
+        let f = mb.func_mut(self.func_id);
+        let dst = f.alloc_value(Type::U64, None);
+        f.blocks[block.0 as usize].insts.push(Inst::StreamFindAny {
+            dst,
+            stream,
+            needles,
         });
         dst
     }
@@ -3248,6 +3317,38 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
+    pub fn stream_find_any(&mut self, stream: ValueId, needles: Vec<ValueId>) -> ValueId {
+        let bb = self.bb();
+        let stream = self.ssa.resolve_val(stream);
+        let needles = needles
+            .into_iter()
+            .map(|n| self.ssa.resolve_val(n))
+            .collect();
+        let v = self.fb.stream_find_any(self.mb, bb, stream, needles);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    pub fn memcmp(&mut self, lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId {
+        let bb = self.bb();
+        let lhs = self.ssa.resolve_val(lhs);
+        let rhs = self.ssa.resolve_val(rhs);
+        let len = self.ssa.resolve_val(len);
+        let v = self.fb.memcmp(self.mb, bb, lhs, rhs, len);
+        self.attach_last_loc(bb);
+        v
+    }
+
+    pub fn memeq(&mut self, lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId {
+        let bb = self.bb();
+        let lhs = self.ssa.resolve_val(lhs);
+        let rhs = self.ssa.resolve_val(rhs);
+        let len = self.ssa.resolve_val(len);
+        let v = self.fb.memeq(self.mb, bb, lhs, rhs, len);
+        self.attach_last_loc(bb);
+        v
+    }
+
     pub fn region_enter(&mut self) -> ValueId {
         let bb = self.bb();
         let v = self.fb.region_enter(self.mb, bb);
@@ -3306,6 +3407,38 @@ impl<'m> IrBuilder<'m> {
     pub fn set_loop_hint(&mut self, hint: LoopHint) {
         let bb = self.bb();
         self.fb.set_loop_hint(self.mb, bb, Some(hint));
+    }
+
+    /// Attaches a `[likely]` / `[unlikely]` branch-weight hint to the current block's `br_if` terminator.
+    pub fn set_branch_hint(&mut self, hint: BranchHint) {
+        let bb = self.bb();
+        self.fb.set_branch_hint(self.mb, bb, Some(hint));
+    }
+
+    /// Emits `br_if` marked `[likely]` (true branch is hot, false branch is cold).
+    pub fn br_if_likely(
+        &mut self,
+        cond: ValueId,
+        then_block: BlockId,
+        then_args: Vec<ValueId>,
+        else_block: BlockId,
+        else_args: Vec<ValueId>,
+    ) {
+        self.set_branch_hint(BranchHint::Likely);
+        self.br_if(cond, then_block, then_args, else_block, else_args);
+    }
+
+    /// Emits `br_if` marked `[unlikely]` (true branch is cold, false branch is hot).
+    pub fn br_if_unlikely(
+        &mut self,
+        cond: ValueId,
+        then_block: BlockId,
+        then_args: Vec<ValueId>,
+        else_block: BlockId,
+        else_args: Vec<ValueId>,
+    ) {
+        self.set_branch_hint(BranchHint::Unlikely);
+        self.br_if(cond, then_block, then_args, else_block, else_args);
     }
 
     pub fn br_if(

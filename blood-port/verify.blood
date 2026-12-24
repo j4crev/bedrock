@@ -344,6 +344,9 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
         if !is_power_of_two(d.align) {
             push_verr(mut errs, "E_VERIFY_ALIGN", "data `@${d.name}` align ${d.align} is not a power of two")
         }
+        if d.unnamed_addr && (d.writable || d.thread_local || (d.linkage is .Extern)) {
+            push_verr(mut errs, "E_VERIFY_DATA", "data `@${d.name}`: `unnamed_addr` is only valid on defined read-only non-TLS data")
+        }
         for item in d.items {
             if item is .SymAddr { target, .. } {
                 match target {
@@ -593,6 +596,35 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
                     .TrapIf { cond, .. } | .Assume { cond } => {
                         if !(check_val_type(f, cond, mut errs, ctx) is .Bool) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: condition must be bool") }
                     }
+                    .Memcmp { dst, lhs, rhs, len } => {
+                        if !(check_val_type(f, lhs, mut errs, ctx) is .Ptr) || !(check_val_type(f, rhs, mut errs, ctx) is .Ptr) || !(check_val_type(f, len, mut errs, ctx) is .U64) || !(check_val_type(f, dst, mut errs, ctx) is .I32) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: memcmp requires (ptr, ptr, u64) -> i32")
+                        }
+                    }
+                    .Memeq { dst, lhs, rhs, len } => {
+                        if !(check_val_type(f, lhs, mut errs, ctx) is .Ptr) || !(check_val_type(f, rhs, mut errs, ctx) is .Ptr) || !(check_val_type(f, len, mut errs, ctx) is .U64) || !(check_val_type(f, dst, mut errs, ctx) is .Bool) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: memeq requires (ptr, ptr, u64) -> bool")
+                        }
+                    }
+                    .StreamFindAny { dst, stream, needles } => {
+                        let st = check_val_type(f, stream, mut errs, ctx)
+                        if st is .Stream { elem } {
+                            let et = elem.to_type()
+                            if needles.len() < 2 || needles.len() > 4 {
+                                push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: stream_find_any requires 2..=4 needles")
+                            }
+                            for n in needles {
+                                if check_val_type(f, n, mut errs, ctx) != et {
+                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: stream_find_any needle type mismatch")
+                                }
+                            }
+                            if !(check_val_type(f, dst, mut errs, ctx) is .U64) {
+                                push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: stream_find_any must return u64")
+                            }
+                        } else {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: stream_find_any requires stream operand")
+                        }
+                    }
                     .RegionAlloc { reg, size, align, .. } => {
                         if !(check_val_type(f, reg, mut errs, ctx) is .Region) { push_verr(mut errs, "E_VERIFY_REGION", "$ctx: region_alloc requires `region` handle") }
                         if !(check_val_type(f, size, mut errs, ctx) is .U64) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: region_alloc size must be u64") }
@@ -656,7 +688,12 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
                         }
                     }
                 }
-                .Br { target, .. } => verify_branch_target(f, target, mut errs, ctx)
+                .Br { target, loop_hint } => {
+                    if !(loop_hint.branch_hint is .None) {
+                        push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: `[likely]`/`[unlikely]` is only valid on `br_if`")
+                    }
+                    verify_branch_target(f, target, mut errs, ctx)
+                }
                 .BrIf { cond, then_target, else_target, .. } => {
                     if !(check_val_type(f, cond, mut errs, ctx) is .Bool) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: br_if condition must be bool") }
                     verify_branch_target(f, then_target, mut errs, ctx)

@@ -932,6 +932,36 @@ where
                 });
             }
         }
+        Inst::Memcmp { dst, lhs, rhs, len } => {
+            let lty_p = check_use(*lhs, bi, pos)?;
+            let rty_p = check_use(*rhs, bi, pos)?;
+            let nty = check_use(*len, bi, pos)?;
+            let dty = func.value_type(*dst).unwrap();
+            if lty_p != Type::Ptr || rty_p != Type::Ptr || nty != Type::U64 || dty != Type::I32 {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`memcmp` requires (ptr, ptr, u64) -> i32, got ({lty_p}, {rty_p}, {nty}) -> {dty}"
+                    ),
+                });
+            }
+        }
+        Inst::Memeq { dst, lhs, rhs, len } => {
+            let lty_p = check_use(*lhs, bi, pos)?;
+            let rty_p = check_use(*rhs, bi, pos)?;
+            let nty = check_use(*len, bi, pos)?;
+            let dty = func.value_type(*dst).unwrap();
+            if lty_p != Type::Ptr || rty_p != Type::Ptr || nty != Type::U64 || dty != Type::Bool {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`memeq` requires (ptr, ptr, u64) -> bool, got ({lty_p}, {rty_p}, {nty}) -> {dty}"
+                    ),
+                });
+            }
+        }
         Inst::AtomicLoad {
             dst,
             ty,
@@ -1743,6 +1773,50 @@ where
                                 "stream search op requires needle `{in_elem}` -> `u64`, got `{nty}` -> `{dty}`"
                             ),
                         });
+            }
+        }
+        Inst::StreamFindAny {
+            dst,
+            stream,
+            needles,
+        } => {
+            let sty = check_use(*stream, bi, pos)?;
+            let Some(in_elem) = sty.stream_elem() else {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!("`stream_find_any` requires stream, got `{sty}`"),
+                });
+            };
+            if !(2..=4).contains(&needles.len()) {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!(
+                        "`stream_find_any` requires 2 to 4 needles, got {}",
+                        needles.len()
+                    ),
+                });
+            }
+            for &needle in needles {
+                let nty = check_use(needle, bi, pos)?;
+                if nty != in_elem {
+                    return Err(VerifyError::TypeMismatch {
+                        func: func.name.clone(),
+                        block: bname.clone(),
+                        detail: format!(
+                            "`stream_find_any` requires needle `{in_elem}`, got `{nty}`"
+                        ),
+                    });
+                }
+            }
+            let dty = func.value_type(*dst).unwrap();
+            if dty != Type::U64 {
+                return Err(VerifyError::TypeMismatch {
+                    func: func.name.clone(),
+                    block: bname.clone(),
+                    detail: format!("`stream_find_any` must return `u64`, got `{dty}`"),
+                });
             }
         }
         Inst::RegionEnter {

@@ -1,10 +1,10 @@
 use std::fmt::Write;
 
 use crate::ir::{
-    BlockId, BranchTarget, Callee, DataDecl, DataInit, DataLinkage, DataRelocTarget, DebugTypeDecl,
-    DebugTypeKind, DebugTypeRef, FastMathFlags, FnAttrs, FnLinkage, Function, InlineHint, Inst,
-    LoopHint, MemAttrs, MemoryEffect, Module, SourceLoc, TbaaTypeDecl, Term, Type, UnrollHint,
-    ValueId,
+    BlockId, BranchHint, BranchTarget, Callee, DataDecl, DataInit, DataLinkage, DataRelocTarget,
+    DebugTypeDecl, DebugTypeKind, DebugTypeRef, FastMathFlags, FnAttrs, FnLinkage, Function,
+    InlineHint, Inst, LoopHint, MemAttrs, MemoryEffect, Module, SourceLoc, TbaaTypeDecl, Term,
+    Type, UnrollHint, ValueId,
 };
 
 fn format_escaped_bytes(bytes: &[u8], out: &mut String) {
@@ -161,12 +161,17 @@ pub fn format_module(module: &Module) -> String {
 fn format_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
     let tls_kw = if d.thread_local { "tls " } else { "" };
     let mut_kw = if d.writable { "mut " } else { "" };
+    let ua_kw = if d.unnamed_addr { "unnamed_addr " } else { "" };
     match d.linkage {
-        DataLinkage::Local => write!(out, "data {tls_kw}{mut_kw}@{}", d.name).unwrap(),
-        DataLinkage::Export => write!(out, "export data {tls_kw}{mut_kw}@{}", d.name).unwrap(),
-        DataLinkage::LinkOnce => write!(out, "linkonce data {tls_kw}{mut_kw}@{}", d.name).unwrap(),
+        DataLinkage::Local => write!(out, "data {tls_kw}{mut_kw}{ua_kw}@{}", d.name).unwrap(),
+        DataLinkage::Export => {
+            write!(out, "export data {tls_kw}{mut_kw}{ua_kw}@{}", d.name).unwrap()
+        }
+        DataLinkage::LinkOnce => {
+            write!(out, "linkonce data {tls_kw}{mut_kw}{ua_kw}@{}", d.name).unwrap()
+        }
         DataLinkage::Extern => {
-            write!(out, "extern data {tls_kw}{mut_kw}@{}", d.name).unwrap();
+            write!(out, "extern data {tls_kw}{mut_kw}{ua_kw}@{}", d.name).unwrap();
             let default_sym = DataDecl::default_symbol(&d.name, DataLinkage::Extern);
             if d.symbol != default_sym {
                 out.push_str(" = ");
@@ -1197,6 +1202,28 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
+                Inst::Memcmp { dst, lhs, rhs, len } => {
+                    writeln!(
+                        out,
+                        "{} = memcmp {}, {}, {}",
+                        val_name(&names, *dst),
+                        val_name(&names, *lhs),
+                        val_name(&names, *rhs),
+                        val_name(&names, *len)
+                    )
+                    .unwrap();
+                }
+                Inst::Memeq { dst, lhs, rhs, len } => {
+                    writeln!(
+                        out,
+                        "{} = memeq {}, {}, {}",
+                        val_name(&names, *dst),
+                        val_name(&names, *lhs),
+                        val_name(&names, *rhs),
+                        val_name(&names, *len)
+                    )
+                    .unwrap();
+                }
                 Inst::AtomicLoad {
                     dst,
                     ty,
@@ -1590,6 +1617,23 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
+                Inst::StreamFindAny {
+                    dst,
+                    stream,
+                    needles,
+                } => {
+                    write!(
+                        out,
+                        "{} = stream_find_any {}",
+                        val_name(&names, *dst),
+                        val_name(&names, *stream)
+                    )
+                    .unwrap();
+                    for n in needles {
+                        write!(out, ", {}", val_name(&names, *n)).unwrap();
+                    }
+                    out.push('\n');
+                }
                 Inst::RegionEnter {
                     dst,
                     allocator,
@@ -1657,6 +1701,12 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                 format_target(func, &names, then_target, out);
                 out.push_str(", ");
                 format_target(func, &names, else_target, out);
+                if let Some(bh) = block.branch_hint {
+                    match bh {
+                        BranchHint::Likely => out.push_str(" [likely]"),
+                        BranchHint::Unlikely => out.push_str(" [unlikely]"),
+                    }
+                }
                 format_loop_hint(block.loop_hint, out);
                 out.push('\n');
             }

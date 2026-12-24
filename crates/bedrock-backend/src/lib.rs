@@ -116,6 +116,8 @@ pub enum OptLevel {
     Speed,
     /// `-Os`: optimize for binary size.
     Size,
+    /// `-Oz`: aggressively minimize binary size.
+    SizeMin,
 }
 
 impl OptLevel {
@@ -124,7 +126,7 @@ impl OptLevel {
         !matches!(self, OptLevel::None)
     }
 
-    /// Returns the corresponding `clang` optimization flag (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`).
+    /// Returns the corresponding `clang` optimization flag (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`).
     pub const fn clang_flag(self) -> &'static str {
         match self {
             OptLevel::None => "-O0",
@@ -132,6 +134,7 @@ impl OptLevel {
             OptLevel::O2 => "-O2",
             OptLevel::Speed => "-O3",
             OptLevel::Size => "-Os",
+            OptLevel::SizeMin => "-Oz",
         }
     }
 
@@ -143,6 +146,7 @@ impl OptLevel {
             OptLevel::O2 => b"O2\0",
             OptLevel::Speed => b"O3\0",
             OptLevel::Size => b"Os\0",
+            OptLevel::SizeMin => b"Oz\0",
         }
     }
 }
@@ -315,6 +319,9 @@ pub struct CompileOptions {
     pub debug_info: bool,
     pub lto: LtoMode,
     pub pgo: PgoMode,
+    /// Emit `dso_local` on defined non-internal functions and globals (safe for executables,
+    /// avoids PLT/GOT indirection and cuts dynamic relocations at startup).
+    pub dso_local: bool,
 }
 
 impl Default for CompileOptions {
@@ -326,6 +333,7 @@ impl Default for CompileOptions {
             debug_info: false,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            dso_local: false,
         }
     }
 }
@@ -530,6 +538,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             debug_info: true,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let ll = emit_llvm_ir_with_options(&m, &dbg_opts).unwrap();
         assert!(ll.contains("!llvm.dbg.cu = !{"), "{ll}");
@@ -554,6 +563,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             debug_info: true,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let arm_obj = LlvmBackend::new().compile(&m, &cross_opts).unwrap();
         assert!(arm_obj.bytes.len() > 64);
@@ -570,6 +580,7 @@ export fn @compute(%x: i64, %y: i64) -> i64 @loc("src/math.lang":10:1) {
             debug_info: false,
             lto: LtoMode::Thin,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let lto_obj = LlvmBackend::new().compile(&m, &lto_opts).unwrap();
         assert!(
@@ -661,6 +672,7 @@ export fn @dx_backend(%x: f32, %v: v4f32, %ok: bool) -> (f64, ptr) @loc("dx.src"
             debug_info: true,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let ll = emit_llvm_ir_with_options(&m, &opts).unwrap();
         assert!(ll.contains("fpext float"), "{ll}");
@@ -725,6 +737,7 @@ export fn @dbg_fn(%x: i64, %v: v4f32) -> i64 @loc("mod.lang":1:1) {
             debug_info: true,
             lto: LtoMode::Thin,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let ll = emit_llvm_ir_with_options(&m, &opts).unwrap();
         assert!(ll.contains("target datalayout = \"e-m:e-"), "{ll}");
@@ -1024,6 +1037,7 @@ export fn @sve_dot(%x: f32, %y: f32, %k: i32) -> (f32, i32, u64) [pure, willretu
             debug_info: false,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let ll = emit_llvm_ir_with_options(&m, &sve_opts).unwrap();
         assert!(ll.contains("call i64 @llvm.vscale.i64()"), "{ll}");
@@ -1047,6 +1061,7 @@ export fn @sve_dot(%x: f32, %y: f32, %k: i32) -> (f32, i32, u64) [pure, willretu
             debug_info: false,
             lto: LtoMode::Full,
             pgo: PgoMode::None,
+            ..CompileOptions::default()
         };
         let lto_obj = LlvmBackend::new().compile(&simple, &full_lto_opts).unwrap();
         assert!(

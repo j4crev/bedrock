@@ -6,15 +6,16 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt::{self, Write};
 use std::fs;
+use std::io::Write as IoWrite;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use bedrock_ir::{
-    AtomicRmwOp, BlockId, CfgInfo, DataDecl, DataInit, DataLinkage, DataRelocTarget, FastMathFlags,
-    FloatBinOp, FloatUnaryOp, FnAttrs, Function, InlineHint, Inst, IntBinOp, MemOrder,
-    MemoryEffect, Module, OverflowOp, ParamAttr, SourceLoc, TbaaTypeId, Term, Type, UnrollHint,
-    ValueId,
+    AtomicRmwOp, BlockId, BranchHint, CfgInfo, DataDecl, DataInit, DataLinkage, DataRelocTarget,
+    FastMathFlags, FloatBinOp, FloatUnaryOp, FnAttrs, Function, InlineHint, Inst, IntBinOp,
+    MemOrder, MemoryEffect, Module, OverflowOp, ParamAttr, SourceLoc, TbaaTypeId, Term, Type,
+    UnrollHint, ValueId,
 };
 
 use crate::{
@@ -50,12 +51,6 @@ impl LlvmBackend {
                 "LLVM backend requires `clang` on PATH (or set BEDROCK_CLANG).".into(),
             )
         })?;
-
-        let temp_dir = TempDir::new("llvm").map_err(|e| BackendError::Emit(e.to_string()))?;
-        let safe_name = sanitize_filename_component(&opts.module_name);
-        let ll_path = temp_dir.path().join(format!("{safe_name}.ll"));
-
-        fs::write(&ll_path, ll_text).map_err(|e| BackendError::Emit(e.to_string()))?;
 
         let opt_flag = opts.opt_level.clang_flag();
 
@@ -129,11 +124,32 @@ impl LlvmBackend {
                 ]);
             }
         }
-        cmd.arg(&ll_path).arg("-o").arg(obj_path);
+        cmd.arg("-")
+            .arg("-o")
+            .arg(obj_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| BackendError::Emit(format!("failed to invoke `{clang}`: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            // Ignore BrokenPipe here so clang's stderr diagnostic is surfaced cleanly below.
+            if let Err(e) = stdin.write_all(ll_text.as_bytes()) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    let _ = child.wait();
+                    return Err(BackendError::Emit(format!(
+                        "failed writing LLVM IR to `{clang}` stdin: {e}"
+                    )));
+                }
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| BackendError::Emit(format!("failed waiting on `{clang}`: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -507,6 +523,7 @@ pub fn emit_llvm_ir_with_options(
     // Scan used LLVM intrinsics, helpers, trap strings, and disjoint alias regions.
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
     let mut uses_trap = false;
+    let mut uses_memcmp = false;
     let custom_trap_handler = module.trap_handler;
     let mut trap_strings: HashMap<String, (String, usize)> = HashMap::new();
     let mut trap_string_order: Vec<(String, String, bool)> = Vec::new();
@@ -701,6 +718,9 @@ pub fn emit_llvm_ir_with_options(
                                 .to_string(),
                         );
                     }
+                    Inst::Memcmp { .. } | Inst::Memeq { .. } => {
+                        uses_memcmp = true;
+                    }
                     Inst::Assume { .. } => {
                         intrinsics.insert("declare void @llvm.assume(i1 noundef)".to_string());
                     }
@@ -733,6 +753,7 @@ pub fn emit_llvm_ir_with_options(
                     | Inst::StreamReduce { .. }
                     | Inst::StreamCountEq { .. }
                     | Inst::StreamFindEq { .. }
+                    | Inst::StreamFindAny { .. }
                     | Inst::RegionEnter { .. }
                     | Inst::RegionAlloc { .. }
                     | Inst::RegionExit { .. } => {
@@ -797,7 +818,7 @@ pub fn emit_llvm_ir_with_options(
 
     // Emit static `.rodata` / `.data` / `.bss` globals and extern data declarations.
     for d in &module.data {
-        emit_ll_data_decl(module, d, &mut out);
+        emit_ll_data_decl(module, d, opts.dso_local, &mut out);
     }
     if !module.data.is_empty() {
         writeln!(out).unwrap();
@@ -830,10 +851,28 @@ pub fn emit_llvm_ir_with_options(
     let mut md_lines: Vec<String> = Vec::new();
     md_lines.push("!0 = !{}".to_string());
     let mut next_md = 1usize;
-    let trap_prof_md = if uses_trap {
+    let uses_likely_hint = module.functions.iter().any(|f| {
+        f.blocks
+            .iter()
+            .any(|b| b.branch_hint == Some(BranchHint::Likely))
+    });
+    let uses_unlikely_hint = module.functions.iter().any(|f| {
+        f.blocks
+            .iter()
+            .any(|b| b.branch_hint == Some(BranchHint::Unlikely))
+    });
+    let trap_prof_md = if uses_trap || uses_unlikely_hint {
         let id = next_md;
         next_md += 1;
         md_lines.push(format!("!{id} = !{{!\"branch_weights\", i32 1, i32 2000}}"));
+        Some(id)
+    } else {
+        None
+    };
+    let likely_prof_md = if uses_likely_hint {
+        let id = next_md;
+        next_md += 1;
+        md_lines.push(format!("!{id} = !{{!\"branch_weights\", i32 2000, i32 1}}"));
         Some(id)
     } else {
         None
@@ -1167,6 +1206,13 @@ pub fn emit_llvm_ir_with_options(
             writeln!(out, "declare void @_exit(i32) noreturn").unwrap();
         }
     }
+    if uses_memcmp && !declared_extern_syms.contains("memcmp") {
+        writeln!(
+            out,
+            "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind readonly willreturn"
+        )
+        .unwrap();
+    }
 
     // Declare extern functions.
     for ext in &module.externs {
@@ -1195,7 +1241,7 @@ pub fn emit_llvm_ir_with_options(
         format_ll_fn_attrs(ext.attrs, &mut out);
         out.push('\n');
     }
-    if !module.externs.is_empty() || !intrinsics.is_empty() || uses_trap {
+    if !module.externs.is_empty() || !intrinsics.is_empty() || uses_trap || uses_memcmp {
         writeln!(out).unwrap();
     }
 
@@ -1305,8 +1351,10 @@ pub fn emit_llvm_ir_with_options(
             &trap_strings,
             &trap_helper_sym,
             trap_prof_md,
+            likely_prof_md,
             use_dbg_records,
             has_target_attr_group,
+            opts.dso_local,
             bf16_dot_mode,
             dwarf.as_mut(),
             &mut out,
@@ -1416,12 +1464,40 @@ pub(super) fn format_ll_param_attrs(ty: Type, attr: Option<ParamAttr>, out: &mut
         }
         Some(ParamAttr::NoAlias {
             readonly,
+            writeonly,
+            nocapture,
             nonnull,
             dereferenceable,
         }) => {
             out.push_str(" noalias");
             if readonly {
                 out.push_str(" readonly");
+            }
+            if writeonly {
+                out.push_str(" writeonly");
+            }
+            if nocapture {
+                out.push_str(" nocapture");
+            }
+            if nonnull {
+                out.push_str(" nonnull");
+            }
+            if dereferenceable > 0 {
+                write!(out, " dereferenceable({dereferenceable})").unwrap();
+            }
+        }
+        Some(ParamAttr::NoCapture {
+            readonly,
+            writeonly,
+            nonnull,
+            dereferenceable,
+        }) => {
+            out.push_str(" nocapture");
+            if readonly {
+                out.push_str(" readonly");
+            }
+            if writeonly {
+                out.push_str(" writeonly");
             }
             if nonnull {
                 out.push_str(" nonnull");
@@ -1491,7 +1567,7 @@ pub(super) fn ll_ret_attr(rets: &[Type], ret_noundef: bool) -> String {
     s
 }
 
-fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
+fn emit_ll_data_decl(module: &Module, d: &DataDecl, dso_local: bool, out: &mut String) {
     let kind = if d.writable { "global" } else { "constant" };
     let tls = if d.thread_local { "thread_local " } else { "" };
     if d.linkage == DataLinkage::Extern {
@@ -1503,6 +1579,16 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
         DataLinkage::Export => "",
         DataLinkage::LinkOnce => "linkonce_odr ",
         DataLinkage::Extern => unreachable!(),
+    };
+    let dso = if dso_local && d.linkage != DataLinkage::Local {
+        "dso_local "
+    } else {
+        ""
+    };
+    let ua = if d.unnamed_addr && !d.writable && !d.thread_local {
+        "unnamed_addr "
+    } else {
+        ""
     };
     let align = d.align;
 
@@ -1520,7 +1606,7 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
     if non_empty.is_empty() {
         writeln!(
             out,
-            "@{} = {linkage}{tls}{kind} [1 x i8] zeroinitializer, align {align}",
+            "@{} = {linkage}{dso}{tls}{ua}{kind} [1 x i8] zeroinitializer, align {align}",
             d.symbol
         )
         .unwrap();
@@ -1532,7 +1618,7 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
             DataInit::Bytes(bytes) => {
                 write!(
                     out,
-                    "@{} = {linkage}{tls}{kind} [{} x i8] c\"",
+                    "@{} = {linkage}{dso}{tls}{ua}{kind} [{} x i8] c\"",
                     d.symbol,
                     bytes.len()
                 )
@@ -1544,7 +1630,7 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
             DataInit::Zero(n) => {
                 writeln!(
                     out,
-                    "@{} = {linkage}{tls}{kind} [{n} x i8] zeroinitializer, align {align}",
+                    "@{} = {linkage}{dso}{tls}{ua}{kind} [{n} x i8] zeroinitializer, align {align}",
                     d.symbol
                 )
                 .unwrap();
@@ -1554,7 +1640,7 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
                 let expr = format_ll_reloc_expr(module, *target, *addend);
                 writeln!(
                     out,
-                    "@{} = {linkage}{tls}{kind} ptr {expr}, align {align}",
+                    "@{} = {linkage}{dso}{tls}{ua}{kind} ptr {expr}, align {align}",
                     d.symbol
                 )
                 .unwrap();
@@ -1591,7 +1677,7 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, out: &mut String) {
     }
     writeln!(
         out,
-        "@{} = {linkage}{tls}{kind} <{{ {} }}> <{{ {} }}>, align {align}",
+        "@{} = {linkage}{dso}{tls}{ua}{kind} <{{ {} }}> <{{ {} }}>, align {align}",
         d.symbol,
         field_tys.join(", "),
         field_vals.join(", ")

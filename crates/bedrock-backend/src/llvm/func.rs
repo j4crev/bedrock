@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use bedrock_ir::{
-    BlockId, Callee, CfgInfo, DebugVar, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage, Function,
-    HalfConvertOp, IcmpOp, Inst, IntBinOp, MemAttrs, Module, ParamAttr, SourceLoc, TbaaTypeId,
-    Term, Type, ValueId,
+    BlockId, BranchHint, Callee, CfgInfo, DebugVar, FcmpOp, FloatBinOp, FloatUnaryOp, FnLinkage,
+    Function, HalfConvertOp, IcmpOp, Inst, IntBinOp, MemAttrs, Module, ParamAttr, SourceLoc,
+    TbaaTypeId, Term, Type, ValueId,
 };
 
 use super::dwarf::{append_dbg_to_range, emit_ll_dbg_declare, emit_ll_dbg_value, DwarfBuilder};
@@ -280,8 +280,10 @@ pub(super) fn emit_llvm_function(
     trap_strings: &HashMap<String, (String, usize)>,
     trap_helper_sym: &str,
     trap_prof_md: Option<usize>,
+    likely_prof_md: Option<usize>,
     use_dbg_records: bool,
     has_target_attr_group: bool,
+    dso_local: bool,
     bf16_dot_mode: Bf16DotMode,
     mut dwarf: Option<&mut DwarfBuilder>,
     out: &mut String,
@@ -296,6 +298,11 @@ pub(super) fn emit_llvm_function(
             FnLinkage::LinkOnce => "linkonce_odr ",
         }
     };
+    let dso = if dso_local && !is_local {
+        "dso_local "
+    } else {
+        ""
+    };
     let cc = if func.is_tail { "tailcc " } else { "" };
     let fn_ret_lt = ll_ret_type(&func.rets)?;
     let fn_ret_attr = ll_ret_attr(&func.rets, func.attrs.ret_noundef);
@@ -307,7 +314,7 @@ pub(super) fn emit_llvm_function(
 
     write!(
         out,
-        "define {linkage}{cc}{fn_ret_attr}{fn_ret_lt} @{fn_sym}("
+        "define {linkage}{dso}{cc}{fn_ret_attr}{fn_ret_lt} @{fn_sym}("
     )
     .unwrap();
     for (i, &p) in func.params.iter().enumerate() {
@@ -1821,6 +1828,29 @@ pub(super) fn emit_llvm_function(
                     )
                     .unwrap();
                 }
+                Inst::Memcmp { dst, lhs, rhs, len } => {
+                    writeln!(
+                        out,
+                        "  {} = call i32 @memcmp(ptr {}, ptr {}, i64 {})",
+                        ll_val(*dst),
+                        op_val(*lhs),
+                        op_val(*rhs),
+                        op_val(*len)
+                    )
+                    .unwrap();
+                }
+                Inst::Memeq { dst, lhs, rhs, len } => {
+                    let cmp_res = next_tmp();
+                    writeln!(
+                        out,
+                        "  {cmp_res} = call i32 @memcmp(ptr {}, ptr {}, i64 {})",
+                        op_val(*lhs),
+                        op_val(*rhs),
+                        op_val(*len)
+                    )
+                    .unwrap();
+                    writeln!(out, "  {} = icmp eq i32 {cmp_res}, 0", ll_val(*dst)).unwrap();
+                }
                 Inst::AtomicLoad {
                     dst,
                     ty,
@@ -2083,7 +2113,20 @@ pub(super) fn emit_llvm_function(
             None
         };
         let loop_md_id = loop_md_map.get(&bi).copied();
+        let branch_prof_md = match block.branch_hint {
+            Some(BranchHint::Likely) => likely_prof_md,
+            Some(BranchHint::Unlikely) => trap_prof_md,
+            None => None,
+        };
         let write_loop_md = |out: &mut String| {
+            if let Some(lid) = loop_md_id {
+                write!(out, ", !llvm.loop !{lid}").unwrap();
+            }
+        };
+        let write_br_if_md = |out: &mut String| {
+            if let Some(pid) = branch_prof_md {
+                write!(out, ", !prof !{pid}").unwrap();
+            }
             if let Some(lid) = loop_md_id {
                 write!(out, ", !llvm.loop !{lid}").unwrap();
             }
@@ -2114,7 +2157,7 @@ pub(super) fn emit_llvm_function(
                             op_val(*cond)
                         )
                         .unwrap();
-                        write_loop_md(out);
+                        write_br_if_md(out);
                         out.push('\n');
                         writeln!(out, "{fl}_else_edge:").unwrap();
                         writeln!(out, "  br label %{else_lbl}").unwrap();
@@ -2126,7 +2169,7 @@ pub(super) fn emit_llvm_function(
                         op_val(*cond)
                     )
                     .unwrap();
-                    write_loop_md(out);
+                    write_br_if_md(out);
                     out.push('\n');
                 }
             }

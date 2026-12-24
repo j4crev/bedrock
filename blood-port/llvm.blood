@@ -4,6 +4,7 @@ pub struct LlvmEmitOptions {
     pub module_name: str = "bedrock_module"
     pub target_triple: Option<str> = .None
     pub debug_info: bool = false
+    pub dso_local: bool = false
     pub x86_bf16_dot: bool = false
     pub x86_bf16_dot_vl: bool = false
     pub arm_bf16_dot: bool = false
@@ -31,6 +32,7 @@ priv struct LlvmEmitter {
     range_md_cache: Map<str, u64>
     loc_md_cache: Map<str, u64>
     trap_weights_id: Option<u64>
+    likely_weights_id: Option<u64>
     empty_md_id: u64
     // DWARF state
     debug_info: bool
@@ -306,6 +308,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         range_md_cache: Map.new(),
         loc_md_cache: Map.new(),
         trap_weights_id: .None,
+        likely_weights_id: .None,
         empty_md_id: 0,
         debug_info: opts.debug_info,
         x86_bf16_dot: opts.x86_bf16_dot,
@@ -374,11 +377,15 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         }
         match d.linkage {
             .Local => body.push_str("internal ")
-            .Export => {}
-            .LinkOnce => body.push_str("linkonce_odr ")
+            .Export => if opts.dso_local { body.push_str("dso_local ") }
+            .LinkOnce => {
+                body.push_str("linkonce_odr ")
+                if opts.dso_local { body.push_str("dso_local ") }
+            }
             .Extern => {}
         }
         if d.thread_local { body.push_str("thread_local ") }
+        if d.unnamed_addr && !d.writable && !d.thread_local { body.push_str("unnamed_addr ") }
         body.push_str(if d.writable { "global " } else { "constant " })
         if d.items.len() == 1 {
             let (ty_s, val_s) = emit_data_item_llvm(m, d.items[0])
@@ -495,9 +502,12 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         body.push_str("define ")
         let is_main = f.name == "main"
         match f.linkage {
-            .Local => if !is_main { body.push_str("internal ") }
-            .Export => {}
-            .LinkOnce => body.push_str("linkonce_odr ")
+            .Local => if !is_main { body.push_str("internal ") } else if opts.dso_local { body.push_str("dso_local ") }
+            .Export => if opts.dso_local { body.push_str("dso_local ") }
+            .LinkOnce => {
+                body.push_str("linkonce_odr ")
+                if opts.dso_local { body.push_str("dso_local ") }
+            }
         }
         if f.is_tail { body.push_str("tailcc ") }
         if f.attrs.ret_noundef && !f.rets.is_empty() { body.push_str("noundef ") }
@@ -1020,6 +1030,26 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         body.push_str("  call void @llvm.memset.p0.i64(ptr "); push_val_op(mut body, inline_vals, dst)
                         body.push_str(", i8 "); push_val_op(mut body, inline_vals, val); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(", i1 false)$dbg_sfx\n")
                     }
+                    .Memcmp { dst, lhs, rhs, len } => {
+                        let has_ext_memcmp = false
+                        for ex in m.externs { if ex.symbol == "memcmp" { has_ext_memcmp = true } }
+                        if !has_ext_memcmp {
+                            e.ensure_intrinsic("libc.memcmp", "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind readonly willreturn")
+                        }
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = call i32 @memcmp(ptr "); push_val_op(mut body, inline_vals, lhs)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, rhs); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(")$dbg_sfx\n")
+                    }
+                    .Memeq { dst, lhs, rhs, len } => {
+                        let has_ext_memcmp = false
+                        for ex in m.externs { if ex.symbol == "memcmp" { has_ext_memcmp = true } }
+                        if !has_ext_memcmp {
+                            e.ensure_intrinsic("libc.memcmp", "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind readonly willreturn")
+                        }
+                        let tmp_cmp = e.fresh_tmp()
+                        body.push_str("  $tmp_cmp = call i32 @memcmp(ptr "); push_val_op(mut body, inline_vals, lhs)
+                        body.push_str(", ptr "); push_val_op(mut body, inline_vals, rhs); body.push_str(", i64 "); push_val_op(mut body, inline_vals, len); body.push_str(")$dbg_sfx\n")
+                        body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = icmp eq i32 $tmp_cmp, 0$dbg_sfx\n")
+                    }
                     .AtomicLoad { dst, ty, addr, order } => {
                         let align = ty.byte_size() ?? 8u32
                         body.push_str("  "); push_val_ref(mut body, dst); body.push_str(" = load atomic "); body.push_str(llvm_ty(ty))
@@ -1198,11 +1228,30 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                 }
                 .BrIf { cond, then_target, else_target, loop_hint } => {
                     let t1 = then_target.block.id.to_u64(); let t2 = else_target.block.id.to_u64()
+                    let pmd = match loop_hint.branch_hint {
+                        .Likely => {
+                            let wid = if e.likely_weights_id is .Some(id) { id } else {
+                                let nid = e.alloc_md("!{!\"branch_weights\", i32 2000, i32 1}")
+                                e.likely_weights_id = .Some(nid)
+                                nid
+                            }
+                            ", !prof !${wid}"
+                        }
+                        .Unlikely => {
+                            let wid = if e.trap_weights_id is .Some(id) { id } else {
+                                let nid = e.alloc_md("!{!\"branch_weights\", i32 1, i32 2000}")
+                                e.trap_weights_id = .Some(nid)
+                                nid
+                            }
+                            ", !prof !${wid}"
+                        }
+                        .None => ""
+                    }
                     let lmd = if e.emit_loop_md(loop_hint) is .Some(id) { ", !llvm.loop !${id}" } else { "" }
                     body.push_str("  br i1 "); push_val_op(mut body, inline_vals, cond)
                     body.push_str(", label %bb_"); body.push_u64(t1); body.push_byte('_'); body.push_str(f.blocks[t1].name)
                     body.push_str(", label %bb_"); body.push_u64(t2); body.push_byte('_'); body.push_str(f.blocks[t2].name)
-                    body.push_str("$lmd$tdbg\n")
+                    body.push_str("$pmd$lmd$tdbg\n")
                 }
                 .Switch { scrutinee, default_target, cases } => {
                     let sty = llvm_ty(f.value_types[scrutinee.id.to_u64()])

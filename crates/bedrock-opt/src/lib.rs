@@ -635,6 +635,8 @@ fn is_side_effecting(inst: &Inst) -> bool {
             | Inst::Memcpy { .. }
             | Inst::Memmove { .. }
             | Inst::Memset { .. }
+            | Inst::Memcmp { .. }
+            | Inst::Memeq { .. }
             | Inst::AtomicLoad { .. }
             | Inst::AtomicStore { .. }
             | Inst::AtomicRmw { .. }
@@ -657,6 +659,7 @@ fn is_side_effecting(inst: &Inst) -> bool {
             | Inst::StreamReduce { .. }
             | Inst::StreamCountEq { .. }
             | Inst::StreamFindEq { .. }
+            | Inst::StreamFindAny { .. }
             | Inst::RegionEnter { .. }
             | Inst::RegionAlloc { .. }
             | Inst::RegionExit { .. }

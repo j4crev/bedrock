@@ -1,7 +1,7 @@
 use crate::ir::{
-    AtomicRmwOp, DataLinkage, DebugTypeId, FastMathFlags, FcmpOp, FloatBinOp, FloatUnaryOp,
-    FnAttrs, FnLinkage, HalfConvertOp, IcmpOp, IntBinOp, IntFlags, LoopHint, MemAttrs, MemOrder,
-    OverflowOp, ParamAttr, SourceLoc, StreamElem, Type,
+    AtomicRmwOp, BranchHint, DataLinkage, DebugTypeId, FastMathFlags, FcmpOp, FloatBinOp,
+    FloatUnaryOp, FnAttrs, FnLinkage, HalfConvertOp, IcmpOp, IntBinOp, IntFlags, LoopHint,
+    MemAttrs, MemOrder, OverflowOp, ParamAttr, SourceLoc, StreamElem, Type,
 };
 
 use super::TextLoc;
@@ -31,6 +31,7 @@ pub(super) struct ParsedDataRaw {
     pub(super) linkage: DataLinkage,
     pub(super) writable: bool,
     pub(super) thread_local: bool,
+    pub(super) unnamed_addr: bool,
     pub(super) align: u32,
     pub(super) items: Vec<RawDataInit>,
     pub(super) loc: TextLoc,
@@ -69,6 +70,7 @@ pub(super) struct RawBlock {
     pub(super) term: RawTerm,
     pub(super) term_loc: Option<SourceLoc>,
     pub(super) loop_hint: Option<LoopHint>,
+    pub(super) branch_hint: Option<BranchHint>,
     pub(super) term_span: TextLoc,
 }
 
@@ -416,6 +418,22 @@ pub(super) enum RawInst {
         line: usize,
         col: usize,
     },
+    Memcmp {
+        dst: String,
+        lhs: String,
+        rhs: String,
+        len: String,
+        line: usize,
+        col: usize,
+    },
+    Memeq {
+        dst: String,
+        lhs: String,
+        rhs: String,
+        len: String,
+        line: usize,
+        col: usize,
+    },
     AtomicLoad {
         dst: String,
         ty: Type,
@@ -566,6 +584,13 @@ pub(super) enum RawInst {
         line: usize,
         col: usize,
     },
+    StreamFindAny {
+        dst: String,
+        stream: String,
+        needles: Vec<String>,
+        line: usize,
+        col: usize,
+    },
     RegionEnter {
         dst: String,
         allocator: Option<String>,
@@ -691,8 +716,11 @@ impl RawInst {
             | RawInst::StreamMap { dst, .. }
             | RawInst::StreamFilter { dst, .. }
             | RawInst::StreamReduce { dst, .. }
+            | RawInst::Memcmp { dst, .. }
+            | RawInst::Memeq { dst, .. }
             | RawInst::StreamCountEq { dst, .. }
             | RawInst::StreamFindEq { dst, .. }
+            | RawInst::StreamFindAny { dst, .. }
             | RawInst::RegionEnter { dst, .. }
             | RawInst::RegionAlloc { dst, .. }
             | RawInst::VScale { dst, .. } => vec![dst.as_str()],

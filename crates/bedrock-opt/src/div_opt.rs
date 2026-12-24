@@ -1197,6 +1197,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
         let orig_term = func.blocks[orig_bi].term.clone();
         let orig_term_loc = func.blocks[orig_bi].term_loc.clone();
         let orig_loop_hint = func.blocks[orig_bi].loop_hint;
+        let orig_branch_hint = func.blocks[orig_bi].branch_hint;
         let has_locs = !orig_locs.is_empty();
 
         let mut fast_insts = Vec::with_capacity(orig_insts.len() + 8);
@@ -1341,6 +1342,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
         func.blocks[fast_bi].term = fast_term;
         func.blocks[fast_bi].term_loc = orig_term_loc;
         func.blocks[fast_bi].loop_hint = orig_loop_hint;
+        func.blocks[fast_bi].branch_hint = orig_branch_hint;
     }
 
     // 7. Redirect outside predecessors of `header` to `guard_blk`.

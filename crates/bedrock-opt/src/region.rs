@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
-    Block, BlockId, BranchTarget, Function, IcmpOp, Inst, IntBinOp, IntFlags, MemAttrs, Module,
-    OverflowOp, Term, Type, ValueId,
+    Block, BlockId, BranchHint, BranchTarget, Function, IcmpOp, Inst, IntBinOp, IntFlags, MemAttrs,
+    Module, OverflowOp, Term, Type, ValueId,
 };
 
 use crate::{emit_libc_call, resolve_or_ensure_libc, LibcTarget};
 
 const INLINE_STACK_BUF_BYTES: u32 = 1024;
 const MIN_HEAP_CHUNK_BYTES: i64 = 4096;
+const MAX_STACK_PROMOTE_REGION_BYTES: u64 = 4096;
 
 /// Lowers verified lexical `region_enter` / `region_alloc` / `region_exit` instructions into
+/// either direct zero-overhead `stack_alloc`s (when all allocations in a default-allocator
+/// region have compile-time constant sizes outside inner loops totaling `<= 4096` bytes) or
 /// pure-IR O(1) bump-pointer arenas (1024-byte stack fast-path + chained overflow chunks backed
 /// by optional custom `(u64 /*align*/, u64 /*size*/) -> ptr` / `(ptr) -> void` hooks or libc
 /// `malloc`/`free`, with zero hidden Bedrock runtime).
@@ -26,6 +29,26 @@ pub fn lower_regions_module(module: &mut Module) {
         })
     });
     if !has_regions {
+        return;
+    }
+
+    // First promote eligible small constant-size default-allocator regions directly to
+    // `stack_alloc` (zero header, zero branches, zero `malloc`/`free`, unlocking LLVM SROA).
+    for func in &mut module.functions {
+        promote_small_regions_in_func(func);
+    }
+
+    let still_has_regions = module.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::RegionEnter { .. } | Inst::RegionAlloc { .. } | Inst::RegionExit { .. }
+                )
+            })
+        })
+    });
+    if !still_has_regions {
         return;
     }
 
@@ -88,6 +111,177 @@ pub fn lower_regions_module(module: &mut Module) {
 
     for func in &mut module.functions {
         lower_regions_in_func(func, malloc_target.as_ref(), free_target.as_ref());
+    }
+}
+
+/// Returns `true` if `start_bi` can reach itself along a non-empty CFG path that never passes
+/// through `barrier_bi` (meaning `start_bi` executes inside a loop nested within `barrier_bi`'s scope).
+fn block_in_cycle_avoiding(func: &Function, start_bi: usize, barrier_bi: usize) -> bool {
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut hit_self = false;
+    func.blocks[start_bi].term.visit_successors(|bid| {
+        let s = bid.0 as usize;
+        if s == start_bi {
+            hit_self = true;
+        } else if s != barrier_bi && s < visited.len() && !visited[s] {
+            visited[s] = true;
+            stack.push(s);
+        }
+    });
+    if hit_self {
+        return true;
+    }
+    while let Some(cur) = stack.pop() {
+        func.blocks[cur].term.visit_successors(|bid| {
+            let s = bid.0 as usize;
+            if s == start_bi {
+                hit_self = true;
+            } else if s != barrier_bi && s < visited.len() && !visited[s] {
+                visited[s] = true;
+                stack.push(s);
+            }
+        });
+        if hit_self {
+            return true;
+        }
+    }
+    false
+}
+
+/// Promotes default-allocator `region_enter` scopes whose `region_alloc`s all have constant sizes
+/// outside inner loops (totaling `<= 4096` bytes) straight into `Inst::StackAlloc`s.
+fn promote_small_regions_in_func(func: &mut Function) {
+    if func.is_tail || func.blocks.is_empty() {
+        return;
+    }
+    let mut candidates: Vec<(ValueId, usize)> = Vec::new();
+    let mut const_sizes: HashMap<ValueId, u64> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match *inst {
+                Inst::RegionEnter {
+                    dst,
+                    allocator: None,
+                    deallocator: None,
+                } => {
+                    candidates.push((dst, bi));
+                }
+                Inst::IConst {
+                    dst,
+                    ty: Type::U64,
+                    value,
+                } if (0..=MAX_STACK_PROMOTE_REGION_BYTES as i128).contains(&value) => {
+                    const_sizes.insert(dst, value as u64);
+                }
+                _ => {}
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let cand_set: HashSet<ValueId> = candidates.iter().map(|&(r, _)| r).collect();
+    let mut allocs_by_reg: HashMap<ValueId, Vec<(usize, Option<u64>, u32)>> = HashMap::new();
+    let mut non_region_use: HashSet<ValueId> = HashSet::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match *inst {
+                Inst::RegionAlloc {
+                    region,
+                    size,
+                    align,
+                    ..
+                } if cand_set.contains(&region) => {
+                    allocs_by_reg.entry(region).or_default().push((
+                        bi,
+                        const_sizes.get(&size).copied(),
+                        align,
+                    ));
+                }
+                Inst::RegionExit { region } if cand_set.contains(&region) => {}
+                _ => {
+                    inst.visit_uses(|v| {
+                        if cand_set.contains(&v) {
+                            non_region_use.insert(v);
+                        }
+                    });
+                }
+            }
+        }
+        block.term.visit_uses(|v| {
+            if cand_set.contains(&v) {
+                non_region_use.insert(v);
+            }
+        });
+    }
+
+    let mut promoted: HashSet<ValueId> = HashSet::new();
+    for (reg, enter_bi) in candidates {
+        if non_region_use.contains(&reg) {
+            continue;
+        }
+        let allocs = allocs_by_reg.get(&reg).map(Vec::as_slice).unwrap_or(&[]);
+        let mut total_bytes = 0u64;
+        let mut ok = true;
+        for &(alloc_bi, const_sz, align) in allocs {
+            let Some(sz) = const_sz else {
+                ok = false;
+                break;
+            };
+            if align == 0 || !align.is_power_of_two() || align > 64 {
+                ok = false;
+                break;
+            }
+            if block_in_cycle_avoiding(func, alloc_bi, enter_bi) {
+                ok = false;
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(sz.max(1));
+            if total_bytes > MAX_STACK_PROMOTE_REGION_BYTES {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            promoted.insert(reg);
+        }
+    }
+
+    if promoted.is_empty() {
+        return;
+    }
+
+    for bi in 0..func.blocks.len() {
+        let old = func.blocks[bi].take_insts_with_locs();
+        let mut new_insts = Vec::with_capacity(old.len());
+        let mut new_locs = Vec::with_capacity(old.len());
+        for (inst, loc) in old {
+            match inst {
+                Inst::RegionEnter { dst, .. } if promoted.contains(&dst) => {}
+                Inst::RegionExit { region } if promoted.contains(&region) => {}
+                Inst::RegionAlloc {
+                    dst,
+                    region,
+                    size,
+                    align,
+                } if promoted.contains(&region) => {
+                    let sz = const_sizes[&size].max(1) as u32;
+                    new_insts.push(Inst::StackAlloc {
+                        dst,
+                        size: sz,
+                        align,
+                    });
+                    new_locs.push(loc);
+                }
+                other => {
+                    new_insts.push(other);
+                    new_locs.push(loc);
+                }
+            }
+        }
+        func.blocks[bi].set_insts_with_locs(new_insts, new_locs);
     }
 }
 
@@ -381,6 +575,7 @@ fn lower_region_alloc(
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
     let old_loop_hint = func.blocks[bi].loop_hint.take();
+    let old_branch_hint = func.blocks[bi].branch_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let fast_id = BlockId(cont_id.0 + 1);
@@ -542,6 +737,7 @@ fn lower_region_alloc(
         },
     };
     func.blocks[bi].term_loc = alloc_loc.clone();
+    func.blocks[bi].branch_hint = Some(BranchHint::Likely);
 
     // cont_block(dst): original trailing instructions & terminator
     func.blocks.push(Block {
@@ -552,6 +748,7 @@ fn lower_region_alloc(
         term: old_term,
         term_loc: old_term_loc,
         loop_hint: old_loop_hint,
+        branch_hint: old_branch_hint,
     });
 
     // fast_block: derive `aligned_p`/`next_p` via `ptr_add inbounds` (preserving provenance now
@@ -595,6 +792,7 @@ fn lower_region_alloc(
         }),
         term_loc: alloc_loc.clone(),
         loop_hint: None,
+        branch_hint: None,
     });
 
     // slow_block: allocate a new linked heap chunk of max(4096, size + 16 + align) bytes.
@@ -848,6 +1046,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(alloc_fn) if null_ptr_vals.contains(&alloc_fn) => {
@@ -871,6 +1070,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(alloc_fn) if func_addr_vals.contains(&alloc_fn) => {
@@ -889,6 +1089,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(alloc_fn) => {
@@ -934,6 +1135,7 @@ fn lower_region_alloc(
                 },
                 term_loc: alloc_loc.clone(),
                 loop_hint: None,
+                branch_hint: None,
             });
 
             let p_libc = func.alloc_value(Type::Ptr, None);
@@ -957,6 +1159,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc.clone(),
                 loop_hint: None,
+                branch_hint: None,
             });
 
             let p_custom = func.alloc_value(Type::Ptr, None);
@@ -975,6 +1178,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc.clone(),
                 loop_hint: None,
+                branch_hint: None,
             });
 
             let merged_sz = func.alloc_value(Type::U64, None);
@@ -991,6 +1195,7 @@ fn lower_region_alloc(
                 }),
                 term_loc: alloc_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
     }
@@ -1014,6 +1219,7 @@ fn lower_region_exit(
     let old_term = std::mem::replace(&mut func.blocks[bi].term, Term::Ret(Vec::new()));
     let old_term_loc = func.blocks[bi].term_loc.take();
     let old_loop_hint = func.blocks[bi].loop_hint.take();
+    let old_branch_hint = func.blocks[bi].branch_hint.take();
 
     let cont_id = BlockId(func.blocks.len() as u32);
     let loop_id = BlockId(cont_id.0 + 1);
@@ -1061,6 +1267,7 @@ fn lower_region_exit(
         term: old_term,
         term_loc: old_term_loc,
         loop_hint: old_loop_hint,
+        branch_hint: old_branch_hint,
     });
 
     let node = func.alloc_value(Type::Ptr, None);
@@ -1088,6 +1295,7 @@ fn lower_region_exit(
         },
         term_loc: exit_loc.clone(),
         loop_hint: None,
+        branch_hint: None,
     });
 
     let prev = func.alloc_value(Type::Ptr, None);
@@ -1118,6 +1326,7 @@ fn lower_region_exit(
                 }),
                 term_loc: exit_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(free_fn) if null_ptr_vals.contains(&free_fn) => {
@@ -1140,6 +1349,7 @@ fn lower_region_exit(
                 }),
                 term_loc: exit_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(free_fn) if func_addr_vals.contains(&free_fn) => {
@@ -1163,6 +1373,7 @@ fn lower_region_exit(
                 }),
                 term_loc: exit_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
         Some(free_fn) => {
@@ -1198,6 +1409,7 @@ fn lower_region_exit(
                 },
                 term_loc: exit_loc.clone(),
                 loop_hint: None,
+                branch_hint: None,
             });
 
             let mut libc_insts = Vec::new();
@@ -1220,6 +1432,7 @@ fn lower_region_exit(
                 }),
                 term_loc: exit_loc.clone(),
                 loop_hint: None,
+                branch_hint: None,
             });
 
             let custom_insts = vec![Inst::CallIndirect {
@@ -1242,6 +1455,7 @@ fn lower_region_exit(
                 }),
                 term_loc: exit_loc,
                 loop_hint: None,
+                branch_hint: None,
             });
         }
     }

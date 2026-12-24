@@ -45,6 +45,7 @@ This document is the concise, authoritative reference for emitting valid Bedrock
 ### Static & Thread-Local Data
 ```brir
 data @hello = "hello\0"
+data unnamed_addr @shared_msg = "merged across modules\0"
 data mut @counter align 8 = zero 8
 data @coeffs align 8 = [ f32 1.5, f64 -2.25, u32 0x10 ]
 export data @vtable align 8 = [ func @add, tail_func @step, data @hello + 2, extern @puts, zero 8, i64 42 ]
@@ -56,6 +57,7 @@ export data tls mut @pub_tls align 8 = [ u64 7 ]
 extern data tls mut @ext_tls = "c_tls_sym"
 ```
 - `align N`: must be a non-zero power of two (defaults to `1`).
+- `unnamed_addr`: marks defined read-only non-TLS data as address-insignificant so LLVM and the linker can merge identical string literals / constant tables across modules (`ModuleBuilder::intern_bytes`/`intern_cstr` set this automatically).
 - `linkonce`: emits `linkonce_odr` linkage so identical definitions (e.g., monomorphized generics or vtables) deduplicate cleanly across separately compiled modules.
 - Inline scalar items inside `[ ... ]`: `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `i128`, `u128`, `f32`, `f64` (little-endian).
 - Relocation items: `data @sym [+/- N]`, `func @fn [+/- N]`, `tail_func @tfn [+/- N]`, `extern @ext [+/- N]`.
@@ -78,7 +80,7 @@ extern fn @c_sum_big(ptr byval(24, 8), i64) -> i64
 extern fn @sin(f64 noundef) -> f64 [pure, willreturn, speculatable, noundef]
 ```
 - `...` marks a variadic C function (valid only at the end of `extern fn` parameters; cannot be targeted by `tail_call`).
-- Parameter attributes: `byval(size, align)`, `sret(size, align)`, `noalias[(readonly, nonnull, deref=N)]` on `ptr` parameters, or `noundef` on any parameter type (`size > 0`, power-of-two `align`).
+- Parameter attributes: `byval(size, align)`, `sret(size, align)`, `noalias[(readonly, writeonly, nocapture, nonnull, deref=N)]`, `nocapture[(readonly, writeonly, nonnull, deref=N)]` on `ptr` parameters (`readonly` and `writeonly` are mutually exclusive), or `noundef` on any parameter type (`size > 0`, power-of-two `align`).
   - `sret` is valid **only** on parameter `#0` of a `-> void` function.
   - `byval`/`sret` are disallowed on `tail fn`.
 - Optional trailing function/extern optimization attributes `[...]`: `pure` (`memory(none)`), `readonly` (`memory(read)`), `argmem_read` (`memory(argmem: read)`), `argmem_readwrite` (`memory(argmem: readwrite)`), `willreturn`, `speculatable`, `noundef` (non-void return only), `noinline`, `alwaysinline` (defined `fn` only; mutually exclusive with `noinline`), and `cold`.
@@ -191,6 +193,8 @@ dbg_type @ValUnion = union size 8 align 8 { as_i: i64 offset 0, as_f: f64 offset
 | `memcpy %dst, %src, %len` | Non-overlapping byte copy (`%len: u64`) |
 | `memmove %dst, %src, %len` | Overlap-safe byte copy (`%len: u64`) |
 | `memset %dst, %byte, %len` | Byte fill (`%byte: u8`, `%len: u64`) |
+| `%c = memcmp %a, %b, %len` | Lexicographical byte comparison (`(ptr, ptr, u64) -> i32`) |
+| `%eq = memeq %a, %b, %len` | Byte-slice equality (`(ptr, ptr, u64) -> bool`; LLVM inlines small constant lengths) |
 
 ### Atomics & Synchronization
 Orderings: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`. Atomics operate on 8..=64-bit scalar integers (and `ptr` where noted); 128-bit atomics are disallowed so baseline targets never require `-latomic`.
@@ -225,7 +229,8 @@ Orderings: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`. Atomics operat
 | `%s2 = stream_filter %s, @pred[(%env...)]` | Fused filter stage calling `@pred(%elem, %env...) -> bool` |
 | `%r = stream_reduce %s, %init, @step[(%env...)]` | Fused fold sink calling `@step(%acc, %elem, %env...) -> Acc` |
 | `%n = stream_count_eq %s, %needle` | Count matching elements (auto-SIMD for raw `u8` slices) |
-| `%i = stream_find_eq %s, %needle` | First matching index or length (auto-SIMD + `ctz` for raw `u8` slices) |
+| `%i = stream_find_eq %s, %needle` | First matching index or length (auto-SIMD + `ctz` for raw scalar/pointer slices) |
+| `%i = stream_find_any %s, %n0, %n1 [, %n2 [, %n3]]` | First index matching any of 2–4 needles, or length (256B/64B/16B auto-SIMD OR-skip + `ctz`) |
 | `%r = region_enter[(%alloc_fn, %free_fn)]` | Open a lexical escape-verified arena scope (`region`; optional `(u64 /*align*/, u64 /*size*/) -> ptr` overflow allocator and `(ptr) -> void` deallocator fn ptrs, libc `malloc`/`free` fallback if omitted/null) |
 | `%p = region_alloc %r, %size, align <N>` | O(1) bump-pointer allocation in `%r` (`%size: u64`, power-of-two `N`) |
 | `region_exit %r` | Destroy `%r` and bulk-free all overflow chunks (escape/use-after-exit verified) |
@@ -257,7 +262,7 @@ Bedrock lowers directly to LLVM IR; frontends are responsible for inserting lang
 Every basic block must end with exactly one terminator (any terminator may carry a trailing `@loc("file":line:col)`):
 
 - `br target(%a0, ...) [loop(...)]` — unconditional branch (optional LLVM `!llvm.loop` hints: `vectorize[=true|false]`, `vectorize_width=N`, `interleave=N`, `unroll=disable|full|N`, `parallel`).
-- `br_if %cond, then_bb(%a...), else_bb(%b...) [loop(...)]` — conditional branch (`%cond: bool`; optional `[loop(...)]` hints).
+- `br_if %cond, then_bb(%a...), else_bb(%b...) [likely|unlikely] [loop(...)]` — conditional branch (`%cond: bool`; optional `[likely]`/`[unlikely]` branch weights and `[loop(...)]` hints).
 - `switch %val, default def_bb(%d...), [0 => b0(%x...), -1 => b1(%y...)]` — multi-way integer jump table (cases must be unique modulo the scrutinee bit width).
 - `ret [%v0, %v1, ...]` — return zero, one, or multiple values matching the function signature.
 - `tail_call @callee(%a0, ...)` — guaranteed `musttail` when caller and callee are both `tail fn` (cannot target variadic externs).
@@ -276,12 +281,12 @@ bedrock --version                                                 # Print bedroc
 bedrock check a.brir b.brir --diagnostics=json                    # Multi-module + cross-module ABI verification (single-pass recovery)
 bedrock check - < prog.brir                                       # Verify from stdin
 bedrock opt prog.brir --dump-passes                               # Inspect IR after each bedrock-opt pass
-bedrock emit-llvm prog.brir [-O0|-O1|-O2|-O3|-Os] [--target=<triple>] [--lto=<none|thin|full>] [-g]  # Print lowered opaque-pointer LLVM IR
-bedrock build a.brir b.brir helper.o -L ./lib -lfoo -Wl,-rpath,. -o app [-O0|-O1|-O2|-O3|-Os] [--cpu=native] [-g] [--lto=<none|thin|full>] [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>] [--linker=lld] [--cache-dir=.cache]
+bedrock emit-llvm prog.brir [-O0|-O1|-O2|-O3|-Os|-Oz] [--target=<triple>] [--lto=<none|thin|full>] [-g]  # Print lowered opaque-pointer LLVM IR
+bedrock build a.brir b.brir helper.o -L ./lib -lfoo -Wl,-rpath,. -o app [-O0|-O1|-O2|-O3|-Os|-Oz] [--cpu=native] [-g] [--strip] [--lto=<none|thin|full>] [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>] [--linker=lld] [--cache-dir=.cache]
 bedrock build -c mod.brir --target=aarch64-unknown-linux-gnu -o mod.o   # Cross-compile relocatable object
 bedrock build --static-lib a.brir b.brir -o libfoo.a              # Emit static archive library
 bedrock build --shared a.brir b.brir -o libfoo.so                 # Emit shared library
-bedrock run a.brir b.brir helper.o [-O0|-O1|-O2|-O3|-Os|--no-opt] [-g] [--lto=<none|thin|full>] [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>] [--cache-dir=.cache] [-- args...]
+bedrock run a.brir b.brir helper.o [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt] [-g] [--lto=<none|thin|full>] [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>] [--cache-dir=.cache] [-- args...]
 ```
 
 Any instruction or terminator in `.brir` may carry an optional trailing `@loc("file.src":line:col)` annotation stored in lockstep on each `Block` (`Block.inst_locs` / `Block.term_loc`), preserved through `bedrock-opt` passes, and lowered to DWARF `!DILocation` metadata when compiled with `-g` / `debug_info: true`.

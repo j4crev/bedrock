@@ -26,15 +26,15 @@ fn usage() -> &'static str {
        bedrock check <file.brir|->... [--diagnostics=json]\n  \
        bedrock opt <file.brir|-> [--dump-passes] [--diagnostics=json]\n  \
        bedrock emit-ir <file.brir|-> [--no-opt] [--dump-passes]\n  \
-       bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>]\n                    \
+       bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt] [--target=<triple>]\n                    \
                          [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin|full>] [-g|--debug]\n  \
        bedrock build <file.brir|file.o|file.a|->... -o <output> [-c|--emit-obj|--static-lib|--shared]\n                \
-                     [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
-                     [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n                \
+                     [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
+                     [--feature=<feat>...] [-g|--debug] [--strip] [--lto=<none|thin|full>]\n                \
                      [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n                \
                      [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n                \
                      [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [--diagnostics=json]\n  \
-       bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|--no-opt] [--cpu=<cpu>]\n              \
+       bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt] [--cpu=<cpu>]\n              \
                    [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n              \
                    [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n              \
                    [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n              \
@@ -62,7 +62,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
              Verifies and prints canonical `.brir` text (optimized by default, or raw with `--no-opt`).\n",
         ),
         "emit-llvm" => Some(
-            "USAGE:\n  bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|--no-opt]\n                    \
+            "USAGE:\n  bedrock emit-llvm <file.brir|-> [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt]\n                    \
              [--target=<triple>] [--cpu=<cpu>] [--feature=<feat>...] [--lto=<none|thin|full>]\n                    \
              [-g|--debug] [--diagnostics=json]\n\n\
              Lowers High IR and prints modern opaque-pointer LLVM `.ll` IR to stdout.\n",
@@ -70,8 +70,8 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "build" => Some(
             "USAGE:\n  bedrock build <file.brir|file.o|file.a|->... [-o <output>]\n                \
              [-c|--emit-obj|--static-lib|--shared]\n                \
-             [-O0|-O1|-O2|-O3|-Os|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
-             [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n                \
+             [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt] [--target=<triple>] [--cpu=<cpu>]\n                \
+             [--feature=<feat>...] [-g|--debug] [--strip] [--lto=<none|thin|full>]\n                \
              [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n                \
              [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n                \
              [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [--diagnostics=json]\n\n\
@@ -79,7 +79,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
              executable, relocatable `.o` object, `.a` static library, or `.so`/`.dylib` shared library.\n",
         ),
         "run" => Some(
-            "USAGE:\n  bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|--no-opt]\n              \
+            "USAGE:\n  bedrock run <file.brir|file.o|file.a|->... [-O0|-O1|-O2|-O3|-Os|-Oz|--no-opt]\n              \
              [--cpu=<cpu>] [--feature=<feat>...] [-g|--debug] [--lto=<none|thin|full>]\n              \
              [--pgo-generate[=<dir>] | --pgo-use=<file.profdata>]\n              \
              [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n              \
@@ -388,9 +388,12 @@ fn parse_opt_level(val: &str) -> Result<OptLevel, CliError> {
         "2" => Ok(OptLevel::O2),
         "3" | "speed" => Ok(OptLevel::Speed),
         "s" | "size" => Ok(OptLevel::Size),
+        "z" | "sizemin" => Ok(OptLevel::SizeMin),
         other => Err(CliError::simple(
             "E_CLI",
-            format!("invalid optimization level `{other}` (expected `0`, `1`, `2`, `3`, or `s`)"),
+            format!(
+                "invalid optimization level `{other}` (expected `0`, `1`, `2`, `3`, `s`, or `z`)"
+            ),
         )),
     }
 }
@@ -898,6 +901,10 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
                     }
                     "-g" | "--debug" => {
                         cfg.debug_info = true;
+                        i += 1;
+                    }
+                    "--strip" => {
+                        cfg.strip = true;
                         i += 1;
                     }
                     "--target" => {

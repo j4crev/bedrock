@@ -44,6 +44,7 @@ pub struct CBuildOptions {
     pub opt_level: u32
     pub pgo_mode: u32
     pub pgo_path: std.ffi.Ptr<u8>
+    pub strip: bool
 }
 
 /// Matches `struct BedrockBuildStats` in `bedrock.h`.
@@ -111,6 +112,7 @@ priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> Bui
     }
     bopts.optimize = opt.optimize
     bopts.debug_info = opt.debug_info
+    bopts.strip = opt.strip
     bopts.output_kind = if opt.output_kind == 1 { .Object }
         else if opt.output_kind == 2 { .StaticLib }
         else if opt.output_kind == 3 { .SharedLib }
@@ -121,6 +123,7 @@ priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> Bui
         else if opt.opt_level == 3 { .O2 }
         else if opt.opt_level == 4 { .Speed }
         else if opt.opt_level == 5 { .Size }
+        else if opt.opt_level == 6 { .SizeMin }
         else if opt.optimize { .Speed }
         else { .None }
     bopts.pgo_mode = if opt.pgo_mode == 1 { .Generate } else if opt.pgo_mode == 2 { .Use } else { .None }
@@ -174,6 +177,7 @@ pub fn bedrock_build_options_default() -> CBuildOptions {
         opt_level: 0u32,
         pgo_mode: 0u32,
         pgo_path: std.ffi.Ptr.null(),
+        strip: false,
     }
 }
 

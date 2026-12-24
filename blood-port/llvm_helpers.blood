@@ -91,9 +91,18 @@ pub fn push_llvm_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
         .SRet { size, align } => {
             out.push_str(" sret(["); out.push_u64(size.to_u64()); out.push_str(" x i8]) align "); out.push_u64(align.to_u64())
         }
-        .NoAlias { readonly, nonnull, deref } => {
+        .NoAlias { readonly, writeonly, nocapture, nonnull, deref } => {
             out.push_str(" noalias")
             if readonly { out.push_str(" readonly") }
+            if writeonly { out.push_str(" writeonly") }
+            if nocapture { out.push_str(" nocapture") }
+            if nonnull { out.push_str(" nonnull") }
+            if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
+        }
+        .NoCapture { readonly, writeonly, nonnull, deref } => {
+            out.push_str(" nocapture")
+            if readonly { out.push_str(" readonly") }
+            if writeonly { out.push_str(" writeonly") }
             if nonnull { out.push_str(" nonnull") }
             if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
         }

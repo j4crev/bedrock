@@ -52,8 +52,18 @@ struct FactSet {
     trail: Vec<FactUndo>,
 }
 
+#[derive(Copy, Clone)]
+enum SelectBound {
+    MinU(ValueId, ValueId),
+    MaxU(ValueId, ValueId),
+    MinS(ValueId, ValueId),
+    MaxS(ValueId, ValueId),
+}
+
 struct ValueFacts {
     icmps: HashMap<ValueId, (IcmpOp, ValueId, ValueId)>,
+    bool_and: HashMap<ValueId, (ValueId, ValueId)>,
+    bool_or: HashMap<ValueId, (ValueId, ValueId)>,
     u_consts: HashMap<ValueId, u64>,
     s_consts: HashMap<ValueId, i64>,
     max_vals: HashMap<ValueId, u64>,
@@ -61,8 +71,14 @@ struct ValueFacts {
     zext_of: HashMap<ValueId, (ValueId, Type)>,
     /// `dst -> (base, c, flags)` for `add base, const_c` (non-negative `c`).
     add_const: HashMap<ValueId, (ValueId, u64, IntFlags)>,
+    /// `dst -> (lhs, rhs)` for dynamic `add lhs, rhs` (used for subslice `start + i < end`).
+    add_dyn: HashMap<ValueId, (ValueId, ValueId)>,
     /// `canon(base) -> [(sub_dst, k)]` for `sub base, const_k` (non-negative `k`).
     sub_const_by_base: HashMap<ValueId, Vec<(ValueId, u64)>>,
+    /// `canon(end) -> [(sub_dst, canon(start))]` for dynamic `sub end, start`.
+    sub_dyn_by_base: HashMap<ValueId, Vec<(ValueId, ValueId)>>,
+    /// `dst -> SelectBound` for `min`/`max` select idioms (`select (a < b), a, b`, etc.).
+    select_bounds: HashMap<ValueId, SelectBound>,
     /// `dst -> canonical_src` for same-width integer `bitcast` (`i64 <-> u64`, etc.).
     same_bits: HashMap<ValueId, ValueId>,
 }
@@ -186,6 +202,51 @@ impl FactSet {
         self.sle_by_lhs.get(&a).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    fn record_bool(&mut self, cond: ValueId, is_true: bool, vf: &ValueFacts) {
+        self.record_bool_rec(cond, is_true, vf, 0);
+    }
+
+    fn record_bool_rec(&mut self, cond: ValueId, is_true: bool, vf: &ValueFacts, depth: u8) {
+        if depth >= 8 {
+            return;
+        }
+        if let Some(&(op, lhs, rhs)) = vf.icmps.get(&cond) {
+            self.record_icmp(op, lhs, rhs, is_true, vf);
+            return;
+        }
+        if is_true {
+            if let Some(&(a, b)) = vf.bool_and.get(&cond) {
+                self.record_bool_rec(a, true, vf, depth + 1);
+                self.record_bool_rec(b, true, vf, depth + 1);
+            }
+        } else if let Some(&(a, b)) = vf.bool_or.get(&cond) {
+            self.record_bool_rec(a, false, vf, depth + 1);
+            self.record_bool_rec(b, false, vf, depth + 1);
+        }
+    }
+
+    fn is_bool_provably_false(&self, cond: ValueId, vf: &ValueFacts) -> bool {
+        self.is_bool_provably_false_rec(cond, vf, 0)
+    }
+
+    fn is_bool_provably_false_rec(&self, cond: ValueId, vf: &ValueFacts, depth: u8) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        if let Some(&(op, lhs, rhs)) = vf.icmps.get(&cond) {
+            return self.is_provably_false(op, lhs, rhs, vf);
+        }
+        if let Some(&(a, b)) = vf.bool_and.get(&cond) {
+            return self.is_bool_provably_false_rec(a, vf, depth + 1)
+                || self.is_bool_provably_false_rec(b, vf, depth + 1);
+        }
+        if let Some(&(a, b)) = vf.bool_or.get(&cond) {
+            return self.is_bool_provably_false_rec(a, vf, depth + 1)
+                && self.is_bool_provably_false_rec(b, vf, depth + 1);
+        }
+        false
+    }
+
     fn record_icmp(
         &mut self,
         op: IcmpOp,
@@ -283,6 +344,22 @@ impl FactSet {
         if let Some(&(base, c, flags)) = vf.add_const.get(&v) {
             if flags.nsw && c <= i64::MAX as u64 && self.is_non_neg(base, vf) {
                 return true;
+            }
+        }
+        // `min_s(a, b) >= 0` if both `a, b >= 0`; `max_s(a, b) >= 0` if either `a >= 0` or `b >= 0`.
+        if let Some(&sb) = vf.select_bounds.get(&v) {
+            match sb {
+                SelectBound::MinS(x, y) => {
+                    if self.is_non_neg(x, vf) && self.is_non_neg(y, vf) {
+                        return true;
+                    }
+                }
+                SelectBound::MaxS(x, y) => {
+                    if self.is_non_neg(x, vf) || self.is_non_neg(y, vf) {
+                        return true;
+                    }
+                }
+                SelectBound::MinU(_, _) | SelectBound::MaxU(_, _) => {}
             }
         }
         false
@@ -391,7 +468,53 @@ impl FactSet {
                 }
             }
         }
+        // Dynamic subslice offset: `a = start + i` with `start <=u end`, `end <=u b`, and `i <u (end - start)`.
+        if let Some(&(lhs, rhs)) = vf.add_dyn.get(&a) {
+            let check_subslice = |start: ValueId, idx: ValueId| -> bool {
+                // Direct `end == b` or any `end <=u b` recorded in `ule_ins(b)`.
+                let check_end = |end: ValueId| -> bool {
+                    let Some(subs) = vf.sub_dyn_by_base.get(&end) else {
+                        return false;
+                    };
+                    for &(sub_v, sub_start) in subs {
+                        if sub_start == start
+                            && self.has_ule_shallow(start, end, vf)
+                            && (self.ult.contains(&(idx, vf.canon(sub_v)))
+                                || self.ult_outs(idx).contains(&vf.canon(sub_v))
+                                || self
+                                    .ule_outs(idx)
+                                    .iter()
+                                    .any(|&m| self.ult.contains(&(m, vf.canon(sub_v)))))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if check_end(b) {
+                    return true;
+                }
+                for &end in self.ule_ins(b) {
+                    if check_end(end) {
+                        return true;
+                    }
+                }
+                false
+            };
+            if check_subslice(lhs, rhs) || check_subslice(rhs, lhs) {
+                return true;
+            }
+        }
         false
+    }
+
+    fn has_ule_shallow(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
+        let a = vf.canon(a);
+        let b = vf.canon(b);
+        a == b
+            || self.ule.contains(&(a, b))
+            || self.ult.contains(&(a, b))
+            || (self.is_non_neg(a, vf) && self.has_sle_direct_or_trans(a, b, vf))
     }
 
     fn has_ule(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
@@ -422,6 +545,40 @@ impl FactSet {
         }
         if let (Some(&(sx, _)), Some(&(sy, _))) = (vf.zext_of.get(&a), vf.zext_of.get(&b)) {
             if self.ule.contains(&(vf.canon(sx), vf.canon(sy))) {
+                return true;
+            }
+        }
+        // Dynamic subslice end: `a = start + sub_len` with `start <=u end`, `end <=u b`, and `sub_len <=u (end - start)`.
+        if let Some(&(lhs, rhs)) = vf.add_dyn.get(&a) {
+            let check_subslice = |start: ValueId, len_v: ValueId| -> bool {
+                let check_end = |end: ValueId| -> bool {
+                    let Some(subs) = vf.sub_dyn_by_base.get(&end) else {
+                        return false;
+                    };
+                    for &(sub_v, sub_start) in subs {
+                        let sub_c = vf.canon(sub_v);
+                        if sub_start == start
+                            && self.has_ule_shallow(start, end, vf)
+                            && (len_v == sub_c
+                                || self.ule.contains(&(len_v, sub_c))
+                                || self.ult.contains(&(len_v, sub_c)))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if check_end(b) {
+                    return true;
+                }
+                for &end in self.ule_ins(b) {
+                    if check_end(end) {
+                        return true;
+                    }
+                }
+                false
+            };
+            if check_subslice(lhs, rhs) || check_subslice(rhs, lhs) {
                 return true;
             }
         }
@@ -723,17 +880,15 @@ fn back_edge_step_cannot_wrap(
         } else {
             return false;
         };
-        if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
-            let mark = hdr_facts.checkpoint();
-            hdr_facts.record_icmp(op, lhs, rhs, is_true, vf);
-            let p = vf.canon(param);
-            let safe = (step == 1 && !hdr_facts.slt_outs(p).is_empty()) || {
-                let safe_limit = ty_max.saturating_sub(step as i64).saturating_add(1);
-                hdr_facts.has_slt_const(p, safe_limit, vf)
-            };
-            hdr_facts.rollback(mark);
-            return safe;
-        }
+        let mark = hdr_facts.checkpoint();
+        hdr_facts.record_bool(*cond, is_true, vf);
+        let p = vf.canon(param);
+        let safe = (step == 1 && !hdr_facts.slt_outs(p).is_empty()) || {
+            let safe_limit = ty_max.saturating_sub(step as i64).saturating_add(1);
+            hdr_facts.has_slt_const(p, safe_limit, vf)
+        };
+        hdr_facts.rollback(mark);
+        return safe;
     }
     false
 }
@@ -752,12 +907,17 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
     // Collect definitions in RPO order so dominating constants/masks/casts are always seen first.
     let mut vf = ValueFacts {
         icmps: HashMap::new(),
+        bool_and: HashMap::new(),
+        bool_or: HashMap::new(),
         u_consts: HashMap::new(),
         s_consts: HashMap::new(),
         max_vals: HashMap::new(),
         zext_of: HashMap::new(),
         add_const: HashMap::new(),
+        add_dyn: HashMap::new(),
         sub_const_by_base: HashMap::new(),
+        sub_dyn_by_base: HashMap::new(),
+        select_bounds: HashMap::new(),
         same_bits: HashMap::new(),
     };
 
@@ -806,6 +966,9 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     rhs,
                     ..
                 } => {
+                    if func.value_type(dst) == Some(Type::Bool) {
+                        vf.bool_and.insert(dst, (lhs, rhs));
+                    }
                     let l = vf.canon(lhs);
                     let r = vf.canon(rhs);
                     let hi = match (vf.max_vals.get(&l), vf.max_vals.get(&r)) {
@@ -816,6 +979,17 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     };
                     if let Some(m) = hi {
                         vf.max_vals.insert(dst, m);
+                    }
+                }
+                Inst::IntBin {
+                    dst,
+                    op: IntBinOp::Or,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if func.value_type(dst) == Some(Type::Bool) {
+                        vf.bool_or.insert(dst, (lhs, rhs));
                     }
                 }
                 Inst::IntBin {
@@ -844,6 +1018,8 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                         vf.add_const.insert(dst, (l, c, flags));
                     } else if let Some(&c) = vf.u_consts.get(&l) {
                         vf.add_const.insert(dst, (r, c, flags));
+                    } else {
+                        vf.add_dyn.insert(dst, (l, r));
                     }
                 }
                 Inst::IntBin {
@@ -857,6 +1033,62 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     let r = vf.canon(rhs);
                     if let Some(&k) = vf.u_consts.get(&r) {
                         vf.sub_const_by_base.entry(l).or_default().push((dst, k));
+                    } else {
+                        vf.sub_dyn_by_base.entry(l).or_default().push((dst, r));
+                    }
+                }
+                Inst::Select {
+                    dst,
+                    cond,
+                    then_val,
+                    else_val,
+                } => {
+                    if let Some(&(op, lhs, rhs)) = vf.icmps.get(&cond) {
+                        let l = vf.canon(lhs);
+                        let r = vf.canon(rhs);
+                        let t = vf.canon(then_val);
+                        let e = vf.canon(else_val);
+                        let bound = match op {
+                            IcmpOp::Ult | IcmpOp::Ule if l == t && r == e => {
+                                Some(SelectBound::MinU(l, r))
+                            }
+                            IcmpOp::Ugt | IcmpOp::Uge if l == e && r == t => {
+                                Some(SelectBound::MinU(l, r))
+                            }
+                            IcmpOp::Ult | IcmpOp::Ule if l == e && r == t => {
+                                Some(SelectBound::MaxU(l, r))
+                            }
+                            IcmpOp::Ugt | IcmpOp::Uge if l == t && r == e => {
+                                Some(SelectBound::MaxU(l, r))
+                            }
+                            IcmpOp::Slt | IcmpOp::Sle if l == t && r == e => {
+                                Some(SelectBound::MinS(l, r))
+                            }
+                            IcmpOp::Sgt | IcmpOp::Sge if l == e && r == t => {
+                                Some(SelectBound::MinS(l, r))
+                            }
+                            IcmpOp::Slt | IcmpOp::Sle if l == e && r == t => {
+                                Some(SelectBound::MaxS(l, r))
+                            }
+                            IcmpOp::Sgt | IcmpOp::Sge if l == t && r == e => {
+                                Some(SelectBound::MaxS(l, r))
+                            }
+                            _ => None,
+                        };
+                        if let Some(sb) = bound {
+                            vf.select_bounds.insert(dst, sb);
+                            if let SelectBound::MinU(a, b) = sb {
+                                let hi = match (vf.max_vals.get(&a), vf.max_vals.get(&b)) {
+                                    (Some(&ha), Some(&hb)) => Some(ha.min(hb)),
+                                    (Some(&ha), None) => Some(ha),
+                                    (None, Some(&hb)) => Some(hb),
+                                    (None, None) => None,
+                                };
+                                if let Some(m) = hi {
+                                    vf.max_vals.insert(dst, m);
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -882,6 +1114,28 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
     }
 
     let mut facts = FactSet::default();
+    // Seed global SSA min/max facts from `select` instructions (valid everywhere `dst` is in scope).
+    for (&dst, &sb) in &vf.select_bounds {
+        let d = vf.canon(dst);
+        match sb {
+            SelectBound::MinU(a, b) => {
+                facts.insert_ule(d, a);
+                facts.insert_ule(d, b);
+            }
+            SelectBound::MaxU(a, b) => {
+                facts.insert_ule(a, d);
+                facts.insert_ule(b, d);
+            }
+            SelectBound::MinS(a, b) => {
+                facts.insert_sle(d, a);
+                facts.insert_sle(d, b);
+            }
+            SelectBound::MaxS(a, b) => {
+                facts.insert_sle(a, d);
+                facts.insert_sle(b, d);
+            }
+        }
+    }
     let mut stack = vec![DfsStep::Enter(0)];
 
     while let Some(step) = stack.pop() {
@@ -919,12 +1173,10 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     } = &func.blocks[pred].term
                     {
                         if then_target.block != else_target.block {
-                            if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
-                                if then_target.block.0 as usize == bi {
-                                    facts.record_icmp(op, lhs, rhs, true, &vf);
-                                } else if else_target.block.0 as usize == bi {
-                                    facts.record_icmp(op, lhs, rhs, false, &vf);
-                                }
+                            if then_target.block.0 as usize == bi {
+                                facts.record_bool(*cond, true, &vf);
+                            } else if else_target.block.0 as usize == bi {
+                                facts.record_bool(*cond, false, &vf);
                             }
                         }
                     }
@@ -983,15 +1235,19 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
         let mut kept = Vec::with_capacity(old.len());
         let mut kept_locs = Vec::with_capacity(old.len());
         for (inst, loc) in old {
-            if let Inst::TrapIf { cond, .. } = &inst {
-                if let Some(&(op, lhs, rhs)) = vf.icmps.get(cond) {
-                    if facts.is_provably_false(op, lhs, rhs, &vf) {
+            match &inst {
+                Inst::TrapIf { cond, .. } => {
+                    if facts.is_bool_provably_false(*cond, &vf) {
                         // Provably unreachable trap — eliminate!
                         continue;
                     }
                     // Surviving `trap_if cond` proves `!cond` for the remainder of the dominated region!
-                    facts.record_icmp(op, lhs, rhs, false, &vf);
+                    facts.record_bool(*cond, false, &vf);
                 }
+                Inst::Assume { cond } => {
+                    facts.record_bool(*cond, true, &vf);
+                }
+                _ => {}
             }
             kept.push(inst);
             kept_locs.push(loc);

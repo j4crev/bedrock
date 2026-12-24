@@ -58,6 +58,8 @@ priv fn remap_inst(vmap: Map<ValueId, ValueId>, inst: Inst) -> Inst {
         .Memcpy { dst, src, len } => .Memcpy { dst: remap_val(vmap, dst), src: remap_val(vmap, src), len: remap_val(vmap, len) }
         .Memmove { dst, src, len } => .Memmove { dst: remap_val(vmap, dst), src: remap_val(vmap, src), len: remap_val(vmap, len) }
         .Memset { dst, val, len } => .Memset { dst: remap_val(vmap, dst), val: remap_val(vmap, val), len: remap_val(vmap, len) }
+        .Memcmp { dst, lhs, rhs, len } => .Memcmp { dst: remap_val(vmap, dst), lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), len: remap_val(vmap, len) }
+        .Memeq { dst, lhs, rhs, len } => .Memeq { dst: remap_val(vmap, dst), lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), len: remap_val(vmap, len) }
         .AtomicLoad { dst, ty, addr, order } => .AtomicLoad { dst: remap_val(vmap, dst), ty, addr: remap_val(vmap, addr), order }
         .AtomicStore { ty, addr, val, order } => .AtomicStore { ty, addr: remap_val(vmap, addr), val: remap_val(vmap, val), order }
         .AtomicRmw { dst, op, addr, val, order } => .AtomicRmw { dst: remap_val(vmap, dst), op, addr: remap_val(vmap, addr), val: remap_val(vmap, val), order }
@@ -286,7 +288,7 @@ priv fn can_self_inline(func: Function, fi: u64) -> bool {
                 || (inst is .SoaFree) || (inst is .SoaLoad) || (inst is .SoaStore)
                 || (inst is .StreamSlice) || (inst is .StreamSoa) || (inst is .StreamRange)
                 || (inst is .StreamMap) || (inst is .StreamFilter) || (inst is .StreamReduce)
-                || (inst is .StreamCountEq) || (inst is .StreamFindEq) {
+                || (inst is .StreamCountEq) || (inst is .StreamFindEq) || (inst is .StreamFindAny) {
                 return false
             }
             match inst {
