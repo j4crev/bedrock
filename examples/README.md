@@ -24,4 +24,4 @@ Run any of these directly with `bedrock run <file>` or inspect their optimizatio
 
 ## 3. Benchmarks (`benchmarks/`)
 
-- [`benchmarks/`](benchmarks/README.md) — Apples-to-apples performance suite comparing Bedrock (`--cpu=native -O3`) against equivalent C baselines compiled with the same `clang` (`-O3 -march=native` / `-mcpu=native`) and system CLI tools (`wc`, `grep`, `rg`, `awk`).
+- [`benchmarks/`](benchmarks/README.md) — Full benchmark documentation and reproducible 8-workload performance suite (`python3 examples/benchmarks/run.py`) comparing Bedrock (`-O3 --cpu=native`) against equivalent C baselines compiled with the same `clang` (`-O3 -march=native` / `-mcpu=native`) and system CLI tools (`wc`, `grep`, `rg`, `awk`) — covering 256B/iter auto-SIMD byte scanning, SoA dead-column elimination, 64B SIMD delimiter-bitmask CSV parsing, `musttail` bytecode VM dispatch, and hardware-accelerated `bf16_dot` GEMM — plus full results and methodology for the third-party `bddicken/languages` suite.
