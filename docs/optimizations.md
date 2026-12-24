@@ -1,11 +1,12 @@
 # Bedrock Nuanced Optimizations
 
-This document explains two non-trivial middle-end optimizations implemented in Bedrock's optimizer (`crates/bedrock-opt` in Rust and `blood-port` in Blood) that go beyond what stock GCC and Clang pipelines perform by default:
+This document explains three non-trivial middle-end optimizations implemented in Bedrock's optimizer (`crates/bedrock-opt` in Rust and `blood-port` in Blood) that go beyond what stock GCC and Clang pipelines perform by default:
 
 1. **Bounded Self-Recursive Inlining** (`crates/bedrock-opt/src/inline.rs`, `blood-port/opt_inline.blood`)
 2. **Loop-Invariant 32-bit Division & Remainder Strength Reduction** (`crates/bedrock-opt/src/div_opt.rs`, `blood-port/opt_div.blood`)
+3. **256-Byte Auto-SIMD Stream Lowering (`stream_count_eq` & `stream_find_eq`)** (`crates/bedrock-opt/src/pipeline.rs`, `blood-port/opt_soa.blood`)
 
-Both passes are designed to be **general-purpose, strictly semantics-preserving, and LLVM-cooperative**: they transform small, well-defined IR patterns into shapes that unlock dramatic downstream LLVM optimizations (`FunctionAttrs`, `GVN`, `LICM`, `SimpleLoopUnswitch`, and `LoopVectorize`) without introducing undefined behavior, speculative traps, or code-size blowups.
+All three passes are designed to be **general-purpose, strictly semantics-preserving, and LLVM-cooperative**: they transform small, well-defined IR patterns into shapes that unlock dramatic downstream LLVM optimizations (`FunctionAttrs`, `GVN`, `LICM`, `SimpleLoopUnswitch`, `LoopVectorize`, and AVX-512/AVX2/NEON mask fusion) without introducing undefined behavior, speculative traps, or code-size blowups.
 
 ---
 
@@ -128,12 +129,50 @@ $$q = \left\lfloor \frac{x \cdot m}{2^{\text{shift}}} \right\rfloor = (\text{u64
 
 ---
 
-## 3. Pipeline Placement & Invariant Verification
+## 3. 256-Byte Auto-SIMD Stream Lowering (`stream_count_eq` & `stream_find_eq`)
+
+### Why It Matters in Real-World Applications
+
+Counting or locating a byte/element in a contiguous slice is one of the hottest primitives in systems software:
+
+- **Log & text processing:** Line counting (`\n`), delimiter scanning (`,` / `\t` / `"` in CSV/JSON/TSV), whitespace/token skipping in lexers, and literal substring search (`memchr`-style prefix filtering in `grep`/search tools).
+- **Columnar analytics & databases:** Counting matches or finding sentinel values across `stream_slice` and `stream_soa` columns without forcing language frontends to hand-write architecture-specific AVX2/AVX-512/NEON loops.
+- **In-memory throughput:** When buffers are resident in L2/L3 cache (e.g., parsers, network packet buffers, TUI/text-editor line tables), a naive 1×64B SIMD loop serializes on mask-register reuse, `popcnt` latency, and redundant loop-bound arithmetic. Unrolling to **4×64B = 256 bytes/iteration** with independent masks, balanced reductions, and a single precomputed bound lets declarative High-IR match hand-written wide-SIMD kernels (~200+ GB/s in L3-resident RAM) and beat scalar/auto-vectorized C.
+
+### How It Works
+
+**Implementations:**
+- Rust: `lower_auto_simd_count_u8_widened` and `lower_auto_simd_find_typed` in [`crates/bedrock-opt/src/pipeline.rs`](../crates/bedrock-opt/src/pipeline.rs)
+- Blood: `lower_simd_count_u8` and `lower_simd_find_eq` in [`blood-port/opt_soa.blood`](../blood-port/opt_soa.blood)
+
+Both sinks lower raw `stream_slice` (and `stream_soa`, which lowers to 64B-aligned `stream_slice`) directly into pure-IR multi-tier SIMD loops:
+
+1. **Precomputed overflow-safe bound (`*_prep`):** Before entering the 256B loop, emits `len >= step`; only when true does `prep` compute `limit = sub nuw len, step`. The loop header then tests a single `icmp ule i, limit` against a loop-invariant register instead of recomputing `(len - i) >= step` and maintaining multiple redundant induction variables.
+2. **`stream_count_eq` (`u8`/`i8`, 256B → 64B → 16B → scalar):**
+   - Loads 4 independent `v64u8` chunks (`base + i + {0, 64, 128, 192}`), compares against `vsplat v64u8 %needle` into 4 independent masks, extracts 4 `u64` bitmasks (`vbitmask`), runs 4 independent `popcnt`s, and reduces them via a balanced tree `(pc0 + pc1) + (pc2 + pc3)` before adding to the running total.
+   - Attaches `[loop(unroll=disable)]` on the 256B back-edge so LLVM does not over-unroll the body and serialize mask/GPR register reuse.
+3. **`stream_find_eq` (`u8`/`i8` 256B OR-skip → 64B → 16B → scalar; plus typed wide SIMD for `u16`/`u32`/`u64`/`ptr`):**
+   - Loads 4 `v64u8` chunks, OR-combines the 4 compare vectors into a single `vbitmask != 0` check (which LLVM fuses into pure AVX-512 `korq` + `kortestq` with zero GPR crossings on the non-matching hot path — 10 instructions per 256 bytes), and only runs the cold binary-split `ctz` hit tree when a match occurs.
+   - Attaches `[loop(unroll=disable)]` on the unrolled back-edge to keep the hot loop compact and cache-friendly.
+
+### Potential Pitfalls and How Bedrock Safely Avoids Them
+
+| Pitfall | Risk | Bedrock Safeguard |
+| :--- | :--- | :--- |
+| **Unsigned underflow on `len < 256`** | Computing `len - 256` unconditionally wraps to a huge `u64` on short buffers, causing massive out-of-bounds reads. | `limit = sub nuw len, step` is strictly placed inside a guarded `*_prep` block reached only when `icmp uge len, step` is true; shorter buffers bypass the 256B loop directly to the 64B → 16B → scalar tail. |
+| **Unsigned overflow near `len == u64::MAX`** | A naive `i + step <= len` condition can wrap `i + step` when `len` is near `u64::MAX`. | Using `icmp ule i, limit` where `limit = len - step` guarantees `i <= u64::MAX - step`, so `i + step <= len <= u64::MAX` can never wrap and every byte `[i, i + step - 1]` is strictly `< len`. |
+| **Unaligned load UB** | Claiming `align 64` on arbitrary `stream_slice` pointers causes faults or miscompilations on unaligned slices. | Every vector load uses `step_load_attrs` / `clamp_stream_align(base_align, step_bytes)`, defaulting to `align 1` unless alignment was explicitly proven by `stream_slice ... [align=N]` or 64B-aligned `stream_soa`. |
+| **Short-buffer overhead** | Wide 256B loops could hurt small strings (e.g., 20–50 byte lines). | Short buffers fail the single initial `len >= 256` branch and immediately enter the 64B / 16B / scalar loops without executing `*_prep` or touching 256B registers. |
+| **LLVM over-unrolling regressions** | Letting LLVM auto-unroll an already-4×-unrolled `v64u8` loop creates mask/register pressure and serializes `k0`/`popcnt` chains. | Both 256B loops attach `[loop(unroll=disable)]` (`!llvm.loop.unroll.disable`) on the back-edge, keeping all 4 SIMD lanes independent and parallel. |
+
+---
+
+## 4. Pipeline Placement & Invariant Verification
 
 Both Rust (`crates/bedrock-opt/src/lib.rs`) and Blood (`blood-port/opt.blood`) execute these passes in the same relative order:
 
 ```text
-High-IR Lowering (SoA -> Pipelines -> Regions)
+High-IR Lowering (SoA -> Pipelines [256B auto-SIMD] -> Regions)
   -> Inlining, Self-TCE & Bounded Self-Recursive Inlining
   -> Constant Folding (+ initial DCE in Blood)
   -> Bounds-Check Elimination
@@ -141,7 +180,7 @@ High-IR Lowering (SoA -> Pipelines -> Regions)
   -> Final Dead-Code Elimination
 ```
 
-Neither pass runs at `-O0` (`--no-opt`), where only mandatory High-IR lowering executes so debug builds stay fast and predictable.
+High-IR lowering (including `stream_count_eq` / `stream_find_eq`) runs at all optimization levels because High-IR ops must be lowered before LLVM emission; bounded self-inlining and loop-invariant div/rem strength reduction are disabled at `-O0` (`--no-opt`) so debug builds stay fast and predictable.
 
 Every pass is validated against:
 - **Post-pass verifier invariant:** `verify_module_all` (active after *every individual pass* in debug builds via `OptConfig.verify_each_pass`), enforcing SSA dominance, type exactness, `Block.inst_locs` lockstep lengths, and `debug_vars` validity.

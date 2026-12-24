@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
     Block, BlockId, BranchTarget, Callee, FastMathFlags, FcmpOp, FuncId, Function, IcmpOp, Inst,
-    IntBinOp, IntFlags, MemAttrs, Module, SoaId, StreamElem, Term, Type, ValueId,
+    IntBinOp, IntFlags, LoopHint, MemAttrs, Module, SoaId, StreamElem, Term, Type, UnrollHint,
+    ValueId,
 };
 
 #[derive(Clone, Debug)]
@@ -496,16 +497,28 @@ fn lower_auto_simd_count_u8_widened(
     let one = func.alloc_value(Type::U64, None);
     let sixteen = func.alloc_value(Type::U64, None);
     let sixtyfour = func.alloc_value(Type::U64, None);
+    let c128 = func.alloc_value(Type::U64, None);
+    let c192 = func.alloc_value(Type::U64, None);
+    let c256 = func.alloc_value(Type::U64, None);
+    let has_256 = func.alloc_value(Type::Bool, None);
     let vneedle64 = func.alloc_value(Type::V64U8, None);
     let vneedle16 = func.alloc_value(Type::V16U8, None);
 
-    let loop_base = func.blocks.len() as u32;
-    let w64_loop_id = BlockId(loop_base);
-    let w64_body_id = BlockId(loop_base + 1);
-    let v16_loop_id = BlockId(loop_base + 2);
-    let v16_body_id = BlockId(loop_base + 3);
-    let tail_loop_id = BlockId(loop_base + 4);
-    let tail_body_id = BlockId(loop_base + 5);
+    let mut next_bid = func.blocks.len() as u32;
+    let mut alloc_bid = || {
+        let id = BlockId(next_bid);
+        next_bid += 1;
+        id
+    };
+    let w256_prep_id = alloc_bid();
+    let w256_loop_id = alloc_bid();
+    let w256_body_id = alloc_bid();
+    let w64_loop_id = alloc_bid();
+    let w64_body_id = alloc_bid();
+    let v16_loop_id = alloc_bid();
+    let v16_body_id = alloc_bid();
+    let tail_loop_id = alloc_bid();
+    let tail_body_id = alloc_bid();
 
     func.blocks[bi].insts.extend([
         Inst::IConst {
@@ -528,6 +541,21 @@ fn lower_auto_simd_count_u8_widened(
             ty: Type::U64,
             value: 64,
         },
+        Inst::IConst {
+            dst: c128,
+            ty: Type::U64,
+            value: 128,
+        },
+        Inst::IConst {
+            dst: c192,
+            ty: Type::U64,
+            value: 192,
+        },
+        Inst::IConst {
+            dst: c256,
+            ty: Type::U64,
+            value: 256,
+        },
         Inst::VSplat {
             dst: vneedle64,
             ty: Type::V64U8,
@@ -538,16 +566,245 @@ fn lower_auto_simd_count_u8_widened(
             ty: Type::V16U8,
             val: needle_u8,
         },
+        Inst::Icmp {
+            dst: has_256,
+            op: IcmpOp::Uge,
+            lhs: len,
+            rhs: c256,
+        },
     ]);
     func.blocks[bi].normalize_inst_locs();
-    func.blocks[bi].term = Term::Br(BranchTarget {
-        block: w64_loop_id,
-        args: vec![zero, zero],
-    });
+    func.blocks[bi].term = Term::BrIf {
+        cond: has_256,
+        then_target: BranchTarget {
+            block: w256_prep_id,
+            args: vec![],
+        },
+        else_target: BranchTarget {
+            block: w64_loop_id,
+            args: vec![zero, zero],
+        },
+    };
 
     let load_attrs_64 = step_load_attrs(alias_region, base_align, 64);
     let load_attrs_16 = step_load_attrs(alias_region, base_align, 16);
     let load_attrs_1 = step_load_attrs(alias_region, base_align, 1);
+
+    // w256_prep: `len >= 256` guaranteed, so `limit_256 = len - 256` never underflows.
+    let limit_256 = func.alloc_value(Type::U64, None);
+    let w256_prep_name = fresh_block_name(used_block_names, format!("pipe{tag}_w256_prep"));
+    func.blocks.push(Block::with_parts(
+        w256_prep_name,
+        vec![],
+        vec![Inst::IntBin {
+            dst: limit_256,
+            op: IntBinOp::Sub,
+            lhs: len,
+            rhs: c256,
+            flags: IntFlags::NUW,
+        }],
+        Term::Br(BranchTarget {
+            block: w256_loop_id,
+            args: vec![zero, zero],
+        }),
+    ));
+
+    // w256_loop(w256i, w256h): overflow-safe `w256i <= len - 256`
+    let w256i = func.alloc_value(Type::U64, None);
+    let w256h = func.alloc_value(Type::U64, None);
+    let in_w256 = func.alloc_value(Type::Bool, None);
+    let w256_loop_name = fresh_block_name(used_block_names, format!("pipe{tag}_w256_loop"));
+    func.blocks.push(Block::with_parts(
+        w256_loop_name,
+        vec![w256i, w256h],
+        vec![Inst::Icmp {
+            dst: in_w256,
+            op: IcmpOp::Ule,
+            lhs: w256i,
+            rhs: limit_256,
+        }],
+        Term::BrIf {
+            cond: in_w256,
+            then_target: BranchTarget {
+                block: w256_body_id,
+                args: vec![],
+            },
+            else_target: BranchTarget {
+                block: w64_loop_id,
+                args: vec![w256i, w256h],
+            },
+        },
+    ));
+
+    // w256_body: 4× independent 64B `v64u8` -> `vbitmask` -> `popcnt` with balanced tree sum.
+    let qp0 = func.alloc_value(Type::Ptr, None);
+    let qp1 = func.alloc_value(Type::Ptr, None);
+    let qp2 = func.alloc_value(Type::Ptr, None);
+    let qp3 = func.alloc_value(Type::Ptr, None);
+    let qv0 = func.alloc_value(Type::V64U8, None);
+    let qv1 = func.alloc_value(Type::V64U8, None);
+    let qv2 = func.alloc_value(Type::V64U8, None);
+    let qv3 = func.alloc_value(Type::V64U8, None);
+    let qc0 = func.alloc_value(Type::V64U8, None);
+    let qc1 = func.alloc_value(Type::V64U8, None);
+    let qc2 = func.alloc_value(Type::V64U8, None);
+    let qc3 = func.alloc_value(Type::V64U8, None);
+    let qm0 = func.alloc_value(Type::U64, None);
+    let qm1 = func.alloc_value(Type::U64, None);
+    let qm2 = func.alloc_value(Type::U64, None);
+    let qm3 = func.alloc_value(Type::U64, None);
+    let qpc0 = func.alloc_value(Type::U64, None);
+    let qpc1 = func.alloc_value(Type::U64, None);
+    let qpc2 = func.alloc_value(Type::U64, None);
+    let qpc3 = func.alloc_value(Type::U64, None);
+    let qs01 = func.alloc_value(Type::U64, None);
+    let qs23 = func.alloc_value(Type::U64, None);
+    let qsall = func.alloc_value(Type::U64, None);
+    let w256h_next = func.alloc_value(Type::U64, None);
+    let w256i_next = func.alloc_value(Type::U64, None);
+    let w256_body_name = fresh_block_name(used_block_names, format!("pipe{tag}_w256_body"));
+    let mut w256_body = Block::with_parts(
+        w256_body_name,
+        vec![],
+        vec![
+            Inst::PtrAdd {
+                dst: qp0,
+                base,
+                offset: w256i,
+                inbounds: true,
+            },
+            Inst::PtrAdd {
+                dst: qp1,
+                base: qp0,
+                offset: sixtyfour,
+                inbounds: true,
+            },
+            Inst::PtrAdd {
+                dst: qp2,
+                base: qp0,
+                offset: c128,
+                inbounds: true,
+            },
+            Inst::PtrAdd {
+                dst: qp3,
+                base: qp0,
+                offset: c192,
+                inbounds: true,
+            },
+            Inst::Load {
+                dst: qv0,
+                ty: Type::V64U8,
+                addr: qp0,
+                attrs: load_attrs_64,
+            },
+            Inst::Load {
+                dst: qv1,
+                ty: Type::V64U8,
+                addr: qp1,
+                attrs: load_attrs_64,
+            },
+            Inst::Load {
+                dst: qv2,
+                ty: Type::V64U8,
+                addr: qp2,
+                attrs: load_attrs_64,
+            },
+            Inst::Load {
+                dst: qv3,
+                ty: Type::V64U8,
+                addr: qp3,
+                attrs: load_attrs_64,
+            },
+            Inst::Icmp {
+                dst: qc0,
+                op: IcmpOp::Eq,
+                lhs: qv0,
+                rhs: vneedle64,
+            },
+            Inst::Icmp {
+                dst: qc1,
+                op: IcmpOp::Eq,
+                lhs: qv1,
+                rhs: vneedle64,
+            },
+            Inst::Icmp {
+                dst: qc2,
+                op: IcmpOp::Eq,
+                lhs: qv2,
+                rhs: vneedle64,
+            },
+            Inst::Icmp {
+                dst: qc3,
+                op: IcmpOp::Eq,
+                lhs: qv3,
+                rhs: vneedle64,
+            },
+            Inst::VBitmask { dst: qm0, val: qc0 },
+            Inst::VBitmask { dst: qm1, val: qc1 },
+            Inst::VBitmask { dst: qm2, val: qc2 },
+            Inst::VBitmask { dst: qm3, val: qc3 },
+            Inst::Popcnt {
+                dst: qpc0,
+                val: qm0,
+            },
+            Inst::Popcnt {
+                dst: qpc1,
+                val: qm1,
+            },
+            Inst::Popcnt {
+                dst: qpc2,
+                val: qm2,
+            },
+            Inst::Popcnt {
+                dst: qpc3,
+                val: qm3,
+            },
+            Inst::IntBin {
+                dst: qs01,
+                op: IntBinOp::Add,
+                lhs: qpc0,
+                rhs: qpc1,
+                flags: IntFlags::NUW,
+            },
+            Inst::IntBin {
+                dst: qs23,
+                op: IntBinOp::Add,
+                lhs: qpc2,
+                rhs: qpc3,
+                flags: IntFlags::NUW,
+            },
+            Inst::IntBin {
+                dst: qsall,
+                op: IntBinOp::Add,
+                lhs: qs01,
+                rhs: qs23,
+                flags: IntFlags::NUW,
+            },
+            Inst::IntBin {
+                dst: w256h_next,
+                op: IntBinOp::Add,
+                lhs: w256h,
+                rhs: qsall,
+                flags: IntFlags::NUW,
+            },
+            Inst::IntBin {
+                dst: w256i_next,
+                op: IntBinOp::Add,
+                lhs: w256i,
+                rhs: c256,
+                flags: IntFlags::NUW,
+            },
+        ],
+        Term::Br(BranchTarget {
+            block: w256_loop_id,
+            args: vec![w256i_next, w256h_next],
+        }),
+    );
+    w256_body.loop_hint = Some(LoopHint {
+        unroll: Some(UnrollHint::Disable),
+        ..LoopHint::default()
+    });
+    func.blocks.push(w256_body);
 
     // w64_loop(wi, whits): overflow-safe `(len - wi) >= 64`
     let wi = func.alloc_value(Type::U64, None);
@@ -856,7 +1113,7 @@ impl FindSimdSpec {
                 lane_ty: Type::U8,
                 wide_vec: Type::V64U8,
                 wide_lanes: 64,
-                unroll: 2, // 128B / iter
+                unroll: 4, // 256B / iter
                 narrow_vec: Some(Type::V16U8),
                 narrow_lanes: 16,
             }),
@@ -1086,6 +1343,7 @@ fn lower_auto_simd_find_typed(
         id
     };
 
+    let unroll_prep_id = alloc_bid();
     let unroll_loop_id = alloc_bid();
     let unroll_body_id = alloc_bid();
     let unroll_hit_id = alloc_bid();
@@ -1112,12 +1370,27 @@ fn lower_auto_simd_find_typed(
     let tail_body_id = alloc_bid();
     let tail_next_id = alloc_bid();
 
+    let has_chunk = func.alloc_value(Type::Bool, None);
+    pre_insts.push(Inst::Icmp {
+        dst: has_chunk,
+        op: IcmpOp::Uge,
+        lhs: len,
+        rhs: c_chunk_elems,
+    });
+
     func.blocks[bi].insts.extend(pre_insts);
     func.blocks[bi].normalize_inst_locs();
-    func.blocks[bi].term = Term::Br(BranchTarget {
-        block: unroll_loop_id,
-        args: vec![zero],
-    });
+    func.blocks[bi].term = Term::BrIf {
+        cond: has_chunk,
+        then_target: BranchTarget {
+            block: unroll_prep_id,
+            args: vec![],
+        },
+        else_target: BranchTarget {
+            block: single_loop_id,
+            args: vec![zero],
+        },
+    };
 
     let wide_load_attrs = step_load_attrs(alias_region, base_align, wide_bytes as u32);
     let narrow_load_attrs = step_load_attrs(
@@ -1127,29 +1400,38 @@ fn lower_auto_simd_find_typed(
     );
     let tail_load_attrs = step_load_attrs(alias_region, base_align, spec.elem_bytes as u32);
 
-    // 1. unroll_loop(wi): overflow-safe `(len - wi) >= chunk_elems`
+    // 0. unroll_prep: `len >= chunk_elems` guaranteed, so `limit_u = len - chunk_elems` never underflows.
+    let limit_u = func.alloc_value(Type::U64, None);
+    let u_prep_name = fresh_block_name(used_block_names, format!("find{tag}_u_prep"));
+    func.blocks.push(Block::with_parts(
+        u_prep_name,
+        vec![],
+        vec![Inst::IntBin {
+            dst: limit_u,
+            op: IntBinOp::Sub,
+            lhs: len,
+            rhs: c_chunk_elems,
+            flags: IntFlags::NUW,
+        }],
+        Term::Br(BranchTarget {
+            block: unroll_loop_id,
+            args: vec![zero],
+        }),
+    ));
+
+    // 1. unroll_loop(wi): overflow-safe `wi <= len - chunk_elems`
     let wi = func.alloc_value(Type::U64, None);
-    let u_rem = func.alloc_value(Type::U64, None);
     let in_u = func.alloc_value(Type::Bool, None);
     let u_loop_name = fresh_block_name(used_block_names, format!("find{tag}_u_loop"));
     func.blocks.push(Block::with_parts(
         u_loop_name,
         vec![wi],
-        vec![
-            Inst::IntBin {
-                dst: u_rem,
-                op: IntBinOp::Sub,
-                lhs: len,
-                rhs: wi,
-                flags: IntFlags::NUW,
-            },
-            Inst::Icmp {
-                dst: in_u,
-                op: IcmpOp::Uge,
-                lhs: u_rem,
-                rhs: c_chunk_elems,
-            },
-        ],
+        vec![Inst::Icmp {
+            dst: in_u,
+            op: IcmpOp::Ule,
+            lhs: wi,
+            rhs: limit_u,
+        }],
         Term::BrIf {
             cond: in_u,
             then_target: BranchTarget {
@@ -1256,7 +1538,7 @@ fn lower_auto_simd_find_typed(
         },
     ]);
     let u_body_name = fresh_block_name(used_block_names, format!("find{tag}_u_body"));
-    func.blocks.push(Block::with_parts(
+    let mut u_body = Block::with_parts(
         u_body_name,
         vec![],
         u_insts,
@@ -1271,7 +1553,12 @@ fn lower_auto_simd_find_typed(
                 args: vec![wi_next],
             },
         },
-    ));
+    );
+    u_body.loop_hint = Some(LoopHint {
+        unroll: Some(UnrollHint::Disable),
+        ..LoopHint::default()
+    });
+    func.blocks.push(u_body);
 
     // 3. unroll_hit dispatch tree
     let emit_lane_hit_block = |func: &mut Function,

@@ -1104,3 +1104,116 @@ export fn @main() -> i32 {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn simd_stream_count_and_find_256b_boundaries_are_exact() {
+    let src = r#"
+fn @count_u8(%p: ptr, %len: u64, %needle: u8) -> u64 [noinline] {
+  entry:
+    %s = stream_slice u8 %p, %len [region=1]
+    %c = stream_count_eq %s, %needle
+    ret %c
+}
+
+fn @find_u8(%p: ptr, %len: u64, %needle: u8) -> u64 [noinline] {
+  entry:
+    %s = stream_slice u8 %p, %len [region=1]
+    %idx = stream_find_eq %s, %needle
+    ret %idx
+}
+
+export fn @main() -> i32 {
+  entry:
+    %buf = stack_alloc 600, align 16
+    %z8 = iconst u8 0
+    %sz600 = iconst u64 600
+    memset %buf, %z8, %sz600
+
+    %needle = iconst u8 42
+    %z64 = iconst u64 0
+    %one = iconst u64 1
+    %z32 = iconst i32 0
+
+    ; Empty buffer (len = 0): count == 0, find == 0
+    %c0 = call @count_u8(%buf, %z64, %needle)
+    %bad_c0 = icmp ne %c0, %z64
+    trap_if %bad_c0, "len=0 count"
+    %f0 = call @find_u8(%buf, %z64, %needle)
+    %bad_f0 = icmp ne %f0, %z64
+    trap_if %bad_f0, "len=0 find"
+
+    ; Not-found across 255, 256, 257, 513 bytes -> count == 0, find == len
+    %l255 = iconst u64 255
+    %l256 = iconst u64 256
+    %l257 = iconst u64 257
+    %l513 = iconst u64 513
+
+    %nf255 = call @find_u8(%buf, %l255, %needle)
+    %bad_nf255 = icmp ne %nf255, %l255
+    trap_if %bad_nf255, "nf 255"
+    %nf256 = call @find_u8(%buf, %l256, %needle)
+    %bad_nf256 = icmp ne %nf256, %l256
+    trap_if %bad_nf256, "nf 256"
+    %nf257 = call @find_u8(%buf, %l257, %needle)
+    %bad_nf257 = icmp ne %nf257, %l257
+    trap_if %bad_nf257, "nf 257"
+    %nf513 = call @find_u8(%buf, %l513, %needle)
+    %bad_nf513 = icmp ne %nf513, %l513
+    trap_if %bad_nf513, "nf 513"
+
+    ; Sweep single hit at EVERY offset pos in [0, 513): verify find == pos and count == 1!
+    br sweep(%z64)
+
+  sweep(%pos: u64):
+    %done = icmp uge %pos, %l513
+    br_if %done, sweep_done(), sweep_body()
+
+  sweep_body:
+    %hp = ptr_add inbounds %buf, %pos
+    store u8 %hp, %needle [align=1]
+    %got_f = call @find_u8(%buf, %l513, %needle)
+    %bad_f = icmp ne %got_f, %pos
+    trap_if %bad_f, "single-hit find mismatch"
+    %got_c = call @count_u8(%buf, %l513, %needle)
+    %bad_c = icmp ne %got_c, %one
+    trap_if %bad_c, "single-hit count mismatch"
+    ; Also test exact-length subslice [0, pos+1) so the hit is at the very last byte!
+    %sub_len = add nuw %pos, %one
+    %got_f_end = call @find_u8(%buf, %sub_len, %needle)
+    %bad_fe = icmp ne %got_f_end, %pos
+    trap_if %bad_fe, "last-byte find mismatch"
+    %got_c_end = call @count_u8(%buf, %sub_len, %needle)
+    %bad_ce = icmp ne %got_c_end, %one
+    trap_if %bad_ce, "last-byte count mismatch"
+    store u8 %hp, %z8 [align=1]
+    br sweep(%sub_len)
+
+  sweep_done:
+    ; Fill all 513 bytes with needle -> count must equal 513 and find must equal 0!
+    memset %buf, %needle, %l513
+    %c_all = call @count_u8(%buf, %l513, %needle)
+    %bad_all = icmp ne %c_all, %l513
+    trap_if %bad_all, "all-match count mismatch"
+    %f_all = call @find_u8(%buf, %l513, %needle)
+    %bad_fall = icmp ne %f_all, %z64
+    trap_if %bad_fall, "all-match find mismatch"
+    ret %z32
+}
+"#;
+
+    let module = parse_module(src).unwrap();
+    module.verify().unwrap();
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let cfg = BuildConfig {
+            opt_level: Some(opt),
+            optimize: opt.is_optimized(),
+            ..BuildConfig::default()
+        };
+        let out = compile_and_run_captured(&module, &cfg, &[]).expect("run simd 256b test");
+        assert!(
+            out.status.success(),
+            "simd 256b boundary test failed at {opt:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

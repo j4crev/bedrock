@@ -423,7 +423,7 @@ priv fn find_simd_spec(elem: StreamElem) -> Option<FindSimdSpec> {
     match elem {
         .U8 | .I8 => .Some(FindSimdSpec {
             elem_ty: elem.to_type(), elem_bytes: 1, lane_ty: .U8,
-            wide_vec: .V64U8, wide_lanes: 64, wide_mask_ty: .U64, unroll: 2,
+            wide_vec: .V64U8, wide_lanes: 64, wide_mask_ty: .U64, unroll: 4,
             has_narrow: true, narrow_vec: .V16U8, narrow_lanes: 16, narrow_mask_ty: .U16,
         })
         .U16 | .I16 => .Some(FindSimdSpec {
@@ -545,6 +545,7 @@ priv fn lower_simd_find_eq(
         prefix_insts.push(.VSplat { dst: vneedle_narrow, dst_ty: spec.narrow_vec, val: lane_needle }); prefix_locs.push(.None)
     }
 
+    let u_prep = f.add_block("find${tag}_u_prep")
     let u_loop = f.add_block("find${tag}_u_loop")
     let u_body = f.add_block("find${tag}_u_body")
     let u_hit = f.add_block("find${tag}_u_hit")
@@ -568,17 +569,28 @@ priv fn lower_simd_find_eq(
     let narrow_load_attrs = MemAttrs { align: clamp_stream_align(base_align, narrow_bytes), alias_region }
     let scalar_load_attrs = MemAttrs { align: clamp_stream_align(base_align, spec.elem_bytes), alias_region }
 
+    let has_chunk = f.alloc_value(.Bool)
+    prefix_insts.push(.Icmp { dst: has_chunk, op: .Uge, lhs: len, rhs: c_chunk_elems }); prefix_locs.push(.None)
+
     f.blocks[bi].insts = move prefix_insts
     f.blocks[bi].inst_locs = move prefix_locs
-    f.blocks[bi].term = .Br { target: BranchTarget { block: u_loop, args: [zero] }, loop_hint: LoopHint {} }
+    f.blocks[bi].term = .BrIf {
+        cond: has_chunk,
+        then_target: BranchTarget { block: u_prep, args: [] },
+        else_target: BranchTarget { block: s_loop, args: [zero] },
+        loop_hint: LoopHint {},
+    }
 
-    // 1. Unrolled wide OR-skip loop: (len - wi) >= chunk_elems
+    // 0. Preheader bound: `len >= chunk_elems` guaranteed, so `limit_u = len - chunk_elems` never underflows.
+    let limit_u = f.alloc_value(.U64)
+    f.push_inst(u_prep, .IntBin { dst: limit_u, op: .Sub, lhs: len, rhs: c_chunk_elems, flags: IntFlags { nuw: true } })
+    f.set_term(u_prep, .Br { target: BranchTarget { block: u_loop, args: [zero] }, loop_hint: LoopHint {} })
+
+    // 1. Unrolled wide OR-skip loop: overflow-safe `wi <= len - chunk_elems`
     let wi = f.alloc_value(.U64)
     f.blocks[u_loop.id.to_u64()].params = [wi]
-    let u_rem = f.alloc_value(.U64)
-    f.push_inst(u_loop, .IntBin { dst: u_rem, op: .Sub, lhs: len, rhs: wi, flags: IntFlags { nuw: true } })
     let in_u = f.alloc_value(.Bool)
-    f.push_inst(u_loop, .Icmp { dst: in_u, op: .Uge, lhs: u_rem, rhs: c_chunk_elems })
+    f.push_inst(u_loop, .Icmp { dst: in_u, op: .Ule, lhs: wi, rhs: limit_u })
     f.set_term(u_loop, .BrIf {
         cond: in_u,
         then_target: BranchTarget { block: u_body, args: [] },
@@ -623,7 +635,7 @@ priv fn lower_simd_find_eq(
         cond: found_any,
         then_target: BranchTarget { block: u_hit, args: [] },
         else_target: BranchTarget { block: u_loop, args: [wi_next] },
-        loop_hint: LoopHint {},
+        loop_hint: LoopHint { unroll: .Some(.Disable) },
     })
 
     // 3. Unroll hit dispatch (cold path)
@@ -841,10 +853,16 @@ priv fn lower_simd_count_u8(
     let zero = f.alloc_value(.U64)
     let one = f.alloc_value(.U64)
     let c64 = f.alloc_value(.U64)
+    let c128 = f.alloc_value(.U64)
+    let c192 = f.alloc_value(.U64)
+    let c256 = f.alloc_value(.U64)
     let c16 = f.alloc_value(.U64)
     prefix_insts.push(.IConst { dst: zero, ty: .U64, value: Int128.zero() }); prefix_locs.push(.None)
     prefix_insts.push(.IConst { dst: one, ty: .U64, value: Int128.one() }); prefix_locs.push(.None)
     prefix_insts.push(.IConst { dst: c64, ty: .U64, value: Int128.from_u64(64u64) }); prefix_locs.push(.None)
+    prefix_insts.push(.IConst { dst: c128, ty: .U64, value: Int128.from_u64(128u64) }); prefix_locs.push(.None)
+    prefix_insts.push(.IConst { dst: c192, ty: .U64, value: Int128.from_u64(192u64) }); prefix_locs.push(.None)
+    prefix_insts.push(.IConst { dst: c256, ty: .U64, value: Int128.from_u64(256u64) }); prefix_locs.push(.None)
     prefix_insts.push(.IConst { dst: c16, ty: .U64, value: Int128.from_u64(16u64) }); prefix_locs.push(.None)
 
     let lane_needle = if elem_ty is .U8 {
@@ -858,7 +876,12 @@ priv fn lower_simd_count_u8(
     prefix_insts.push(.VSplat { dst: vn64, dst_ty: .V64U8, val: lane_needle }); prefix_locs.push(.None)
     let vn16 = f.alloc_value(.V16U8)
     prefix_insts.push(.VSplat { dst: vn16, dst_ty: .V16U8, val: lane_needle }); prefix_locs.push(.None)
+    let has_256 = f.alloc_value(.Bool)
+    prefix_insts.push(.Icmp { dst: has_256, op: .Uge, lhs: len, rhs: c256 }); prefix_locs.push(.None)
 
+    let w256_prep = f.add_block("cnt${tag}_w256_prep")
+    let w256_loop = f.add_block("cnt${tag}_w256_loop")
+    let w256_body = f.add_block("cnt${tag}_w256_body")
     let w_loop = f.add_block("cnt${tag}_w_loop")
     let w_body = f.add_block("cnt${tag}_w_body")
     let n_loop = f.add_block("cnt${tag}_n_loop")
@@ -872,7 +895,58 @@ priv fn lower_simd_count_u8(
 
     f.blocks[bi].insts = move prefix_insts
     f.blocks[bi].inst_locs = move prefix_locs
-    f.blocks[bi].term = .Br { target: BranchTarget { block: w_loop, args: [zero, zero] }, loop_hint: LoopHint {} }
+    f.blocks[bi].term = .BrIf {
+        cond: has_256,
+        then_target: BranchTarget { block: w256_prep, args: [] },
+        else_target: BranchTarget { block: w_loop, args: [zero, zero] },
+        loop_hint: LoopHint {},
+    }
+
+    // 4x64B = 256B/iter loop with overflow-safe precomputed bound and balanced popcnt tree.
+    let limit_256 = f.alloc_value(.U64)
+    f.push_inst(w256_prep, .IntBin { dst: limit_256, op: .Sub, lhs: len, rhs: c256, flags: IntFlags { nuw: true } })
+    f.set_term(w256_prep, .Br { target: BranchTarget { block: w256_loop, args: [zero, zero] }, loop_hint: LoopHint {} })
+
+    let w256i = f.alloc_value(.U64); let w256acc = f.alloc_value(.U64)
+    f.blocks[w256_loop.id.to_u64()].params = [w256i, w256acc]
+    let in_256 = f.alloc_value(.Bool)
+    f.push_inst(w256_loop, .Icmp { dst: in_256, op: .Ule, lhs: w256i, rhs: limit_256 })
+    f.set_term(w256_loop, .BrIf {
+        cond: in_256,
+        then_target: BranchTarget { block: w256_body, args: [] },
+        else_target: BranchTarget { block: w_loop, args: [w256i, w256acc] },
+        loop_hint: LoopHint {},
+    })
+
+    let qp0 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp0, base, offset: w256i, inbounds: true })
+    let qp1 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp1, base: qp0, offset: c64, inbounds: true })
+    let qp2 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp2, base: qp0, offset: c128, inbounds: true })
+    let qp3 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp3, base: qp0, offset: c192, inbounds: true })
+    let qv0 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv0, ty: .V64U8, addr: qp0, attrs: w_attrs })
+    let qv1 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv1, ty: .V64U8, addr: qp1, attrs: w_attrs })
+    let qv2 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv2, ty: .V64U8, addr: qp2, attrs: w_attrs })
+    let qv3 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv3, ty: .V64U8, addr: qp3, attrs: w_attrs })
+    let qc0 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc0, op: .Eq, lhs: qv0, rhs: vn64 })
+    let qc1 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc1, op: .Eq, lhs: qv1, rhs: vn64 })
+    let qc2 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc2, op: .Eq, lhs: qv2, rhs: vn64 })
+    let qc3 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc3, op: .Eq, lhs: qv3, rhs: vn64 })
+    let qm0 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm0, val: qc0 })
+    let qm1 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm1, val: qc1 })
+    let qm2 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm2, val: qc2 })
+    let qm3 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm3, val: qc3 })
+    let qpc0 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc0, src: qm0 })
+    let qpc1 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc1, src: qm1 })
+    let qpc2 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc2, src: qm2 })
+    let qpc3 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc3, src: qm3 })
+    let qs01 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs01, op: .Add, lhs: qpc0, rhs: qpc1, flags: IntFlags { nuw: true } })
+    let qs23 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs23, op: .Add, lhs: qpc2, rhs: qpc3, flags: IntFlags { nuw: true } })
+    let qsall = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qsall, op: .Add, lhs: qs01, rhs: qs23, flags: IntFlags { nuw: true } })
+    let w256acc_n = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: w256acc_n, op: .Add, lhs: w256acc, rhs: qsall, flags: IntFlags { nuw: true } })
+    let w256i_n = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: w256i_n, op: .Add, lhs: w256i, rhs: c256, flags: IntFlags { nuw: true } })
+    f.set_term(w256_body, .Br {
+        target: BranchTarget { block: w256_loop, args: [w256i_n, w256acc_n] },
+        loop_hint: LoopHint { unroll: .Some(.Disable) },
+    })
 
     // Wide 64-byte loop: v64u8 load -> icmp eq -> vbitmask u64 -> popcnt u64 -> add
     let wi = f.alloc_value(.U64); let wacc = f.alloc_value(.U64)
