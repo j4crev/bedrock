@@ -275,3 +275,61 @@ test "compile float + data_addr + puts .brir program to native executable" {
         assert out.stdout.trim() == "hello from blood-bedrock"
     }
 }
+
+test "loop-invariant 32-bit div/rem strength reduction optimizes and runs accurately" {
+    provide { std.sys.Host } {
+        let src = """
+        fn @sum_srem(%n: i32, %u: i32) -> i32 [noinline] {
+          entry:
+            %z = iconst i32 0
+            %one = iconst i32 1
+            br loop(%z, %z)
+          loop(%j: i32, %acc: i32):
+            %c = icmp slt %j, %n
+            br_if %c, body(), done()
+          body:
+            %r = srem %j, %u
+            %a1 = add nsw %acc, %r
+            %j1 = add nsw %j, %one
+            br loop(%j1, %a1)
+          done:
+            ret %acc
+        }
+
+        export fn @main() -> i32 {
+          entry:
+            %z = iconst i32 0
+            %r0 = call @sum_srem(%z, %z)
+            %n = iconst i32 100
+            %u = iconst i32 7
+            ; sum_{j=0}^{99} (j % 7) = 14 * (0+1+2+3+4+5+6) + (0+1) = 14*21 + 1 = 295
+            %r1 = call @sum_srem(%n, %u)
+            %r2 = add %r0, %r1
+            %d1 = iconst i32 1
+            %r3 = call @sum_srem(%n, %d1)
+            %tot = add %r2, %r3
+            %exp = iconst i32 295
+            %ok = icmp eq %tot, %exp
+            %one = iconst i32 1
+            %rc = select %ok, %z, %one
+            ret %rc
+        }
+        """
+        let m = parse_module(src)?
+        verify_module(m)?
+        optimize_module(mut m)
+        verify_module(m)?
+        let opt_ir = format_module(m)
+        assert opt_ir.contains("_div_guard")
+        assert opt_ir.contains("_div_prep")
+        assert opt_ir.contains("_div_fast")
+        assert opt_ir.contains("clz ")
+
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-div-opt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exe_path = std.path.join(tmp.path(), "div_opt_bin")
+        build_native(src, exe_path, BuildOptions { module_name: "div_opt", optimize: true })?
+        let out = std.sys.Process.run_status(std.sys.command(exe_path))?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}

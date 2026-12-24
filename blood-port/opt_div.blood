@@ -1,0 +1,1033 @@
+namespace bedrock
+
+// Loop-invariant 32-bit integer division/remainder strength reduction.
+//
+// Mirrors `crates/bedrock-opt/src/div_opt.rs`:
+// For natural single-entry loops containing `sdiv`/`srem`/`udiv`/`urem` on `i32`/`u32` where:
+// - the divisor `d` is strictly loop-invariant and not a compile-time constant, and
+// - the dividend `x` is provably in `[0, 2^31 - 1]`,
+// versions the loop with a preheader guard `2 <= d <= 2^31 - 1` (plus optional dynamic
+// trip-count guard) and computes a 32x32->64 Granlund-Montgomery reciprocal once per divisor:
+//   shift = 63 - clz32(d - 1)          (32 <= shift <= 62)
+//   m     = floor(2^shift / d) + 1     (fits in u32: 1 <= m <= 2^32 - 1)
+//   q     = (u64(x) * u64(m)) >> shift (exact for all x in [0, 2^31 - 1], d in [2, 2^31 - 1])
+//   r     = x - q * d
+
+priv const DIV_MAX_LOOP_BLOCKS: u64 = 8u64
+priv const DIV_MAX_LOOP_INSTS: u64 = 64u64
+priv const DIV_MAX_DIVISORS: u64 = 4u64
+priv const DIV_MAX_TRANSFORMS: u64 = 8u64
+priv const DIV_MIN_TRIPS: u64 = 4u64
+priv const DIV_PARAM_DEF: u64 = 0xffff_ffff_ffff_fffeu64
+
+@derive(Copy)
+priv struct DivCandidate {
+    block: u64
+    inst_idx: u64
+    op: IntBinOp
+    ty: IrType
+    lhs: ValueId
+    rhs: ValueId
+    dst: ValueId
+}
+
+@derive(Copy)
+priv struct DivDivisor {
+    val: ValueId
+    ty: IrType
+}
+
+priv struct DivLoopPlan {
+    header: u64
+    loop_blocks: Vec<u64>
+    in_loop: Vec<bool>
+    candidates: Vec<DivCandidate>
+    divisors: Vec<DivDivisor>
+    live_outs: Vec<ValueId>
+    exit_block: u64
+    has_dyn_limit: bool
+    dyn_limit: ValueId
+    dyn_limit_ty: IrType
+}
+
+priv fn dom_dominates(dom: DomTree, a: u64, b: u64) -> bool {
+    if a >= dom.idom.len() || b >= dom.idom.len() { return false }
+    if dom.idom[a] == NO_BLOCK || dom.idom[b] == NO_BLOCK { return false }
+    let cur = b
+    while true {
+        if cur == a { return true }
+        let d = dom.idom[cur]
+        if d == NO_BLOCK || d == cur { return false }
+        cur = d
+    }
+    false
+}
+
+priv fn is_div_forbidden_inst(inst: Inst) -> bool {
+    match inst {
+        .StackAlloc { .. } | .InlineAsm { .. }
+        | .RegionEnter { .. } | .RegionAlloc { .. } | .RegionExit { .. }
+        | .SoaAlloc { .. } | .SoaFree { .. } | .SoaLoad { .. } | .SoaStore { .. }
+        | .StreamSlice { .. } | .StreamSoa { .. } | .StreamRange { .. }
+        | .StreamMap { .. } | .StreamFilter { .. } | .StreamReduce { .. }
+        | .StreamCountEq { .. } | .StreamFindEq { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_div_or_rem(op: IntBinOp) -> bool {
+    match op {
+        .SDiv | .SRem | .UDiv | .URem => true
+        _ => false
+    }
+}
+
+priv fn is_i32_or_u32(ty: IrType) -> bool {
+    match ty {
+        .I32 | .U32 => true
+        _ => false
+    }
+}
+
+priv fn strictly_dom_header(
+    v: ValueId,
+    header: u64,
+    in_loop: Vec<bool>,
+    def_block: Vec<u64>,
+    dom: DomTree,
+) -> bool {
+    let vi = v.id.to_u64()
+    if vi >= def_block.len() { return false }
+    let db = def_block[vi]
+    if db == NO_BLOCK { return false }
+    if db == DIV_PARAM_DEF { return true }
+    if db >= in_loop.len() || in_loop[db] { return false }
+    dom_dominates(dom, db, header)
+}
+
+priv fn collect_targets_to(term: Term, target_blk: BlockId) -> Vec<BranchTarget> {
+    let out: Vec<BranchTarget> = []
+    match term {
+        .Br { target, .. } => {
+            if target.block == target_blk { out.push(target.clone()) }
+        }
+        .BrIf { then_target, else_target, .. } => {
+            if then_target.block == target_blk { out.push(then_target.clone()) }
+            if else_target.block == target_blk { out.push(else_target.clone()) }
+        }
+        .Switch { default_target, cases, .. } => {
+            if default_target.block == target_blk { out.push(default_target.clone()) }
+            for c in cases {
+                if c.target.block == target_blk { out.push(c.target.clone()) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn header_has_slt_guard(
+    f: Function,
+    header: u64,
+    iv: ValueId,
+    in_loop: Vec<bool>,
+    def_inst_bi: Vec<u64>,
+    def_inst_ii: Vec<u64>,
+) -> bool {
+    match f.blocks[header].term {
+        .BrIf { cond, then_target, else_target, .. } => {
+            let ti = then_target.block.id.to_u64()
+            let ei = else_target.block.id.to_u64()
+            if ti >= in_loop.len() || ei >= in_loop.len() { return false }
+            if !in_loop[ti] || in_loop[ei] { return false }
+            let ci = cond.id.to_u64()
+            if ci >= def_inst_bi.len() || def_inst_bi[ci] == NO_BLOCK { return false }
+            match f.blocks[def_inst_bi[ci]].insts[def_inst_ii[ci]] {
+                .Icmp { op: .Slt, lhs, .. } => lhs == iv
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn header_has_ult_u31_guard(
+    f: Function,
+    header: u64,
+    iv: ValueId,
+    step: u64,
+    nuw: bool,
+    in_loop: Vec<bool>,
+    def_inst_bi: Vec<u64>,
+    def_inst_ii: Vec<u64>,
+    iconsts: Map<ValueId, Int128>,
+) -> bool {
+    match f.blocks[header].term {
+        .BrIf { cond, then_target, else_target, .. } => {
+            let ti = then_target.block.id.to_u64()
+            let ei = else_target.block.id.to_u64()
+            if ti >= in_loop.len() || ei >= in_loop.len() { return false }
+            if !in_loop[ti] || in_loop[ei] { return false }
+            let ci = cond.id.to_u64()
+            if ci >= def_inst_bi.len() || def_inst_bi[ci] == NO_BLOCK { return false }
+            match f.blocks[def_inst_bi[ci]].insts[def_inst_ii[ci]] {
+                .Icmp { op: .Ult, lhs, rhs, .. } => {
+                    if lhs != iv { return false }
+                    if iconsts.get_cloned(rhs) is .Some(bv) {
+                        if bv.hi != 0u64 || bv.lo > 0x7fff_ffffu64 { return false }
+                        step == 1u64 || (nuw && bv.lo <= 0x7fff_ffffu64 - step)
+                    } else { false }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_nonneg_u31(
+    f: Function,
+    v: ValueId,
+    header: u64,
+    in_loop: Vec<bool>,
+    backedge_preds: Vec<u64>,
+    outside_preds: Vec<u64>,
+    def_inst_bi: Vec<u64>,
+    def_inst_ii: Vec<u64>,
+    iconsts: Map<ValueId, Int128>,
+    depth: u32,
+) -> bool {
+    if depth > 3u32 { return false }
+    if iconsts.get_cloned(v) is .Some(c) {
+        return c.hi == 0u64 && c.lo <= 0x7fff_ffffu64
+    }
+    let vi = v.id.to_u64()
+    if vi < def_inst_bi.len() && def_inst_bi[vi] != NO_BLOCK {
+        let inst = f.blocks[def_inst_bi[vi]].insts[def_inst_ii[vi]]
+        match inst {
+            .IntCast { op: .ZExt, src, .. } => {
+                let st = f.value_types[src.id.to_u64()]
+                return match st { .Bool | .U8 | .U16 => true, _ => false }
+            }
+            .IntBin { op: .And, lhs, rhs, .. } => {
+                if iconsts.get_cloned(lhs) is .Some(lc) {
+                    if (lc.lo & 0x8000_0000u64) == 0u64 { return true }
+                }
+                if iconsts.get_cloned(rhs) is .Some(rc) {
+                    if (rc.lo & 0x8000_0000u64) == 0u64 { return true }
+                }
+            }
+            .IntBin { op: .UShr, rhs, .. } => {
+                if iconsts.get_cloned(rhs) is .Some(sv) {
+                    if sv.hi == 0u64 && sv.lo >= 1u64 && sv.lo <= 31u64 { return true }
+                }
+            }
+            .IntBin { op: .Add, lhs, rhs, flags, .. } => {
+                if f.value_types[vi] is .I32 && flags.nsw {
+                    if is_nonneg_u31(f, lhs, header, in_loop, backedge_preds, outside_preds, def_inst_bi, def_inst_ii, iconsts, depth + 1u32)
+                        && is_nonneg_u31(f, rhs, header, in_loop, backedge_preds, outside_preds, def_inst_bi, def_inst_ii, iconsts, depth + 1u32)
+                    {
+                        return true
+                    }
+                }
+            }
+            .IntBin { op: .SRem | .URem, lhs, .. } => {
+                return is_nonneg_u31(f, lhs, header, in_loop, backedge_preds, outside_preds, def_inst_bi, def_inst_ii, iconsts, depth + 1u32)
+            }
+            _ => {}
+        }
+    }
+
+    // Check if `v` is a non-negative ascending induction variable on `header`.
+    let param_idx = NO_BLOCK
+    for pi in 0..f.blocks[header].params.len() {
+        if f.blocks[header].params[pi] == v {
+            param_idx = pi
+            break
+        }
+    }
+    if param_idx == NO_BLOCK { return false }
+    let ty = f.value_types[vi]
+    if !is_i32_or_u32(ty) { return false }
+
+    let h_id = BlockId { id: header.to_u32() }
+    let saw_outside = false
+    for p in outside_preds {
+        let targets = collect_targets_to(f.blocks[p].term, h_id)
+        for t in targets {
+            saw_outside = true
+            if param_idx >= t.args.len() { return false }
+            let arg = t.args[param_idx]
+            if arg == v { return false }
+            if !is_nonneg_u31(f, arg, header, in_loop, backedge_preds, outside_preds, def_inst_bi, def_inst_ii, iconsts, depth + 1u32) {
+                return false
+            }
+        }
+    }
+    if !saw_outside { return false }
+
+    let saw_step = false
+    for p in backedge_preds {
+        let targets = collect_targets_to(f.blocks[p].term, h_id)
+        for t in targets {
+            if param_idx >= t.args.len() { return false }
+            let arg = t.args[param_idx]
+            if arg == v { continue }
+            let ai = arg.id.to_u64()
+            if ai >= def_inst_bi.len() || def_inst_bi[ai] == NO_BLOCK { return false }
+            match f.blocks[def_inst_bi[ai]].insts[def_inst_ii[ai]] {
+                .IntBin { op: .Add, lhs, rhs, flags, .. } => {
+                    let step_val: Option<ValueId> = if lhs == v { .Some(rhs) }
+                        else if rhs == v { .Some(lhs) }
+                        else { .None }
+                    if step_val is .Some(sv) {
+                        if iconsts.get_cloned(sv) is .Some(sc) {
+                            if sc.hi != 0u64 || sc.lo < 1u64 || sc.lo > 0x3fff_ffffu64 { return false }
+                            let safe = match ty {
+                                .I32 => flags.nsw || (sc.lo == 1u64 && header_has_slt_guard(f, header, v, in_loop, def_inst_bi, def_inst_ii))
+                                .U32 => header_has_ult_u31_guard(f, header, v, sc.lo, flags.nuw, in_loop, def_inst_bi, def_inst_ii, iconsts)
+                                _ => false
+                            }
+                            if !safe { return false }
+                            saw_step = true
+                        } else { return false }
+                    } else { return false }
+                }
+                _ => { return false }
+            }
+        }
+    }
+    saw_step
+}
+
+// Trip-count classification: 0 = unknown, 1 = known short, 2 = known profitable, 3 = dynamic zero-init
+@derive(Copy)
+priv struct TripResult {
+    kind: u32
+    limit: ValueId
+    ty: IrType
+}
+
+priv fn analyze_trip_count(
+    f: Function,
+    header: u64,
+    in_loop: Vec<bool>,
+    outside_preds: Vec<u64>,
+    def_block: Vec<u64>,
+    def_inst_bi: Vec<u64>,
+    def_inst_ii: Vec<u64>,
+    iconsts: Map<ValueId, Int128>,
+    dom: DomTree,
+) -> TripResult {
+    let none_res = TripResult { kind: 0u32, limit: ValueId { id: 0u32 }, ty: .I32 }
+    match f.blocks[header].term {
+        .BrIf { cond, then_target, else_target, .. } => {
+            let ti = then_target.block.id.to_u64()
+            let ei = else_target.block.id.to_u64()
+            if ti >= in_loop.len() || ei >= in_loop.len() { return none_res }
+            if !in_loop[ti] || in_loop[ei] { return none_res }
+            let ci = cond.id.to_u64()
+            if ci >= def_inst_bi.len() || def_inst_bi[ci] == NO_BLOCK { return none_res }
+            match f.blocks[def_inst_bi[ci]].insts[def_inst_ii[ci]] {
+                .Icmp { op, lhs, rhs, .. } => {
+                    let is_lt = match op { .Slt | .Ult => true, _ => false }
+                    if !is_lt { return none_res }
+                    let param_idx = NO_BLOCK
+                    for pi in 0..f.blocks[header].params.len() {
+                        if f.blocks[header].params[pi] == lhs { param_idx = pi; break }
+                    }
+                    if param_idx == NO_BLOCK { return none_res }
+                    let ty = f.value_types[lhs.id.to_u64()]
+                    if !is_i32_or_u32(ty) { return none_res }
+
+                    let h_id = BlockId { id: header.to_u32() }
+                    let has_init = false
+                    let init_lo = 0u64
+                    for p in outside_preds {
+                        let targets = collect_targets_to(f.blocks[p].term, h_id)
+                        for t in targets {
+                            if param_idx >= t.args.len() { return none_res }
+                            if iconsts.get_cloned(t.args[param_idx]) is .Some(ic) {
+                                if ic.hi != 0u64 { return none_res }
+                                if !has_init { has_init = true; init_lo = ic.lo }
+                                else if init_lo != ic.lo { return none_res }
+                            } else { return none_res }
+                        }
+                    }
+                    if !has_init { return none_res }
+
+                    if iconsts.get_cloned(rhs) is .Some(lim) {
+                        if lim.is_neg() || lim.hi != 0u64 || lim.lo < init_lo || (lim.lo - init_lo) < DIV_MIN_TRIPS {
+                            return TripResult { kind: 1u32, limit: rhs, ty }
+                        }
+                        return TripResult { kind: 2u32, limit: rhs, ty }
+                    }
+                    if init_lo == 0u64 && strictly_dom_header(rhs, header, in_loop, def_block, dom) {
+                        return TripResult { kind: 3u32, limit: rhs, ty }
+                    }
+                    none_res
+                }
+                _ => none_res
+            }
+        }
+        _ => none_res
+    }
+}
+
+priv fn fresh_div_block_name(mut existing: Set<str>, base: str) -> str {
+    if existing.insert(base.clone()) { return base.clone() }
+    let i = 1u64
+    while true {
+        let cand = "${base}_$i"
+        if existing.insert(cand.clone()) { return cand }
+        i += 1u64
+    }
+    base.clone()
+}
+
+priv fn find_next_div_loop(f: Function, skip_headers: Set<u64>) -> Option<DivLoopPlan> {
+    let n = f.blocks.len()
+    let dom = compute_dom_tree(f)
+    let nvals = f.value_types.len()
+
+    let def_block: Vec<u64> = []
+    let def_inst_bi: Vec<u64> = []
+    let def_inst_ii: Vec<u64> = []
+    for _ in 0..nvals {
+        def_block.push(NO_BLOCK)
+        def_inst_bi.push(NO_BLOCK)
+        def_inst_ii.push(0u64)
+    }
+    let iconsts: Map<ValueId, Int128> = Map.new()
+
+    for p in f.params {
+        let pi = p.id.to_u64()
+        if pi < nvals { def_block[pi] = DIV_PARAM_DEF }
+    }
+    for bi in 0..n {
+        for p in f.blocks[bi].params {
+            let pi = p.id.to_u64()
+            if pi < nvals { def_block[pi] = bi }
+        }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            for d in inst_results(inst) {
+                let di = d.id.to_u64()
+                if di < nvals {
+                    def_block[di] = bi
+                    def_inst_bi[di] = bi
+                    def_inst_ii[di] = ii
+                }
+            }
+            match inst {
+                .IConst { dst, value, .. } => { iconsts.insert(dst, value) }
+                _ => {}
+            }
+        }
+    }
+
+    // Collect eligible natural loops and pick the smallest (innermost) one with candidates.
+    let best_plan: Option<DivLoopPlan> = .None
+    let best_size = DIV_MAX_LOOP_BLOCKS + 1u64
+
+    for h in 1..n {
+        if skip_headers.contains(h) || dom.idom[h] == NO_BLOCK { continue }
+        let backedge_preds: Vec<u64> = []
+        let outside_preds: Vec<u64> = []
+        for p in dom.preds[h] {
+            if dom.idom[p] == NO_BLOCK { continue }
+            if dom_dominates(dom, h, p) { backedge_preds.push(p) }
+            else { outside_preds.push(p) }
+        }
+        if backedge_preds.is_empty() || outside_preds.is_empty() { continue }
+
+        let in_loop: Vec<bool> = []
+        for _ in 0..n { in_loop.push(false) }
+        in_loop[h] = true
+        let work: Vec<u64> = []
+        for bp in backedge_preds {
+            if !in_loop[bp] {
+                in_loop[bp] = true
+                work.push(bp)
+            }
+        }
+        while !work.is_empty() {
+            let b = try { work.pop()? } catch { std.NotFound { .. } => break }
+            for p in dom.preds[b] {
+                if dom.idom[p] != NO_BLOCK && !in_loop[p] {
+                    in_loop[p] = true
+                    work.push(p)
+                }
+            }
+        }
+
+        let loop_blocks: Vec<u64> = []
+        loop_blocks.push(h)
+        for bi in 0..n {
+            if in_loop[bi] && bi != h { loop_blocks.push(bi) }
+        }
+        if loop_blocks.len() > DIV_MAX_LOOP_BLOCKS || loop_blocks.len() >= best_size { continue }
+
+        // Require single-entry loop.
+        let single_entry = true
+        for li in 1..loop_blocks.len() {
+            let b = loop_blocks[li]
+            for p in dom.preds[b] {
+                if dom.idom[p] != NO_BLOCK && !in_loop[p] {
+                    single_entry = false
+                    break
+                }
+            }
+            if !single_entry { break }
+        }
+        if !single_entry { continue }
+
+        // Check size & forbidden instructions.
+        let total_insts = 0u64
+        let forbidden = false
+        for b in loop_blocks {
+            total_insts += f.blocks[b].insts.len()
+            for inst in f.blocks[b].insts {
+                if is_div_forbidden_inst(inst) { forbidden = true; break }
+            }
+            if forbidden { break }
+        }
+        if forbidden || total_insts > DIV_MAX_LOOP_INSTS { continue }
+
+        // Find candidate divisions.
+        let candidates: Vec<DivCandidate> = []
+        let divisors: Vec<DivDivisor> = []
+        for b in loop_blocks {
+            for ii in 0..f.blocks[b].insts.len() {
+                match f.blocks[b].insts[ii] {
+                    .IntBin { dst, op, lhs, rhs, .. } => {
+                        if !is_div_or_rem(op) { continue }
+                        let ty = f.value_types[dst.id.to_u64()]
+                        if !is_i32_or_u32(ty) { continue }
+                        if iconsts.get_cloned(rhs) is .Some(_) { continue }
+                        if !strictly_dom_header(rhs, h, in_loop, def_block, dom) { continue }
+                        if !is_nonneg_u31(f, lhs, h, in_loop, backedge_preds, outside_preds, def_inst_bi, def_inst_ii, iconsts, 0u32) { continue }
+
+                        let seen_d = for dv in divisors {
+                            if dv.val == rhs { break true }
+                        } else { false }
+                        if !seen_d {
+                            if divisors.len() >= DIV_MAX_DIVISORS { continue }
+                            divisors.push(DivDivisor { val: rhs, ty })
+                        }
+                        candidates.push(DivCandidate { block: b, inst_idx: ii, op, ty, lhs, rhs, dst })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if candidates.is_empty() { continue }
+
+        // Trip-count profitability check.
+        let trip = analyze_trip_count(f, h, in_loop, outside_preds, def_block, def_inst_bi, def_inst_ii, iconsts, dom)
+        if trip.kind == 1u32 { continue }
+
+        // Live-out analysis.
+        let def_in_loop: Vec<bool> = []
+        for _ in 0..nvals { def_in_loop.push(false) }
+        for b in loop_blocks {
+            for p in f.blocks[b].params {
+                let pi = p.id.to_u64()
+                if pi < nvals { def_in_loop[pi] = true }
+            }
+            for inst in f.blocks[b].insts {
+                for d in inst_results(inst) {
+                    let di = d.id.to_u64()
+                    if di < nvals { def_in_loop[di] = true }
+                }
+            }
+        }
+
+        let live_outs: Vec<ValueId> = []
+        let live_seen: Vec<bool> = []
+        for _ in 0..nvals { live_seen.push(false) }
+        for bi in 0..n {
+            if in_loop[bi] { continue }
+            for inst in f.blocks[bi].insts {
+                for u in inst_uses(inst) {
+                    let ui = u.id.to_u64()
+                    if ui < nvals && def_in_loop[ui] && !live_seen[ui] {
+                        live_seen[ui] = true
+                        live_outs.push(u)
+                    }
+                }
+            }
+            for u in term_uses(f.blocks[bi].term) {
+                let ui = u.id.to_u64()
+                if ui < nvals && def_in_loop[ui] && !live_seen[ui] {
+                    live_seen[ui] = true
+                    live_outs.push(u)
+                }
+            }
+        }
+
+        // Collect distinct exit blocks.
+        let exits: Vec<u64> = []
+        for b in loop_blocks {
+            for succ in term_successors(f.blocks[b].term) {
+                let si = succ.id.to_u64()
+                if si < n && !in_loop[si] {
+                    let found = for e in exits { if e == si { break true } } else { false }
+                    if !found { exits.push(si) }
+                }
+            }
+        }
+
+        let exit_block = NO_BLOCK
+        if !live_outs.is_empty() {
+            if exits.len() != 1u64 { continue }
+            let eb = exits[0]
+            let all_preds_in_loop = for p in dom.preds[eb] {
+                if !in_loop[p] { break false }
+            } else { true }
+            if !all_preds_in_loop { continue }
+            exit_block = eb
+        }
+
+        best_size = loop_blocks.len()
+        best_plan = .Some(DivLoopPlan {
+            header: h,
+            loop_blocks: move loop_blocks,
+            in_loop: move in_loop,
+            candidates: move candidates,
+            divisors: move divisors,
+            live_outs: move live_outs,
+            exit_block,
+            has_dyn_limit: trip.kind == 3u32,
+            dyn_limit: trip.limit,
+            dyn_limit_ty: trip.ty,
+        })
+    }
+
+    best_plan
+}
+
+priv fn redirect_term_target(term: Term, from_blk: BlockId, to_blk: BlockId) -> Term {
+    match term {
+        .Br { target, loop_hint } => {
+            let nb = if target.block == from_blk { to_blk } else { target.block }
+            .Br { target: BranchTarget { block: nb, args: target.args.clone() }, loop_hint }
+        }
+        .BrIf { cond, then_target, else_target, loop_hint } => {
+            let tb = if then_target.block == from_blk { to_blk } else { then_target.block }
+            let eb = if else_target.block == from_blk { to_blk } else { else_target.block }
+            .BrIf {
+                cond,
+                then_target: BranchTarget { block: tb, args: then_target.args.clone() },
+                else_target: BranchTarget { block: eb, args: else_target.args.clone() },
+                loop_hint,
+            }
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let db = if default_target.block == from_blk { to_blk } else { default_target.block }
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                let cb = if c.target.block == from_blk { to_blk } else { c.target.block }
+                ncases.push(SwitchCase { value: c.value, target: BranchTarget { block: cb, args: c.target.args.clone() } })
+            }
+            .Switch {
+                scrutinee,
+                default_target: BranchTarget { block: db, args: default_target.args.clone() },
+                cases: move ncases,
+            }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn append_exit_args_branch(t: BranchTarget, exit_id: BlockId, extra: Vec<ValueId>) -> BranchTarget {
+    let args = t.args.clone()
+    if t.block == exit_id {
+        for v in extra { args.push(v) }
+    }
+    BranchTarget { block: t.block, args: move args }
+}
+
+priv fn append_exit_args_term(term: Term, exit_id: BlockId, extra: Vec<ValueId>) -> Term {
+    match term {
+        .Br { target, loop_hint } => .Br { target: append_exit_args_branch(target, exit_id, extra), loop_hint }
+        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+            cond,
+            then_target: append_exit_args_branch(then_target, exit_id, extra),
+            else_target: append_exit_args_branch(else_target, exit_id, extra),
+            loop_hint,
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                ncases.push(SwitchCase { value: c.value, target: append_exit_args_branch(c.target, exit_id, extra) })
+            }
+            .Switch { scrutinee, default_target: append_exit_args_branch(default_target, exit_id, extra), cases: move ncases }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn remap_fast_branch(
+    bmap: Map<BlockId, BlockId>,
+    vmap: Map<ValueId, ValueId>,
+    t: BranchTarget,
+    exit_block: u64,
+    live_outs: Vec<ValueId>,
+) -> BranchTarget {
+    let args = remap_vals(vmap, t.args)
+    if bmap.get_cloned(t.block) is .Some(mapped) {
+        BranchTarget { block: mapped, args: move args }
+    } else {
+        if exit_block != NO_BLOCK && t.block.id.to_u64() == exit_block {
+            for lv in live_outs { args.push(remap_val(vmap, lv)) }
+        }
+        BranchTarget { block: t.block, args: move args }
+    }
+}
+
+priv fn remap_fast_term(
+    bmap: Map<BlockId, BlockId>,
+    vmap: Map<ValueId, ValueId>,
+    term: Term,
+    exit_block: u64,
+    live_outs: Vec<ValueId>,
+) -> Term {
+    match term {
+        .Ret { values } => .Ret { values: remap_vals(vmap, values) }
+        .Br { target, loop_hint } => .Br {
+            target: remap_fast_branch(bmap, vmap, target, exit_block, live_outs),
+            loop_hint,
+        }
+        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+            cond: remap_val(vmap, cond),
+            then_target: remap_fast_branch(bmap, vmap, then_target, exit_block, live_outs),
+            else_target: remap_fast_branch(bmap, vmap, else_target, exit_block, live_outs),
+            loop_hint,
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                ncases.push(SwitchCase {
+                    value: c.value,
+                    target: remap_fast_branch(bmap, vmap, c.target, exit_block, live_outs),
+                })
+            }
+            .Switch {
+                scrutinee: remap_val(vmap, scrutinee),
+                default_target: remap_fast_branch(bmap, vmap, default_target, exit_block, live_outs),
+                cases: move ncases,
+            }
+        }
+        .TailCall { callee, args } => .TailCall { callee, args: remap_vals(vmap, args) }
+        .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => .TailCallIndirect {
+            callee_ptr: remap_val(vmap, callee_ptr),
+            param_tys: param_tys.clone(),
+            ret_tys: ret_tys.clone(),
+            args: remap_vals(vmap, args),
+        }
+        .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+        .Unreachable => .Unreachable
+    }
+}
+
+priv fn apply_div_loop_plan(mut f: Function, plan: DivLoopPlan) -> Vec<u64> {
+    let orig_nblks = f.blocks.len()
+    let header_id = BlockId { id: plan.header.to_u32() }
+    let header_name = f.blocks[plan.header].name
+
+    let existing: Set<str> = Set.new()
+    for blk in f.blocks { let _ = existing.insert(blk.name.clone()) }
+
+    // 1. Allocate guard and prep blocks.
+    let guard_name = fresh_div_block_name(mut existing, "${header_name}_div_guard")
+    let prep_name = fresh_div_block_name(mut existing, "${header_name}_div_prep")
+
+    let guard_params: Vec<ValueId> = []
+    for p in f.blocks[plan.header].params {
+        let ty = f.value_types[p.id.to_u64()]
+        guard_params.push(f.alloc_value(ty))
+    }
+
+    let guard_bi = f.blocks.len()
+    let guard_id = BlockId { id: guard_bi.to_u32() }
+    f.blocks.push(Block {
+        id: guard_id,
+        name: guard_name,
+        params: [],
+        insts: [],
+        inst_locs: [],
+        term: .Unreachable,
+        term_loc: .None,
+    })
+
+    let prep_bi = f.blocks.len()
+    let prep_id = BlockId { id: prep_bi.to_u32() }
+    f.blocks.push(Block {
+        id: prep_id,
+        name: prep_name,
+        params: [],
+        insts: [],
+        inst_locs: [],
+        term: .Unreachable,
+        term_loc: .None,
+    })
+
+    // 2. Reserve cloned fast-loop blocks and populate bmap/vmap.
+    let bmap: Map<BlockId, BlockId> = Map.new()
+    let vmap: Map<ValueId, ValueId> = Map.new()
+    let fast_indices: Vec<u64> = []
+
+    for orig_bi in plan.loop_blocks {
+        let orig_name = f.blocks[orig_bi].name
+        let fast_name = fresh_div_block_name(mut existing, "${orig_name}_div_fast")
+        let fast_bi = f.blocks.len()
+        let fast_id = BlockId { id: fast_bi.to_u32() }
+        bmap.insert(BlockId { id: orig_bi.to_u32() }, fast_id)
+        fast_indices.push(fast_bi)
+
+        let orig_params = f.blocks[orig_bi].params.clone()
+        let fast_params: Vec<ValueId> = []
+        for p in orig_params {
+            let np = f.alloc_value(f.value_types[p.id.to_u64()])
+            vmap.insert(p, np)
+            fast_params.push(np)
+        }
+
+        let ninsts = f.blocks[orig_bi].insts.len()
+        for ii in 0..ninsts {
+            let defs = inst_results(f.blocks[orig_bi].insts[ii])
+            for d in defs {
+                let nd = f.alloc_value(f.value_types[d.id.to_u64()])
+                vmap.insert(d, nd)
+            }
+        }
+
+        f.blocks.push(Block {
+            id: fast_id,
+            name: fast_name,
+            params: move fast_params,
+            insts: [],
+            inst_locs: [],
+            term: .Unreachable,
+            term_loc: .None,
+        })
+    }
+
+    let fast_header_id = bmap.get_cloned(header_id) ?? header_id
+
+    // 3. Emit guard_blk.
+    let guard_insts: Vec<Inst> = []
+    let has_cond = false
+    let fast_ok = ValueId { id: 0u32 }
+    let no_flags = IntFlags { nsw: false, nuw: false }
+
+    for dv in plan.divisors {
+        let cond = match dv.ty {
+            .I32 => {
+                let c2 = f.alloc_value(.I32)
+                guard_insts.push(.IConst { dst: c2, ty: .I32, value: Int128.from_u64(2u64) })
+                let cmp = f.alloc_value(.Bool)
+                guard_insts.push(.Icmp { dst: cmp, op: .Sge, lhs: dv.val, rhs: c2 })
+                cmp
+            }
+            _ => {
+                let c2 = f.alloc_value(.U32)
+                guard_insts.push(.IConst { dst: c2, ty: .U32, value: Int128.from_u64(2u64) })
+                let dm2 = f.alloc_value(.U32)
+                guard_insts.push(.IntBin { dst: dm2, op: .Sub, lhs: dv.val, rhs: c2, flags: no_flags })
+                let lim = f.alloc_value(.U32)
+                guard_insts.push(.IConst { dst: lim, ty: .U32, value: Int128.from_u64(0x7fff_fffeu64) })
+                let cmp = f.alloc_value(.Bool)
+                guard_insts.push(.Icmp { dst: cmp, op: .Ult, lhs: dm2, rhs: lim })
+                cmp
+            }
+        }
+        if !has_cond {
+            fast_ok = cond
+            has_cond = true
+        } else {
+            let comb = f.alloc_value(.Bool)
+            guard_insts.push(.IntBin { dst: comb, op: .And, lhs: fast_ok, rhs: cond, flags: no_flags })
+            fast_ok = comb
+        }
+    }
+
+    if plan.has_dyn_limit {
+        let cmin = f.alloc_value(plan.dyn_limit_ty)
+        guard_insts.push(.IConst { dst: cmin, ty: plan.dyn_limit_ty, value: Int128.from_u64(DIV_MIN_TRIPS) })
+        let trip_ok = f.alloc_value(.Bool)
+        let cmp_op: IcmpOp = if plan.dyn_limit_ty is .I32 { .Sge } else { .Uge }
+        guard_insts.push(.Icmp { dst: trip_ok, op: cmp_op, lhs: plan.dyn_limit, rhs: cmin })
+        let comb = f.alloc_value(.Bool)
+        guard_insts.push(.IntBin { dst: comb, op: .And, lhs: fast_ok, rhs: trip_ok, flags: no_flags })
+        fast_ok = comb
+    }
+
+    f.blocks[guard_bi].params = guard_params.clone()
+    f.blocks[guard_bi].insts = move guard_insts
+    f.blocks[guard_bi].term = .BrIf {
+        cond: fast_ok,
+        then_target: BranchTarget { block: prep_id, args: [] },
+        else_target: BranchTarget { block: header_id, args: guard_params.clone() },
+        loop_hint: LoopHint {},
+    }
+
+    // 4. Emit prep_blk: compute (m64, sh64) per distinct divisor.
+    let prep_insts: Vec<Inst> = []
+    let recip_m: Map<ValueId, ValueId> = Map.new()
+    let recip_sh: Map<ValueId, ValueId> = Map.new()
+
+    let one64 = f.alloc_value(.U64)
+    prep_insts.push(.IConst { dst: one64, ty: .U64, value: Int128.from_u64(1u64) })
+
+    for dv in plan.divisors {
+        let one_ty = f.alloc_value(dv.ty)
+        prep_insts.push(.IConst { dst: one_ty, ty: dv.ty, value: Int128.from_u64(1u64) })
+        let dm1 = f.alloc_value(dv.ty)
+        prep_insts.push(.IntBin { dst: dm1, op: .Sub, lhs: dv.val, rhs: one_ty, flags: no_flags })
+        let lz = f.alloc_value(dv.ty)
+        prep_insts.push(.Clz { dst: lz, src: dm1 })
+        let c63 = f.alloc_value(dv.ty)
+        prep_insts.push(.IConst { dst: c63, ty: dv.ty, value: Int128.from_u64(63u64) })
+        let sh_ty = f.alloc_value(dv.ty)
+        prep_insts.push(.IntBin { dst: sh_ty, op: .Sub, lhs: c63, rhs: lz, flags: no_flags })
+        let sh64 = f.alloc_value(.U64)
+        prep_insts.push(.IntCast { dst: sh64, op: .ZExt, dst_ty: .U64, src: sh_ty })
+        let num64 = f.alloc_value(.U64)
+        prep_insts.push(.IntBin { dst: num64, op: .Shl, lhs: one64, rhs: sh64, flags: no_flags })
+        let d64 = f.alloc_value(.U64)
+        prep_insts.push(.IntCast { dst: d64, op: .ZExt, dst_ty: .U64, src: dv.val })
+        let q64 = f.alloc_value(.U64)
+        prep_insts.push(.IntBin { dst: q64, op: .UDiv, lhs: num64, rhs: d64, flags: no_flags })
+        let m64_raw = f.alloc_value(.U64)
+        prep_insts.push(.IntBin { dst: m64_raw, op: .Add, lhs: q64, rhs: one64, flags: no_flags })
+        let m32 = f.alloc_value(.U32)
+        prep_insts.push(.IntCast { dst: m32, op: .Trunc, dst_ty: .U32, src: m64_raw })
+        let m64 = f.alloc_value(.U64)
+        prep_insts.push(.IntCast { dst: m64, op: .ZExt, dst_ty: .U64, src: m32 })
+        recip_m.insert(dv.val, m64)
+        recip_sh.insert(dv.val, sh64)
+    }
+
+    f.blocks[prep_bi].insts = move prep_insts
+    f.blocks[prep_bi].term = .Br {
+        target: BranchTarget { block: fast_header_id, args: move guard_params },
+        loop_hint: LoopHint {},
+    }
+
+    // 5. Populate cloned fast-loop blocks.
+    let nuw_flags = IntFlags { nsw: false, nuw: true }
+    for li in 0..plan.loop_blocks.len() {
+        let orig_bi = plan.loop_blocks[li]
+        let fast_bi = fast_indices[li]
+        let orig_insts = f.blocks[orig_bi].insts.clone()
+        let orig_locs = f.blocks[orig_bi].inst_locs.clone()
+        let orig_term = f.blocks[orig_bi].term.clone()
+        let orig_term_loc = f.blocks[orig_bi].term_loc.clone()
+        let has_locs = !orig_locs.is_empty()
+
+        let fast_insts: Vec<Inst> = []
+        let fast_locs: Vec<Option<SourceLoc>> = []
+
+        for ii in 0..orig_insts.len() {
+            let loc: Option<SourceLoc> = if has_locs && ii < orig_locs.len() { orig_locs[ii].clone() } else { .None }
+            let matched_cand: Option<DivCandidate> = .None
+            for c in plan.candidates {
+                if c.block == orig_bi && c.inst_idx == ii {
+                    matched_cand = .Some(c)
+                    break
+                }
+            }
+            if matched_cand is .Some(cand) {
+                let x = remap_val(vmap, cand.lhs)
+                let d_val = cand.rhs
+                let dst_fast = remap_val(vmap, cand.dst)
+                let m64 = recip_m.get_cloned(d_val) ?? one64
+                let sh64 = recip_sh.get_cloned(d_val) ?? one64
+
+                let x64 = f.alloc_value(.U64)
+                let prod = f.alloc_value(.U64)
+                let q64 = f.alloc_value(.U64)
+
+                fast_insts.push(.IntCast { dst: x64, op: .ZExt, dst_ty: .U64, src: x })
+                if has_locs { fast_locs.push(loc.clone()) }
+                fast_insts.push(.IntBin { dst: prod, op: .Mul, lhs: x64, rhs: m64, flags: nuw_flags })
+                if has_locs { fast_locs.push(loc.clone()) }
+                fast_insts.push(.IntBin { dst: q64, op: .UShr, lhs: prod, rhs: sh64, flags: no_flags })
+                if has_locs { fast_locs.push(loc.clone()) }
+
+                let is_div = match cand.op { .SDiv | .UDiv => true, _ => false }
+                if is_div {
+                    fast_insts.push(.IntCast { dst: dst_fast, op: .Trunc, dst_ty: cand.ty, src: q64 })
+                    if has_locs { fast_locs.push(loc.clone()) }
+                } else {
+                    let q32 = f.alloc_value(cand.ty)
+                    let qd = f.alloc_value(cand.ty)
+                    fast_insts.push(.IntCast { dst: q32, op: .Trunc, dst_ty: cand.ty, src: q64 })
+                    if has_locs { fast_locs.push(loc.clone()) }
+                    fast_insts.push(.IntBin { dst: qd, op: .Mul, lhs: q32, rhs: d_val, flags: no_flags })
+                    if has_locs { fast_locs.push(loc.clone()) }
+                    fast_insts.push(.IntBin { dst: dst_fast, op: .Sub, lhs: x, rhs: qd, flags: no_flags })
+                    if has_locs { fast_locs.push(loc.clone()) }
+                }
+            } else {
+                fast_insts.push(remap_inst(vmap, orig_insts[ii]))
+                if has_locs { fast_locs.push(loc) }
+            }
+        }
+
+        f.blocks[fast_bi].insts = move fast_insts
+        f.blocks[fast_bi].inst_locs = move fast_locs
+        f.blocks[fast_bi].term = remap_fast_term(bmap, vmap, orig_term, plan.exit_block, plan.live_outs)
+        f.blocks[fast_bi].term_loc = orig_term_loc
+    }
+
+    // 6. Redirect outside predecessors of header to guard_blk.
+    for bi in 0..orig_nblks {
+        if plan.in_loop[bi] { continue }
+        f.blocks[bi].term = redirect_term_target(f.blocks[bi].term, header_id, guard_id)
+    }
+
+    // 7. Merge live-out values as block params on exit_block.
+    if plan.exit_block != NO_BLOCK {
+        let exit_bi = plan.exit_block
+        let exit_id = BlockId { id: exit_bi.to_u32() }
+        let lo_map: Map<ValueId, ValueId> = Map.new()
+        for lv in plan.live_outs {
+            let merged = f.alloc_value(f.value_types[lv.id.to_u64()])
+            f.blocks[exit_bi].params.push(merged)
+            lo_map.insert(lv, merged)
+        }
+        for bi in plan.loop_blocks {
+            f.blocks[bi].term = append_exit_args_term(f.blocks[bi].term, exit_id, plan.live_outs)
+        }
+        for bi in 0..orig_nblks {
+            if plan.in_loop[bi] { continue }
+            let ninsts = f.blocks[bi].insts.len()
+            for ii in 0..ninsts {
+                f.blocks[bi].insts[ii] = remap_inst(lo_map, f.blocks[bi].insts[ii])
+            }
+            f.blocks[bi].term = remap_term_vals(lo_map, f.blocks[bi].term)
+        }
+    }
+
+    fast_indices
+}
+
+priv fn strength_reduce_div_module(mut m: Module) {
+    for fi in 0..m.functions.len() {
+        if m.functions[fi].blocks.len() < 2u64 { continue }
+        let skip_headers: Set<u64> = Set.new()
+        for _ in 0..DIV_MAX_TRANSFORMS {
+            if find_next_div_loop(m.functions[fi], skip_headers) is .Some(plan) {
+                let orig_h = plan.header
+                let fast_blks = apply_div_loop_plan(mut m.functions[fi], plan)
+                let _ = skip_headers.insert(orig_h)
+                for fb in fast_blks { let _ = skip_headers.insert(fb) }
+            } else {
+                break
+            }
+        }
+    }
+}

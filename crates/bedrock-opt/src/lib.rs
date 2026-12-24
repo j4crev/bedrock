@@ -1,4 +1,5 @@
 pub mod bounds;
+pub mod div_opt;
 pub mod inline;
 pub mod pipeline;
 pub mod region;
@@ -247,6 +248,10 @@ pub fn optimize_module(module: &mut Module, cfg: &OptConfig) {
         bounds::eliminate_bounds_checks_module(module);
         check_pass_invariant(module, "bounds_check_elim", cfg.verify_each_pass);
     }
+    if cfg.const_fold {
+        div_opt::strength_reduce_div_module(module);
+        check_pass_invariant(module, "div_strength_reduce", cfg.verify_each_pass);
+    }
     if cfg.dce {
         for func in &mut module.functions {
             dce_func(func);
@@ -309,6 +314,14 @@ pub fn optimize_module_with_trace(module: &mut Module, cfg: &OptConfig) -> Vec<P
         check_pass_invariant(module, "bounds_check_elim", cfg.verify_each_pass);
         trace.push(PassSnapshot {
             pass: "bounds_check_elim",
+            ir: format_module(module),
+        });
+    }
+    if cfg.const_fold {
+        div_opt::strength_reduce_div_module(module);
+        check_pass_invariant(module, "div_strength_reduce", cfg.verify_each_pass);
+        trace.push(PassSnapshot {
+            pass: "div_strength_reduce",
             ir: format_module(module),
         });
     }
@@ -1731,6 +1744,157 @@ export fn @fib_noinline(%n: i32) -> i32 [noinline] {
             fib_no.blocks.len(),
             3,
             "[noinline] recursive function must NOT be self-inlined"
+        );
+    }
+
+    #[test]
+    fn strength_reduces_loop_invariant_32bit_div_rem_and_guards_unsound_cases() {
+        let src = r#"
+; 1. Classic non-negative i32 IV loop with loop-invariant runtime divisor + live-out acc + source locs.
+export fn @sum_srem(%u: i32) -> i32 @loc("div.src":1:1) {
+  entry:
+    %z = iconst i32 0
+    %one = iconst i32 1
+    %lim = iconst i32 10000
+    br loop(%z, %z)
+  loop(%j: i32, %acc: i32):
+    %c = icmp slt %j, %lim @loc("div.src":6:5)
+    br_if %c, body(), done() @loc("div.src":7:5)
+  body:
+    %r = srem %j, %u @loc("div.src":9:5)
+    %a1 = add nsw %acc, %r @loc("div.src":10:5)
+    %j1 = add nsw %j, %one @loc("div.src":11:5)
+    br loop(%j1, %a1) @loc("div.src":12:5)
+  done:
+    ret %acc @loc("div.src":14:5)
+}
+
+; 2. Dynamic-bound u32 loop with udiv -> must get dynamic trip-count guard (`>= 4`) + reciprocal.
+export fn @sum_udiv_dyn(%n: u32, %d: u32) -> u32 {
+  entry:
+    %z = iconst u32 0
+    %one = iconst u32 1
+    %mask = iconst u32 2147483647
+    br loop(%z, %z)
+  loop(%j: u32, %acc: u32):
+    %c = icmp ult %j, %n
+    br_if %c, body(), done()
+  body:
+    %jm = and %j, %mask
+    %q = udiv %jm, %d
+    %a1 = add %acc, %q
+    %j1 = add %j, %one
+    br loop(%j1, %a1)
+  done:
+    ret %acc
+}
+
+; 3. Negative-starting dividend -> MUST NOT be strength-reduced.
+export fn @sum_neg_start(%u: i32) -> i32 {
+  entry:
+    %neg = iconst i32 -10
+    %z = iconst i32 0
+    %one = iconst i32 1
+    %lim = iconst i32 100
+    br loop(%neg, %z)
+  loop(%j: i32, %acc: i32):
+    %c = icmp slt %j, %lim
+    br_if %c, body(), done()
+  body:
+    %r = srem %j, %u
+    %a1 = add nsw %acc, %r
+    %j1 = add nsw %j, %one
+    br loop(%j1, %a1)
+  done:
+    ret %acc
+}
+
+; 4. Constant divisor -> MUST NOT be versioned (LLVM already lowers constant divisors).
+export fn @sum_const_div() -> i32 {
+  entry:
+    %z = iconst i32 0
+    %one = iconst i32 1
+    %d = iconst i32 7
+    %lim = iconst i32 100
+    br loop(%z, %z)
+  loop(%j: i32, %acc: i32):
+    %c = icmp slt %j, %lim
+    br_if %c, body(), done()
+  body:
+    %r = srem %j, %d
+    %a1 = add nsw %acc, %r
+    %j1 = add nsw %j, %one
+    br loop(%j1, %a1)
+  done:
+    ret %acc
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module(&mut m, &OptConfig::default());
+        verify_module(&m).expect("div_strength_reduce must preserve all IR & loc invariants");
+
+        let ir = format_module(&m);
+
+        // 1. @sum_srem was versioned with div_guard / div_prep / div_fast and uses clz + mul nuw + ushr.
+        let f_srem = m.functions.iter().find(|f| f.name == "sum_srem").unwrap();
+        assert!(
+            f_srem.blocks.iter().any(|b| b.name.contains("_div_guard")),
+            "sum_srem should have a div_guard block:\n{ir}"
+        );
+        assert!(
+            f_srem.blocks.iter().any(|b| b.name.contains("_div_prep")),
+            "sum_srem should have a div_prep block:\n{ir}"
+        );
+        assert!(
+            f_srem.blocks.iter().any(|b| b.name.contains("_div_fast")),
+            "sum_srem should have a div_fast block:\n{ir}"
+        );
+        let done_blk = f_srem.blocks.iter().find(|b| b.name == "done").unwrap();
+        assert_eq!(
+            done_blk.params.len(),
+            1,
+            "live-out %acc must be merged as a block param on `done`"
+        );
+        assert!(ir.contains("clz "), "prep block must emit clz:\n{ir}");
+        assert!(
+            ir.contains("mul nuw "),
+            "fast loop must emit mul nuw:\n{ir}"
+        );
+
+        // 2. @sum_udiv_dyn was versioned too.
+        let f_udiv = m
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_udiv_dyn")
+            .unwrap();
+        assert!(
+            f_udiv.blocks.iter().any(|b| b.name.contains("_div_fast")),
+            "sum_udiv_dyn with bit-31 masked dividend should be versioned"
+        );
+
+        // 3. @sum_neg_start must NOT be versioned (negative dividend).
+        let f_neg = m
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_neg_start")
+            .unwrap();
+        assert_eq!(
+            f_neg.blocks.len(),
+            4,
+            "negative-starting loop must NOT be div-strength-reduced"
+        );
+
+        // 4. @sum_const_div must NOT be versioned (constant divisor).
+        let f_const = m
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_const_div")
+            .unwrap();
+        assert_eq!(
+            f_const.blocks.len(),
+            4,
+            "constant-divisor loop must NOT be div-strength-reduced"
         );
     }
 }

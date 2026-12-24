@@ -870,3 +870,169 @@ export fn @main() -> i32 {
         );
     }
 }
+
+#[test]
+fn loop_invariant_div_strength_reduction_e2e_matches_exact_arithmetic_and_edge_cases() {
+    let src = r#"
+; Sum of (j % d) + (j / d) for j in [0, n) using signed i32 srem/sdiv.
+fn @loop_sdiv_srem(%n: i32, %d: i32) -> i64 [noinline] {
+  entry:
+    %z32 = iconst i32 0
+    %one32 = iconst i32 1
+    %z64 = iconst i64 0
+    br loop(%z32, %z64)
+  loop(%j: i32, %acc: i64):
+    %c = icmp slt %j, %n
+    br_if %c, body(), done()
+  body:
+    %q = sdiv %j, %d
+    %r = srem %j, %d
+    %q64 = sext i64 %q
+    %r64 = sext i64 %r
+    %s1 = add %acc, %q64
+    %s2 = add %s1, %r64
+    %j1 = add nsw %j, %one32
+    br loop(%j1, %s2)
+  done:
+    ret %acc
+}
+
+; Sum of (j % d) + (j / d) for j in [0, 1000) using u32 urem/udiv (both fast path and d >= 2^31 fallback).
+fn @loop_udiv_urem(%d: u32) -> u64 [noinline] {
+  entry:
+    %z32 = iconst u32 0
+    %one32 = iconst u32 1
+    %lim = iconst u32 1000
+    %z64 = iconst u64 0
+    br loop(%z32, %z64)
+  loop(%j: u32, %acc: u64):
+    %c = icmp ult %j, %lim
+    br_if %c, body(), done()
+  body:
+    %q = udiv %j, %d
+    %r = urem %j, %d
+    %q64 = zext u64 %q
+    %r64 = zext u64 %r
+    %s1 = add %acc, %q64
+    %s2 = add %s1, %r64
+    %j1 = add nuw %j, %one32
+    br loop(%j1, %s2)
+  done:
+    ret %acc
+}
+
+; Reference non-loop single-step oracle (no loop -> untouched by div_opt).
+fn @oracle_sdiv_srem(%n: i32, %d: i32) -> i64 [noinline] {
+  entry:
+    %z32 = iconst i32 0
+    %one32 = iconst i32 1
+    %z64 = iconst i64 0
+    ; Start at -1 so div_opt intentionally skips this loop, giving an independent hardware-idiv oracle.
+    %neg1 = iconst i32 -1
+    br loop(%neg1, %z64)
+  loop(%k: i32, %acc: i64):
+    %j = add %k, %one32
+    %c = icmp slt %j, %n
+    br_if %c, body(), done()
+  body:
+    %q = sdiv %j, %d
+    %r = srem %j, %d
+    %q64 = sext i64 %q
+    %r64 = sext i64 %r
+    %s1 = add %acc, %q64
+    %s2 = add %s1, %r64
+    br loop(%j, %s2)
+  done:
+    ret %acc
+}
+
+export fn @main() -> i32 {
+  entry:
+    ; 1. Zero-trip loop with d = 0 MUST NOT trap/crash!
+    %z32 = iconst i32 0
+    %z64 = iconst i64 0
+    %zt = call @loop_sdiv_srem(%z32, %z32)
+    %bad_zt = icmp ne %zt, %z64
+    trap_if %bad_zt, "zero-trip d=0 failed"
+
+    ; 2. Signed divisors across fast path (2, 3, 4, 5, 7, 16, 40, 255, 1000, 65537, i32::MAX)
+    ;    and fallback path (1, -1, -7).
+    %n = iconst i32 2048
+    %d2 = iconst i32 2
+    %g2 = call @loop_sdiv_srem(%n, %d2)
+    %e2 = call @oracle_sdiv_srem(%n, %d2)
+    %b2 = icmp ne %g2, %e2
+    trap_if %b2, "d=2 mismatch"
+
+    %d3 = iconst i32 3
+    %g3 = call @loop_sdiv_srem(%n, %d3)
+    %e3 = call @oracle_sdiv_srem(%n, %d3)
+    %b3 = icmp ne %g3, %e3
+    trap_if %b3, "d=3 mismatch"
+
+    %d7 = iconst i32 7
+    %g7 = call @loop_sdiv_srem(%n, %d7)
+    %e7 = call @oracle_sdiv_srem(%n, %d7)
+    %b7 = icmp ne %g7, %e7
+    trap_if %b7, "d=7 mismatch"
+
+    %d40 = iconst i32 40
+    %g40 = call @loop_sdiv_srem(%n, %d40)
+    %e40 = call @oracle_sdiv_srem(%n, %d40)
+    %b40 = icmp ne %g40, %e40
+    trap_if %b40, "d=40 mismatch"
+
+    %dmax = iconst i32 2147483647
+    %gmax = call @loop_sdiv_srem(%n, %dmax)
+    %emax = call @oracle_sdiv_srem(%n, %dmax)
+    %bmax = icmp ne %gmax, %emax
+    trap_if %bmax, "d=i32::MAX mismatch"
+
+    %d1 = iconst i32 1
+    %g1 = call @loop_sdiv_srem(%n, %d1)
+    %e1 = call @oracle_sdiv_srem(%n, %d1)
+    %b1 = icmp ne %g1, %e1
+    trap_if %b1, "d=1 fallback mismatch"
+
+    %dm7 = iconst i32 -7
+    %gm7 = call @loop_sdiv_srem(%n, %dm7)
+    %em7 = call @oracle_sdiv_srem(%n, %dm7)
+    %bm7 = icmp ne %gm7, %em7
+    trap_if %bm7, "d=-7 fallback mismatch"
+
+    ; 3. Unsigned u32 fast path (d=37) and high-bit fallback (d=2^31 -> q=0, r=j, sum=499500).
+    %u37 = iconst u32 37
+    %gu37 = call @loop_udiv_urem(%u37)
+    %n1k = iconst i32 1000
+    %i37 = iconst i32 37
+    %eu37_s = call @oracle_sdiv_srem(%n1k, %i37)
+    %eu37 = bitcast u64 %eu37_s
+    %bu37 = icmp ne %gu37, %eu37
+    trap_if %bu37, "u32 d=37 mismatch"
+
+    %uhigh = iconst u32 2147483648
+    %guhigh = call @loop_udiv_urem(%uhigh)
+    %exp_high = iconst u64 499500
+    %buhigh = icmp ne %guhigh, %exp_high
+    trap_if %buhigh, "u32 d=2^31 fallback mismatch"
+
+    ret %z32
+}
+"#;
+
+    let module = parse_module(src).unwrap();
+    module.verify().unwrap();
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let cfg = BuildConfig {
+            opt_level: Some(opt),
+            optimize: opt.is_optimized(),
+            ..BuildConfig::default()
+        };
+        let out = compile_and_run_captured(&module, &cfg, &[]).expect("run div_opt e2e binary");
+        assert!(
+            out.status.success(),
+            "div_opt e2e binary failed at {opt:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

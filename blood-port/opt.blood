@@ -232,12 +232,13 @@ pub fn lower_high_ir_module(mut m: Module) {
 }
 
 /// Runs the full `bedrock-opt` pipeline: High-IR lowering, self-TCE + inlining, constant folding,
-/// relational redundant trap elimination, and worklist dead-code elimination.
+/// relational redundant trap elimination, loop-invariant 32-bit div/rem strength reduction, and
+/// worklist dead-code elimination.
 pub fn optimize_module(mut m: Module) {
     lower_high_ir_module(mut m)
     inline_module(mut m)
     const_fold_and_dce(mut m)
-    if eliminate_redundant_traps(mut m) {
-        const_fold_and_dce(mut m)
-    }
+    let _ = eliminate_redundant_traps(mut m)
+    strength_reduce_div_module(mut m)
+    const_fold_and_dce(mut m)
 }
