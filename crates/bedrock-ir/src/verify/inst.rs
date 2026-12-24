@@ -1,14 +1,191 @@
 use std::collections::HashSet;
 
 use crate::ir::{
-    AtomicRmwOp, BranchTarget, Callee, Function, HalfConvertOp, Inst, MemOrder, Module, ParamAttr,
-    StreamElem, Term, Type, ValueId,
+    AtomicRmwOp, BranchTarget, Callee, FuncId, Function, Inst, MemAttrs, MemOrder, Module,
+    ParamAttr, SoaField, SoaId, SoaSchema, StreamElem, Term, Type, ValueId,
 };
 
 use super::{
-    int_lit_fits_type, is_atomic_int_or_ptr, is_atomic_scalar_int, is_valid_extern_type,
-    is_valid_non_stream_type, verify_param_attrs, VerifyError,
+    has_abi_aggregate_attrs, int_lit_fits_type, is_atomic_int_or_ptr, is_atomic_scalar_int,
+    is_valid_extern_type, is_valid_non_stream_type, verify_param_attrs, VerifyError,
 };
+
+fn type_mismatch(func: &Function, bname: &str, detail: impl Into<String>) -> VerifyError {
+    VerifyError::TypeMismatch {
+        func: func.name.clone(),
+        block: bname.to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn verify_common_mem_attrs(
+    module: &Module,
+    func: &Function,
+    bname: &str,
+    op_name: &str,
+    attrs: &MemAttrs,
+) -> Result<(), VerifyError> {
+    if let Some(a) = attrs.align {
+        if a == 0 || !a.is_power_of_two() {
+            return Err(type_mismatch(
+                func,
+                bname,
+                format!("`{op_name}` align must be a positive power of two, got `{a}`"),
+            ));
+        }
+    }
+    if let Some(tid) = attrs.tbaa {
+        if module.tbaa_type(tid).is_none() {
+            return Err(type_mismatch(
+                func,
+                bname,
+                format!("`{op_name}` references unknown tbaa type #{}", tid.0),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_fixed_call_args<F>(
+    func: &Function,
+    bname: &str,
+    label: &str,
+    args: &[ValueId],
+    param_tys: &[Type],
+    bi: usize,
+    pos: usize,
+    check_use: &F,
+) -> Result<(), VerifyError>
+where
+    F: Fn(ValueId, usize, usize) -> Result<Type, VerifyError>,
+{
+    if args.len() != param_tys.len() {
+        return Err(type_mismatch(
+            func,
+            bname,
+            format!(
+                "{label} expected {} args, got {}",
+                param_tys.len(),
+                args.len()
+            ),
+        ));
+    }
+    for (idx, (&arg, &expected)) in args.iter().zip(param_tys.iter()).enumerate() {
+        let actual = check_use(arg, bi, pos)?;
+        if actual != expected {
+            return Err(type_mismatch(
+                func,
+                bname,
+                format!("{label} arg #{idx}: expected `{expected}`, got `{actual}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_call_dsts(
+    func: &Function,
+    bname: &str,
+    label: &str,
+    dsts: &[ValueId],
+    ret_tys: &[Type],
+) -> Result<(), VerifyError> {
+    if dsts.len() != ret_tys.len() {
+        return Err(type_mismatch(
+            func,
+            bname,
+            format!(
+                "{label} returns {} value(s), bound {}",
+                ret_tys.len(),
+                dsts.len()
+            ),
+        ));
+    }
+    for (idx, (&d, &r)) in dsts.iter().zip(ret_tys.iter()).enumerate() {
+        let dty = func.value_type(d).unwrap();
+        if dty != r {
+            return Err(type_mismatch(
+                func,
+                bname,
+                format!("{label} return #{idx}: expected `{r}`, dst is `{dty}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn lookup_soa_field<'a>(
+    module: &'a Module,
+    func: &Function,
+    bname: &str,
+    schema: SoaId,
+    field: u32,
+) -> Result<(&'a SoaSchema, &'a SoaField), VerifyError> {
+    let err = || VerifyError::InvalidSoaRef {
+        func: func.name.clone(),
+        block: bname.to_string(),
+        schema,
+        field,
+    };
+    let soa = module.soa_schema(schema).ok_or_else(err)?;
+    let fdef = soa.fields.get(field as usize).ok_or_else(err)?;
+    Ok((soa, fdef))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_stream_callback<F>(
+    module: &Module,
+    func: &Function,
+    bname: &str,
+    op_name: &str,
+    role: &str,
+    stream: ValueId,
+    cb: FuncId,
+    env: &[ValueId],
+    bi: usize,
+    pos: usize,
+    check_use: &F,
+) -> Result<(Type, Type, Vec<Type>, String, Vec<Type>, Vec<Type>), VerifyError>
+where
+    F: Fn(ValueId, usize, usize) -> Result<Type, VerifyError>,
+{
+    let sty = check_use(stream, bi, pos)?;
+    let Some(in_elem) = sty.stream_elem() else {
+        return Err(type_mismatch(
+            func,
+            bname,
+            format!("`{op_name}` requires stream, got `{sty}`"),
+        ));
+    };
+    let mut env_tys = Vec::with_capacity(env.len());
+    for &e in env {
+        env_tys.push(check_use(e, bi, pos)?);
+    }
+    let (fname, p_tys, ret_tys) =
+        module
+            .callee_signature(Callee::Func(cb))
+            .ok_or(VerifyError::InvalidCallee {
+                func: func.name.clone(),
+                block: bname.to_string(),
+                callee: Callee::Func(cb),
+            })?;
+    let callee_fn = &module.functions[cb.0 as usize];
+    if callee_fn.is_tail {
+        return Err(type_mismatch(
+            func,
+            bname,
+            format!("`{op_name} @{fname}` {role} cannot be a `tail fn`"),
+        ));
+    }
+    if has_abi_aggregate_attrs(&callee_fn.param_attrs) {
+        return Err(type_mismatch(
+            func,
+            bname,
+            format!("`{op_name} @{fname}` {role} cannot use `byval`/`sret` parameter attributes"),
+        ));
+    }
+    Ok((sty, in_elem, env_tys, fname, p_tys, ret_tys))
+}
 
 pub(super) fn verify_inst<F>(
     module: &Module,
@@ -208,29 +385,12 @@ where
         Inst::HalfConvert { dst, op, val } => {
             let vty = check_use(*val, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
-            let ok = match op {
-                HalfConvertOp::Bf16ToF32 => matches!(
-                    (vty, dty),
-                    (Type::U16, Type::F32)
-                        | (Type::V16U8, Type::V8F32)
-                        | (Type::V8U16, Type::V8F32)
-                        | (Type::V32U8, Type::V16F32)
-                ),
-                HalfConvertOp::F16ToF32 => (vty, dty) == (Type::U16, Type::F32),
-                HalfConvertOp::F32ToF16 => (vty, dty) == (Type::F32, Type::U16),
-                HalfConvertOp::F32ToBf16 => matches!(
-                    (vty, dty),
-                    (Type::F32, Type::U16)
-                        | (Type::V8F32, Type::V8U16)
-                        | (Type::V16F32, Type::V32U8)
-                ),
-            };
-            if !ok {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`{op}` invalid conversion types `{vty}` -> `{dty}`"),
-                });
+            if op.result_type(vty) != Some(dty) {
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`{op}` invalid conversion types `{vty}` -> `{dty}`"),
+                ));
             }
         }
         Inst::TrapIf { cond, .. } => {
@@ -790,64 +950,45 @@ where
             let aty = check_use(*addr, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if aty != Type::Ptr || !is_valid_non_stream_type(module, *ty) || dty != *ty {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`load` mismatch (addr `{aty}`, load `{ty}`, dst `{dty}`)"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`load` mismatch (addr `{aty}`, load `{ty}`, dst `{dty}`)"),
+                ));
             }
             if attrs.readonly && attrs.volatile {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail:
-                        "`load` cannot combine contradictory `readonly` and `volatile` attributes"
-                            .into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`load` cannot combine contradictory `readonly` and `volatile` attributes",
+                ));
             }
-            if let Some(a) = attrs.align {
-                if a == 0 || !a.is_power_of_two() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`load` align must be a positive power of two, got `{a}`"),
-                    });
-                }
-            }
+            verify_common_mem_attrs(module, func, bname, "load", attrs)?;
             if attrs.nonnull && *ty != Type::Ptr {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`load` `nonnull` attribute requires `ptr` type, got `{ty}`"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`load` `nonnull` attribute requires `ptr` type, got `{ty}`"),
+                ));
             }
             if let Some((lo, hi)) = attrs.range {
                 if !ty.is_int() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!(
                             "`load` `range` attribute requires scalar integer type, got `{ty}`"
                         ),
-                    });
+                    ));
                 }
                 if lo == hi || !int_lit_fits_type(*ty, lo) || !int_lit_fits_type(*ty, hi) {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!(
                             "`load` `range={lo}..{hi}` invalid for `{ty}` (bounds must differ and fit in `{ty}`)"
                         ),
-                    });
-                }
-            }
-            if let Some(tid) = attrs.tbaa {
-                if module.tbaa_type(tid).is_none() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`load` references unknown tbaa type #{}", tid.0),
-                    });
+                    ));
                 }
             }
         }
@@ -860,51 +1001,34 @@ where
             let aty = check_use(*addr, bi, pos)?;
             let vty = check_use(*val, bi, pos)?;
             if aty != Type::Ptr || !is_valid_non_stream_type(module, *ty) || vty != *ty {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`store` mismatch (addr `{aty}`, store `{ty}`, val `{vty}`)"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`store` mismatch (addr `{aty}`, store `{ty}`, val `{vty}`)"),
+                ));
             }
             if attrs.readonly {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: "`store` cannot carry the `readonly` memory attribute".into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`store` cannot carry the `readonly` memory attribute",
+                ));
             }
             if attrs.nonnull {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: "`store` cannot carry the `nonnull` memory attribute".into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`store` cannot carry the `nonnull` memory attribute",
+                ));
             }
             if attrs.range.is_some() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: "`store` cannot carry the `range` memory attribute".into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`store` cannot carry the `range` memory attribute",
+                ));
             }
-            if let Some(a) = attrs.align {
-                if a == 0 || !a.is_power_of_two() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`store` align must be a positive power of two, got `{a}`"),
-                    });
-                }
-            }
-            if let Some(tid) = attrs.tbaa {
-                if module.tbaa_type(tid).is_none() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`store` references unknown tbaa type #{}", tid.0),
-                    });
-                }
-            }
+            verify_common_mem_attrs(module, func, bname, "store", attrs)?;
         }
         Inst::Memcpy { dst, src, len } | Inst::Memmove { dst, src, len } => {
             let dty = check_use(*dst, bi, pos)?;
@@ -1203,61 +1327,19 @@ where
                 }
             } else {
                 if arg_attrs.iter().any(Option::is_some) {
-                    return Err(VerifyError::TypeMismatch {
-                                func: func.name.clone(),
-                                block: bname.clone(),
-                                detail: format!(
-                                    "call-site argument attributes are only allowed on variadic `extern fn` calls (not `@{cname}`)"
-                                ),
-                            });
-                }
-                if args.len() != param_tys.len() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "call `@{cname}` expected {} args, got {}",
-                            param_tys.len(),
-                            args.len()
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!(
+                            "call-site argument attributes are only allowed on variadic `extern fn` calls (not `@{cname}`)"
                         ),
-                    });
+                    ));
                 }
-                for (idx, (&arg, &expected)) in args.iter().zip(param_tys.iter()).enumerate() {
-                    let actual = check_use(arg, bi, pos)?;
-                    if actual != expected {
-                        return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "call `@{cname}` arg #{idx}: expected `{expected}`, got `{actual}`"
-                            ),
-                        });
-                    }
-                }
+                let label = format!("call `@{cname}`");
+                verify_fixed_call_args(func, bname, &label, args, &param_tys, bi, pos, check_use)?;
             }
-            if dsts.len() != ret_tys.len() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
-                        "call `@{cname}` returns {} value(s), bound {}",
-                        ret_tys.len(),
-                        dsts.len()
-                    ),
-                });
-            }
-            for (idx, (&d, &r)) in dsts.iter().zip(ret_tys.iter()).enumerate() {
-                let dty = func.value_type(d).unwrap();
-                if dty != r {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "call `@{cname}` return #{idx}: expected `{r}`, dst is `{dty}`"
-                        ),
-                    });
-                }
-            }
+            let label = format!("call `@{cname}`");
+            verify_call_dsts(func, bname, &label, dsts, &ret_tys)?;
         }
         Inst::CallIndirect {
             dsts,
@@ -1270,76 +1352,41 @@ where
             verify_param_attrs(&func.name, bname, param_tys, param_attrs, ret_tys)?;
             let pty = check_use(*callee_ptr, bi, pos)?;
             if pty != Type::Ptr {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`call_indirect` callee must be `ptr`, got `{pty}`"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`call_indirect` callee must be `ptr`, got `{pty}`"),
+                ));
             }
             for &expected in param_tys {
                 if !is_valid_non_stream_type(module, expected) {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`call_indirect` invalid param type `{expected}`"),
-                    });
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!("`call_indirect` invalid param type `{expected}`"),
+                    ));
                 }
             }
             for &expected in ret_tys {
                 if !is_valid_non_stream_type(module, expected) {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`call_indirect` invalid return type `{expected}`"),
-                    });
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!("`call_indirect` invalid return type `{expected}`"),
+                    ));
                 }
             }
-            if args.len() != param_tys.len() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
-                        "`call_indirect` expected {} args, got {}",
-                        param_tys.len(),
-                        args.len()
-                    ),
-                });
-            }
-            for (idx, (&arg, &expected)) in args.iter().zip(param_tys.iter()).enumerate() {
-                let actual = check_use(arg, bi, pos)?;
-                if actual != expected {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "`call_indirect` arg #{idx}: expected `{expected}`, got `{actual}`"
-                        ),
-                    });
-                }
-            }
-            if dsts.len() != ret_tys.len() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
-                        "`call_indirect` returns {} value(s), bound {}",
-                        ret_tys.len(),
-                        dsts.len()
-                    ),
-                });
-            }
-            for (idx, (&d, &r)) in dsts.iter().zip(ret_tys.iter()).enumerate() {
-                let dty = func.value_type(d).unwrap();
-                if dty != r {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "`call_indirect` return #{idx}: expected `{r}`, dst is `{dty}`"
-                        ),
-                    });
-                }
-            }
+            verify_fixed_call_args(
+                func,
+                bname,
+                "`call_indirect`",
+                args,
+                param_tys,
+                bi,
+                pos,
+                check_use,
+            )?;
+            verify_call_dsts(func, bname, "`call_indirect`", dsts, ret_tys)?;
         }
         Inst::SoaAlloc {
             dst,
@@ -1406,32 +1453,16 @@ where
             table,
             index,
         } => {
-            let soa = module
-                .soa_schema(*schema)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
-            let fdef = soa
-                .fields
-                .get(*field as usize)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
+            let (soa, fdef) = lookup_soa_field(module, func, bname, *schema, *field)?;
             let tty = check_use(*table, bi, pos)?;
             let ity = check_use(*index, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if tty != Type::Soa(*schema) || ity != Type::U64 || dty != fdef.ty {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`soa_load @{}.{}` mismatch", soa.name, fdef.name),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`soa_load @{}.{}` mismatch", soa.name, fdef.name),
+                ));
             }
         }
         Inst::SoaStore {
@@ -1441,32 +1472,16 @@ where
             index,
             val,
         } => {
-            let soa = module
-                .soa_schema(*schema)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
-            let fdef = soa
-                .fields
-                .get(*field as usize)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
+            let (soa, fdef) = lookup_soa_field(module, func, bname, *schema, *field)?;
             let tty = check_use(*table, bi, pos)?;
             let ity = check_use(*index, bi, pos)?;
             let vty = check_use(*val, bi, pos)?;
             if tty != Type::Soa(*schema) || ity != Type::U64 || vty != fdef.ty {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`soa_store @{}.{}` mismatch", soa.name, fdef.name),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`soa_store @{}.{}` mismatch", soa.name, fdef.name),
+                ));
             }
         }
         Inst::StreamSlice {
@@ -1481,19 +1496,19 @@ where
             let lty = check_use(*len, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if bty != Type::Ptr || lty != Type::U64 || dty != Type::Stream(*elem) {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_slice {elem}` mismatch"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`stream_slice {elem}` mismatch"),
+                ));
             }
             if let Some(a) = *align {
                 if a == 0 || !a.is_power_of_two() {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`stream_slice` align `{a}` must be a power of two"),
-                    });
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!("`stream_slice` align `{a}` must be a power of two"),
+                    ));
                 }
             }
         }
@@ -1504,42 +1519,26 @@ where
             table,
             len,
         } => {
-            let soa = module
-                .soa_schema(*schema)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
-            let fdef = soa
-                .fields
-                .get(*field as usize)
-                .ok_or(VerifyError::InvalidSoaRef {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    schema: *schema,
-                    field: *field,
-                })?;
+            let (soa, fdef) = lookup_soa_field(module, func, bname, *schema, *field)?;
             let Some(elem) = StreamElem::from_type(fdef.ty) else {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
                         "`stream_soa @{}.{}` field not streamable",
                         soa.name, fdef.name
                     ),
-                });
+                ));
             };
             let tty = check_use(*table, bi, pos)?;
             let lty = check_use(*len, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if tty != Type::Soa(*schema) || lty != Type::U64 || dty != Type::Stream(elem) {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_soa @{}.{}` mismatch", soa.name, fdef.name),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`stream_soa @{}.{}` mismatch", soa.name, fdef.name),
+                ));
             }
         }
         Inst::StreamRange { dst, start, end } => {
@@ -1547,11 +1546,11 @@ where
             let ety = check_use(*end, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             if sty != Type::U64 || ety != Type::U64 || dty != Type::Stream(StreamElem::U64) {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: "`stream_range` requires (u64, u64) -> stream<u64>".into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`stream_range` requires (u64, u64) -> stream<u64>",
+                ));
             }
         }
         Inst::StreamMap {
@@ -1560,65 +1559,38 @@ where
             func: map_fn,
             env,
         } => {
-            let sty = check_use(*stream, bi, pos)?;
-            let Some(in_elem) = sty.stream_elem() else {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_map` requires stream, got `{sty}`"),
-                });
-            };
-            let mut env_tys = Vec::with_capacity(env.len());
-            for &e in env {
-                env_tys.push(check_use(e, bi, pos)?);
-            }
-            let (fname, p_tys, ret_tys) = module.callee_signature(Callee::Func(*map_fn)).ok_or(
-                VerifyError::InvalidCallee {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    callee: Callee::Func(*map_fn),
-                },
+            let (_sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+                module,
+                func,
+                bname,
+                "stream_map",
+                "callback",
+                *stream,
+                *map_fn,
+                env,
+                bi,
+                pos,
+                check_use,
             )?;
-            let callee_fn = &module.functions[map_fn.0 as usize];
-            if callee_fn.is_tail {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_map @{fname}` callback cannot be a `tail fn`"),
-                });
-            }
-            if callee_fn
-                .param_attrs
-                .iter()
-                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
-            {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_map @{fname}` callback cannot use `byval`/`sret` parameter attributes"
-                            ),
-                        });
-            }
             let ret_ty = ret_tys.first().copied().unwrap_or(Type::Void);
             let Some(out_elem) = StreamElem::from_type(ret_ty) else {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_map @{fname}` return `{ret_ty}` not streamable"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`stream_map @{fname}` return `{ret_ty}` not streamable"),
+                ));
             };
             let dty = func.value_type(*dst).unwrap();
             let env_ok = p_tys.len() == 1 + env_tys.len() && p_tys[1..] == env_tys[..];
             if !env_ok || ret_tys.len() != 1 || p_tys[0] != in_elem || dty != Type::Stream(out_elem)
             {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_map @{fname}` signature mismatch: expected `({in_elem}, env={env_tys:?}) -> {out_elem}`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
-                            ),
-                        });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
+                        "`stream_map @{fname}` signature mismatch: expected `({in_elem}, env={env_tys:?}) -> {out_elem}`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
+                    ),
+                ));
             }
         }
         Inst::StreamFilter {
@@ -1627,57 +1599,29 @@ where
             pred,
             env,
         } => {
-            let sty = check_use(*stream, bi, pos)?;
-            let Some(in_elem) = sty.stream_elem() else {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_filter` requires stream, got `{sty}`"),
-                });
-            };
-            let mut env_tys = Vec::with_capacity(env.len());
-            for &e in env {
-                env_tys.push(check_use(e, bi, pos)?);
-            }
-            let (fname, p_tys, ret_tys) =
-                module
-                    .callee_signature(Callee::Func(*pred))
-                    .ok_or(VerifyError::InvalidCallee {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        callee: Callee::Func(*pred),
-                    })?;
-            let callee_fn = &module.functions[pred.0 as usize];
-            if callee_fn.is_tail {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_filter @{fname}` predicate cannot be a `tail fn`"),
-                });
-            }
-            if callee_fn
-                .param_attrs
-                .iter()
-                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
-            {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_filter @{fname}` predicate cannot use `byval`/`sret` parameter attributes"
-                            ),
-                        });
-            }
+            let (sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+                module,
+                func,
+                bname,
+                "stream_filter",
+                "predicate",
+                *stream,
+                *pred,
+                env,
+                bi,
+                pos,
+                check_use,
+            )?;
             let dty = func.value_type(*dst).unwrap();
             let env_ok = p_tys.len() == 1 + env_tys.len() && p_tys[1..] == env_tys[..];
             if !env_ok || ret_tys.as_slice() != [Type::Bool] || p_tys[0] != in_elem || dty != sty {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_filter @{fname}` signature mismatch: expected `({in_elem}, env={env_tys:?}) -> bool`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
-                            ),
-                        });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
+                        "`stream_filter @{fname}` signature mismatch: expected `({in_elem}, env={env_tys:?}) -> bool`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
+                    ),
+                ));
             }
         }
         Inst::StreamReduce {
@@ -1687,47 +1631,20 @@ where
             func: step_fn,
             env,
         } => {
-            let sty = check_use(*stream, bi, pos)?;
-            let Some(in_elem) = sty.stream_elem() else {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_reduce` requires stream, got `{sty}`"),
-                });
-            };
-            let ity = check_use(*init, bi, pos)?;
-            let mut env_tys = Vec::with_capacity(env.len());
-            for &e in env {
-                env_tys.push(check_use(e, bi, pos)?);
-            }
-            let (fname, p_tys, ret_tys) = module.callee_signature(Callee::Func(*step_fn)).ok_or(
-                VerifyError::InvalidCallee {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    callee: Callee::Func(*step_fn),
-                },
+            let (_sty, in_elem, env_tys, fname, p_tys, ret_tys) = verify_stream_callback(
+                module,
+                func,
+                bname,
+                "stream_reduce",
+                "step callback",
+                *stream,
+                *step_fn,
+                env,
+                bi,
+                pos,
+                check_use,
             )?;
-            let callee_fn = &module.functions[step_fn.0 as usize];
-            if callee_fn.is_tail {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`stream_reduce @{fname}` step callback cannot be a `tail fn`"),
-                });
-            }
-            if callee_fn
-                .param_attrs
-                .iter()
-                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
-            {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_reduce @{fname}` step callback cannot use `byval`/`sret` parameter attributes"
-                            ),
-                        });
-            }
+            let ity = check_use(*init, bi, pos)?;
             let dty = func.value_type(*dst).unwrap();
             let env_ok = p_tys.len() == 2 + env_tys.len() && p_tys[2..] == env_tys[..];
             if !env_ok
@@ -1736,13 +1653,13 @@ where
                 || p_tys[1] != in_elem
                 || dty != ity
             {
-                return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`stream_reduce @{fname}` signature mismatch: expected `({ity}, {in_elem}, env={env_tys:?}) -> {ity}`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
-                            ),
-                        });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
+                        "`stream_reduce @{fname}` signature mismatch: expected `({ity}, {in_elem}, env={env_tys:?}) -> {ity}`, got `{p_tys:?} -> {ret_tys:?}` (dst `{dty}`)"
+                    ),
+                ));
             }
         }
         Inst::StreamCountEq {
@@ -2009,42 +1926,38 @@ where
                 Callee::Extern(eid) => {
                     if let Some(ext) = module.externs.get(eid.0 as usize) {
                         if ext.variadic {
-                            return Err(VerifyError::TypeMismatch {
-                                func: func.name.clone(),
-                                block: bname.clone(),
-                                detail: format!(
+                            return Err(type_mismatch(
+                                func,
+                                bname,
+                                format!(
                                     "`tail_call` cannot target variadic extern `@{}`",
                                     ext.name
                                 ),
-                            });
+                            ));
                         }
-                        if ext.param_attrs.iter().any(|a| {
-                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
-                        }) {
-                            return Err(VerifyError::TypeMismatch {
-                                    func: func.name.clone(),
-                                    block: bname.clone(),
-                                    detail: format!(
-                                        "`tail_call` cannot target extern `@{}` with `byval`/`sret` parameter attributes",
-                                        ext.name
-                                    ),
-                                });
+                        if has_abi_aggregate_attrs(&ext.param_attrs) {
+                            return Err(type_mismatch(
+                                func,
+                                bname,
+                                format!(
+                                    "`tail_call` cannot target extern `@{}` with `byval`/`sret` parameter attributes",
+                                    ext.name
+                                ),
+                            ));
                         }
                     }
                 }
                 Callee::Func(target_fid) => {
                     if let Some(target_fn) = module.functions.get(target_fid.0 as usize) {
-                        if target_fn.param_attrs.iter().any(|a| {
-                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
-                        }) {
-                            return Err(VerifyError::TypeMismatch {
-                                    func: func.name.clone(),
-                                    block: bname.clone(),
-                                    detail: format!(
-                                        "`tail_call` cannot target `@{}` with `byval`/`sret` parameter attributes",
-                                        target_fn.name
-                                    ),
-                                });
+                        if has_abi_aggregate_attrs(&target_fn.param_attrs) {
+                            return Err(type_mismatch(
+                                func,
+                                bname,
+                                format!(
+                                    "`tail_call` cannot target `@{}` with `byval`/`sret` parameter attributes",
+                                    target_fn.name
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2058,38 +1971,19 @@ where
                         callee: *callee,
                     })?;
             if ret_tys != func.rets {
-                return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "`tail_call @{cname}` returns `{ret_tys:?}`, enclosing function returns `{:?}`",
-                            func.rets
-                        ),
-                    });
-            }
-            if args.len() != param_tys.len() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
-                        "`tail_call @{cname}` expected {} args, got {}",
-                        param_tys.len(),
-                        args.len()
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
+                        "`tail_call @{cname}` returns `{ret_tys:?}`, enclosing function returns `{:?}`",
+                        func.rets
                     ),
-                });
+                ));
             }
-            for (idx, (&arg, &expected)) in args.iter().zip(param_tys.iter()).enumerate() {
-                let actual = check_use(arg, bi, term_pos)?;
-                if actual != expected {
-                    return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`tail_call @{cname}` arg #{idx}: expected `{expected}`, got `{actual}`"
-                            ),
-                        });
-                }
-            }
+            let label = format!("`tail_call @{cname}`");
+            verify_fixed_call_args(
+                func, bname, &label, args, &param_tys, bi, term_pos, check_use,
+            )?;
         }
         Term::TailCallIndirect {
             callee_ptr,
@@ -2098,71 +1992,58 @@ where
             args,
         } => {
             if !func.is_tail {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: "`tail_call_indirect` is only permitted inside a `tail fn`".into(),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    "`tail_call_indirect` is only permitted inside a `tail fn`",
+                ));
             }
             let pty = check_use(*callee_ptr, bi, term_pos)?;
             if pty != Type::Ptr {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!("`tail_call_indirect` callee must be `ptr`, got `{pty}`"),
-                });
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!("`tail_call_indirect` callee must be `ptr`, got `{pty}`"),
+                ));
             }
             for &expected in param_tys {
                 if !is_valid_non_stream_type(module, expected) {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`tail_call_indirect` invalid param type `{expected}`"),
-                    });
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!("`tail_call_indirect` invalid param type `{expected}`"),
+                    ));
                 }
             }
             for &expected in ret_tys {
                 if !is_valid_non_stream_type(module, expected) {
-                    return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!("`tail_call_indirect` invalid return type `{expected}`"),
-                    });
+                    return Err(type_mismatch(
+                        func,
+                        bname,
+                        format!("`tail_call_indirect` invalid return type `{expected}`"),
+                    ));
                 }
             }
             if *ret_tys != func.rets {
-                return Err(VerifyError::TypeMismatch {
-                        func: func.name.clone(),
-                        block: bname.clone(),
-                        detail: format!(
-                            "`tail_call_indirect` returns `{ret_tys:?}`, enclosing function returns `{:?}`",
-                            func.rets
-                        ),
-                    });
-            }
-            if args.len() != param_tys.len() {
-                return Err(VerifyError::TypeMismatch {
-                    func: func.name.clone(),
-                    block: bname.clone(),
-                    detail: format!(
-                        "`tail_call_indirect` expected {} args, got {}",
-                        param_tys.len(),
-                        args.len()
+                return Err(type_mismatch(
+                    func,
+                    bname,
+                    format!(
+                        "`tail_call_indirect` returns `{ret_tys:?}`, enclosing function returns `{:?}`",
+                        func.rets
                     ),
-                });
+                ));
             }
-            for (idx, (&arg, &expected)) in args.iter().zip(param_tys.iter()).enumerate() {
-                let actual = check_use(arg, bi, term_pos)?;
-                if actual != expected {
-                    return Err(VerifyError::TypeMismatch {
-                            func: func.name.clone(),
-                            block: bname.clone(),
-                            detail: format!(
-                                "`tail_call_indirect` arg #{idx}: expected `{expected}`, got `{actual}`"
-                            ),
-                        });
-                }
-            }
+            verify_fixed_call_args(
+                func,
+                bname,
+                "`tail_call_indirect`",
+                args,
+                param_tys,
+                bi,
+                term_pos,
+                check_use,
+            )?;
         }
         Term::Trap { .. } | Term::Unreachable => {}
         Term::Unterminated => {

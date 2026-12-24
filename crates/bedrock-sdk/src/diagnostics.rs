@@ -412,6 +412,14 @@ fn token_byte_len(s: &str) -> usize {
     }
 }
 
+/// Formats a JSON error envelope `{"ok":false,"diagnostics":[...]}` for CLI/CAPI consumers.
+pub fn diagnostics_error_envelope_json(diags: &[Diagnostic], sources: &SourceMap) -> String {
+    format!(
+        "{{\"ok\":false,\"diagnostics\":{}}}",
+        diagnostics_to_json(diags, sources)
+    )
+}
+
 /// Escapes a Rust string as a valid JSON string literal.
 pub fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

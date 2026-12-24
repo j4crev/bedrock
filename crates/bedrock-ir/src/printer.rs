@@ -130,18 +130,7 @@ pub fn format_module(module: &Module) -> String {
     }
 
     if let Some(handler) = module.trap_handler {
-        let hname = match handler {
-            Callee::Func(id) => module
-                .functions
-                .get(id.0 as usize)
-                .map(|f| f.name.as_str())
-                .unwrap_or("?"),
-            Callee::Extern(id) => module
-                .externs
-                .get(id.0 as usize)
-                .map(|e| e.name.as_str())
-                .unwrap_or("?"),
-        };
+        let hname = callee_name(module, handler);
         writeln!(out, "trap_handler @{hname}").unwrap();
         if !module.functions.is_empty() {
             out.push('\n');
@@ -491,6 +480,62 @@ fn callee_name(module: &Module, callee: Callee) -> &str {
     }
 }
 
+fn format_float_lit(ty: Type, bits: u64) -> String {
+    fn fmt_special(is_nan: bool, is_inf: bool, is_neg: bool) -> Option<&'static str> {
+        if is_nan {
+            Some(if is_neg { "-nan" } else { "nan" })
+        } else if is_inf {
+            Some(if is_neg { "-inf" } else { "inf" })
+        } else {
+            None
+        }
+    }
+    match ty {
+        Type::F32 => {
+            let v = f32::from_bits(bits as u32);
+            fmt_special(v.is_nan(), v.is_infinite(), v.is_sign_negative())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{v:?}"))
+        }
+        Type::F64 => {
+            let v = f64::from_bits(bits);
+            fmt_special(v.is_nan(), v.is_infinite(), v.is_sign_negative())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{v:?}"))
+        }
+        _ => "0.0".to_string(),
+    }
+}
+
+fn soa_field_names(module: &Module, schema: crate::ir::SoaId, field: u32) -> (&str, &str) {
+    module
+        .soas
+        .get(schema.0 as usize)
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.fields
+                    .get(field as usize)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("?"),
+            )
+        })
+        .unwrap_or(("?", "?"))
+}
+
+fn format_opt_env(names: &[String], env: &[ValueId], out: &mut String) {
+    if !env.is_empty() {
+        out.push('(');
+        for (i, &e) in env.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(val_name(names, e));
+        }
+        out.push(')');
+    }
+}
+
 fn format_target(func: &Function, names: &[String], target: &BranchTarget, out: &mut String) {
     let bname = func
         .blocks
@@ -659,45 +704,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     }
                 }
                 Inst::FConst { dst, ty, bits } => {
-                    let val_str = match ty {
-                        Type::F32 => {
-                            let v = f32::from_bits(*bits as u32);
-                            if v.is_nan() {
-                                if v.is_sign_negative() {
-                                    "-nan".to_string()
-                                } else {
-                                    "nan".to_string()
-                                }
-                            } else if v.is_infinite() {
-                                if v.is_sign_negative() {
-                                    "-inf".to_string()
-                                } else {
-                                    "inf".to_string()
-                                }
-                            } else {
-                                format!("{v:?}")
-                            }
-                        }
-                        Type::F64 => {
-                            let v = f64::from_bits(*bits);
-                            if v.is_nan() {
-                                if v.is_sign_negative() {
-                                    "-nan".to_string()
-                                } else {
-                                    "nan".to_string()
-                                }
-                            } else if v.is_infinite() {
-                                if v.is_sign_negative() {
-                                    "-inf".to_string()
-                                } else {
-                                    "inf".to_string()
-                                }
-                            } else {
-                                format!("{v:?}")
-                            }
-                        }
-                        _ => "0.0".to_string(),
-                    };
+                    let val_str = format_float_lit(*ty, *bits);
                     writeln!(out, "{} = fconst {ty} {val_str}", val_name(&names, *dst)).unwrap();
                 }
                 Inst::IntBin {
@@ -885,40 +892,31 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
-                Inst::Zext { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = zext {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Sext { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = sext {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Trunc { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = trunc {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::IntToFloat {
-                    dst,
-                    ty,
-                    val,
-                    signed,
-                } => {
-                    let op = if *signed { "sitofp" } else { "uitofp" };
+                Inst::Zext { dst, ty, val }
+                | Inst::Sext { dst, ty, val }
+                | Inst::Trunc { dst, ty, val }
+                | Inst::IntToFloat { dst, ty, val, .. }
+                | Inst::FloatToInt { dst, ty, val, .. }
+                | Inst::FpExt { dst, ty, val }
+                | Inst::FpTrunc { dst, ty, val }
+                | Inst::Bitcast { dst, ty, val }
+                | Inst::PtrToInt { dst, ty, val }
+                | Inst::VSplat { dst, ty, val } => {
+                    let op = match inst {
+                        Inst::Zext { .. } => "zext",
+                        Inst::Sext { .. } => "sext",
+                        Inst::Trunc { .. } => "trunc",
+                        Inst::IntToFloat { signed: true, .. } => "sitofp",
+                        Inst::IntToFloat { signed: false, .. } => "uitofp",
+                        Inst::FloatToInt { signed: true, .. } => "fptosi",
+                        Inst::FloatToInt { signed: false, .. } => "fptoui",
+                        Inst::FpExt { .. } => "fpext",
+                        Inst::FpTrunc { .. } => "fptrunc",
+                        Inst::Bitcast { .. } => "bitcast",
+                        Inst::PtrToInt { .. } => "ptr_to_int",
+                        Inst::VSplat { .. } => "vsplat",
+                        _ => unreachable!(),
+                    };
                     writeln!(
                         out,
                         "{} = {op} {ty} {}",
@@ -927,88 +925,24 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     )
                     .unwrap();
                 }
-                Inst::FloatToInt {
-                    dst,
-                    ty,
-                    val,
-                    signed,
-                } => {
-                    let op = if *signed { "fptosi" } else { "fptoui" };
+                Inst::IntToPtr { dst, val }
+                | Inst::Bswap { dst, val }
+                | Inst::VBitmask { dst, val }
+                | Inst::Popcnt { dst, val }
+                | Inst::Ctz { dst, val }
+                | Inst::Clz { dst, val } => {
+                    let op = match inst {
+                        Inst::IntToPtr { .. } => "int_to_ptr",
+                        Inst::Bswap { .. } => "bswap",
+                        Inst::VBitmask { .. } => "vbitmask",
+                        Inst::Popcnt { .. } => "popcnt",
+                        Inst::Ctz { .. } => "ctz",
+                        Inst::Clz { .. } => "clz",
+                        _ => unreachable!(),
+                    };
                     writeln!(
                         out,
-                        "{} = {op} {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::FpExt { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = fpext {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::FpTrunc { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = fptrunc {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Bitcast { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = bitcast {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::PtrToInt { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = ptr_to_int {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::IntToPtr { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = int_to_ptr {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Bswap { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = bswap {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::VSplat { dst, ty, val } => {
-                    writeln!(
-                        out,
-                        "{} = vsplat {ty} {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::VBitmask { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = vbitmask {}",
+                        "{} = {op} {}",
                         val_name(&names, *dst),
                         val_name(&names, *val)
                     )
@@ -1068,33 +1002,6 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *mask),
                         val_name(&names, *then_val),
                         val_name(&names, *else_val)
-                    )
-                    .unwrap();
-                }
-                Inst::Popcnt { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = popcnt {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Ctz { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = ctz {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
-                    )
-                    .unwrap();
-                }
-                Inst::Clz { dst, val } => {
-                    writeln!(
-                        out,
-                        "{} = clz {}",
-                        val_name(&names, *dst),
-                        val_name(&names, *val)
                     )
                     .unwrap();
                 }
@@ -1374,19 +1281,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     table,
                     index,
                 } => {
-                    let (sname, fname) = module
-                        .soas
-                        .get(schema.0 as usize)
-                        .map(|s| {
-                            (
-                                s.name.as_str(),
-                                s.fields
-                                    .get(*field as usize)
-                                    .map(|f| f.name.as_str())
-                                    .unwrap_or("?"),
-                            )
-                        })
-                        .unwrap_or(("?", "?"));
+                    let (sname, fname) = soa_field_names(module, *schema, *field);
                     writeln!(
                         out,
                         "{} = soa_load @{sname}.{fname} {}, {}",
@@ -1403,19 +1298,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     index,
                     val,
                 } => {
-                    let (sname, fname) = module
-                        .soas
-                        .get(schema.0 as usize)
-                        .map(|s| {
-                            (
-                                s.name.as_str(),
-                                s.fields
-                                    .get(*field as usize)
-                                    .map(|f| f.name.as_str())
-                                    .unwrap_or("?"),
-                            )
-                        })
-                        .unwrap_or(("?", "?"));
+                    let (sname, fname) = soa_field_names(module, *schema, *field);
                     writeln!(
                         out,
                         "soa_store @{sname}.{fname} {}, {}, {}",
@@ -1465,19 +1348,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     table,
                     len,
                 } => {
-                    let (sname, fname) = module
-                        .soas
-                        .get(schema.0 as usize)
-                        .map(|s| {
-                            (
-                                s.name.as_str(),
-                                s.fields
-                                    .get(*field as usize)
-                                    .map(|f| f.name.as_str())
-                                    .unwrap_or("?"),
-                            )
-                        })
-                        .unwrap_or(("?", "?"));
+                    let (sname, fname) = soa_field_names(module, *schema, *field);
                     writeln!(
                         out,
                         "{} = stream_soa @{sname}.{fname} {}, {}",
@@ -1503,11 +1374,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     func: map_fn,
                     env,
                 } => {
-                    let fname = module
-                        .functions
-                        .get(map_fn.0 as usize)
-                        .map(|f| f.name.as_str())
-                        .unwrap_or("?");
+                    let fname = callee_name(module, Callee::Func(*map_fn));
                     write!(
                         out,
                         "{} = stream_map {}, @{fname}",
@@ -1515,16 +1382,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *stream)
                     )
                     .unwrap();
-                    if !env.is_empty() {
-                        out.push('(');
-                        for (i, &e) in env.iter().enumerate() {
-                            if i > 0 {
-                                out.push_str(", ");
-                            }
-                            out.push_str(val_name(&names, e));
-                        }
-                        out.push(')');
-                    }
+                    format_opt_env(&names, env, out);
                     out.push('\n');
                 }
                 Inst::StreamFilter {
@@ -1533,11 +1391,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     pred,
                     env,
                 } => {
-                    let fname = module
-                        .functions
-                        .get(pred.0 as usize)
-                        .map(|f| f.name.as_str())
-                        .unwrap_or("?");
+                    let fname = callee_name(module, Callee::Func(*pred));
                     write!(
                         out,
                         "{} = stream_filter {}, @{fname}",
@@ -1545,16 +1399,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *stream)
                     )
                     .unwrap();
-                    if !env.is_empty() {
-                        out.push('(');
-                        for (i, &e) in env.iter().enumerate() {
-                            if i > 0 {
-                                out.push_str(", ");
-                            }
-                            out.push_str(val_name(&names, e));
-                        }
-                        out.push(')');
-                    }
+                    format_opt_env(&names, env, out);
                     out.push('\n');
                 }
                 Inst::StreamReduce {
@@ -1564,11 +1409,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                     func: step_fn,
                     env,
                 } => {
-                    let fname = module
-                        .functions
-                        .get(step_fn.0 as usize)
-                        .map(|f| f.name.as_str())
-                        .unwrap_or("?");
+                    let fname = callee_name(module, Callee::Func(*step_fn));
                     write!(
                         out,
                         "{} = stream_reduce {}, {}, @{fname}",
@@ -1577,16 +1418,7 @@ fn format_function(module: &Module, func: &Function, out: &mut String) {
                         val_name(&names, *init)
                     )
                     .unwrap();
-                    if !env.is_empty() {
-                        out.push('(');
-                        for (i, &e) in env.iter().enumerate() {
-                            if i > 0 {
-                                out.push_str(", ");
-                            }
-                            out.push_str(val_name(&names, e));
-                        }
-                        out.push(')');
-                    }
+                    format_opt_env(&names, env, out);
                     out.push('\n');
                 }
                 Inst::StreamCountEq {

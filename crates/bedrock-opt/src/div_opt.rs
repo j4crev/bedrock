@@ -404,26 +404,7 @@ fn find_next_loop_plan(func: &Function, skip_headers: &HashSet<usize>) -> Option
 }
 
 fn is_forbidden_in_cloned_loop(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::StackAlloc { .. }
-            | Inst::RegionEnter { .. }
-            | Inst::RegionExit { .. }
-            | Inst::RegionAlloc { .. }
-            | Inst::InlineAsm { .. }
-            | Inst::SoaAlloc { .. }
-            | Inst::SoaFree { .. }
-            | Inst::SoaLoad { .. }
-            | Inst::SoaStore { .. }
-            | Inst::StreamSlice { .. }
-            | Inst::StreamSoa { .. }
-            | Inst::StreamRange { .. }
-            | Inst::StreamMap { .. }
-            | Inst::StreamFilter { .. }
-            | Inst::StreamReduce { .. }
-            | Inst::StreamCountEq { .. }
-            | Inst::StreamFindEq { .. }
-    )
+    inst.is_high_ir() || matches!(inst, Inst::StackAlloc { .. } | Inst::InlineAsm { .. })
 }
 
 fn strictly_dominates_header(
@@ -661,6 +642,34 @@ fn is_nonneg_u31(
     saw_step
 }
 
+fn header_loop_icmp(
+    func: &Function,
+    header: usize,
+    in_loop: &[bool],
+    def_inst: &[Option<(usize, usize)>],
+) -> Option<(IcmpOp, ValueId, ValueId)> {
+    let Term::BrIf {
+        cond,
+        then_target,
+        else_target,
+    } = &func.blocks[header].term
+    else {
+        return None;
+    };
+    let t_in =
+        (then_target.block.0 as usize) < in_loop.len() && in_loop[then_target.block.0 as usize];
+    let e_in =
+        (else_target.block.0 as usize) < in_loop.len() && in_loop[else_target.block.0 as usize];
+    if !t_in || e_in {
+        return None;
+    }
+    let (bi, ii) = def_inst.get(cond.0 as usize).copied().flatten()?;
+    match func.blocks[bi].insts[ii] {
+        Inst::Icmp { op, lhs, rhs, .. } => Some((op, lhs, rhs)),
+        _ => None,
+    }
+}
+
 fn header_has_slt_guard(
     func: &Function,
     header: usize,
@@ -668,31 +677,9 @@ fn header_has_slt_guard(
     in_loop: &[bool],
     def_inst: &[Option<(usize, usize)>],
 ) -> bool {
-    let Term::BrIf {
-        cond,
-        then_target,
-        else_target,
-    } = &func.blocks[header].term
-    else {
-        return false;
-    };
-    let t_in =
-        (then_target.block.0 as usize) < in_loop.len() && in_loop[then_target.block.0 as usize];
-    let e_in =
-        (else_target.block.0 as usize) < in_loop.len() && in_loop[else_target.block.0 as usize];
-    if !t_in || e_in {
-        return false;
-    }
-    let Some((bi, ii)) = def_inst.get(cond.0 as usize).copied().flatten() else {
-        return false;
-    };
     matches!(
-        func.blocks[bi].insts[ii],
-        Inst::Icmp {
-            op: IcmpOp::Slt,
-            lhs,
-            ..
-        } if lhs == iv
+        header_loop_icmp(func, header, in_loop, def_inst),
+        Some((IcmpOp::Slt, lhs, _)) if lhs == iv
     )
 }
 
@@ -707,31 +694,7 @@ fn header_has_ult_u31_guard(
     def_inst: &[Option<(usize, usize)>],
     iconsts: &[Option<i128>],
 ) -> bool {
-    let Term::BrIf {
-        cond,
-        then_target,
-        else_target,
-    } = &func.blocks[header].term
-    else {
-        return false;
-    };
-    let t_in =
-        (then_target.block.0 as usize) < in_loop.len() && in_loop[then_target.block.0 as usize];
-    let e_in =
-        (else_target.block.0 as usize) < in_loop.len() && in_loop[else_target.block.0 as usize];
-    if !t_in || e_in {
-        return false;
-    }
-    let Some((bi, ii)) = def_inst.get(cond.0 as usize).copied().flatten() else {
-        return false;
-    };
-    let Inst::Icmp {
-        op: IcmpOp::Ult,
-        lhs,
-        rhs,
-        ..
-    } = func.blocks[bi].insts[ii]
-    else {
+    let Some((IcmpOp::Ult, lhs, rhs)) = header_loop_icmp(func, header, in_loop, def_inst) else {
         return false;
     };
     if lhs != iv {
@@ -763,25 +726,7 @@ fn analyze_header_trip_count(
     iconsts: &[Option<i128>],
     cfg: &CfgInfo,
 ) -> Option<TripInfo> {
-    let Term::BrIf {
-        cond,
-        then_target,
-        else_target,
-    } = &func.blocks[header].term
-    else {
-        return None;
-    };
-    let t_in =
-        (then_target.block.0 as usize) < in_loop.len() && in_loop[then_target.block.0 as usize];
-    let e_in =
-        (else_target.block.0 as usize) < in_loop.len() && in_loop[else_target.block.0 as usize];
-    if !t_in || e_in {
-        return None;
-    }
-    let (bi, ii) = def_inst.get(cond.0 as usize).copied().flatten()?;
-    let Inst::Icmp { op, lhs, rhs, .. } = func.blocks[bi].insts[ii] else {
-        return None;
-    };
+    let (op, lhs, rhs) = header_loop_icmp(func, header, in_loop, def_inst)?;
     if !matches!(op, IcmpOp::Slt | IcmpOp::Ult) {
         return None;
     }
@@ -834,71 +779,11 @@ fn analyze_header_trip_count(
 }
 
 fn visit_targets_to(term: &Term, target_blk: BlockId, mut f: impl FnMut(&BranchTarget)) {
-    match term {
-        Term::Br(t) => {
-            if t.block == target_blk {
-                f(t);
-            }
+    term.visit_targets(|t| {
+        if t.block == target_blk {
+            f(t);
         }
-        Term::BrIf {
-            then_target,
-            else_target,
-            ..
-        } => {
-            if then_target.block == target_blk {
-                f(then_target);
-            }
-            if else_target.block == target_blk {
-                f(else_target);
-            }
-        }
-        Term::Switch { default, cases, .. } => {
-            if default.block == target_blk {
-                f(default);
-            }
-            for (_, t) in cases {
-                if t.block == target_blk {
-                    f(t);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn visit_targets_mut(term: &mut Term, mut f: impl FnMut(&mut BranchTarget)) {
-    match term {
-        Term::Br(t) => f(t),
-        Term::BrIf {
-            then_target,
-            else_target,
-            ..
-        } => {
-            f(then_target);
-            f(else_target);
-        }
-        Term::Switch { default, cases, .. } => {
-            f(default);
-            for (_, t) in cases {
-                f(t);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn fresh_block_name(existing: &mut HashSet<String>, base: &str) -> String {
-    if existing.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut i = 1u32;
-    loop {
-        let candidate = format!("{base}_{i}");
-        if existing.insert(candidate.clone()) {
-            return candidate;
-        }
-        i += 1;
-    }
+    });
 }
 
 fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
@@ -910,8 +795,9 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
     let mut existing_names: HashSet<String> = func.blocks.iter().map(|b| b.name.clone()).collect();
 
     // 1. Allocate `guard_blk` (receives outside entry edges) and `prep_blk` (computes reciprocals).
-    let guard_name = fresh_block_name(&mut existing_names, &format!("{header_name}_div_guard"));
-    let prep_name = fresh_block_name(&mut existing_names, &format!("{header_name}_div_prep"));
+    let guard_name =
+        crate::fresh_block_name(&mut existing_names, format!("{header_name}_div_guard"));
+    let prep_name = crate::fresh_block_name(&mut existing_names, format!("{header_name}_div_prep"));
 
     let header_param_tys: Vec<Type> = func.blocks[plan.header]
         .params
@@ -938,7 +824,8 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
 
     for &orig_bi in &plan.loop_blocks {
         let orig_name = func.blocks[orig_bi].name.clone();
-        let fast_name = fresh_block_name(&mut existing_names, &format!("{orig_name}_div_fast"));
+        let fast_name =
+            crate::fresh_block_name(&mut existing_names, format!("{orig_name}_div_fast"));
         let fast_bi = func.blocks.len();
         let fast_id = BlockId(fast_bi as u32);
         block_map.insert(orig_bi, fast_id);
@@ -1326,7 +1213,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
 
         let mut fast_term = orig_term;
         fast_term.visit_uses_mut(|v| *v = remap_val(*v, &val_map));
-        visit_targets_mut(&mut fast_term, |t| {
+        fast_term.visit_targets_mut(|t| {
             let ti = t.block.0 as usize;
             if let Some(&mapped_blk) = block_map.get(&ti) {
                 t.block = mapped_blk;
@@ -1337,8 +1224,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
             }
         });
 
-        func.blocks[fast_bi].insts = fast_insts;
-        func.blocks[fast_bi].inst_locs = fast_locs;
+        func.blocks[fast_bi].set_insts_with_locs(fast_insts, fast_locs);
         func.blocks[fast_bi].term = fast_term;
         func.blocks[fast_bi].term_loc = orig_term_loc;
         func.blocks[fast_bi].loop_hint = orig_loop_hint;
@@ -1350,7 +1236,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
         if plan.in_loop[bi] {
             continue;
         }
-        visit_targets_mut(&mut func.blocks[bi].term, |t| {
+        func.blocks[bi].term.visit_targets_mut(|t| {
             if t.block == header_id {
                 t.block = guard_blk_id;
             }
@@ -1370,7 +1256,7 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
 
         // Append original live-out values on every original loop exit edge.
         for &bi in &plan.loop_blocks {
-            visit_targets_mut(&mut func.blocks[bi].term, |t| {
+            func.blocks[bi].term.visit_targets_mut(|t| {
                 if t.block == exit_id {
                     for &lv in &plan.live_outs {
                         t.args.push(lv);
@@ -1379,23 +1265,22 @@ fn apply_loop_plan(func: &mut Function, plan: &LoopPlan) -> Vec<usize> {
             });
         }
 
-        // Rewrite outside uses of live-out values to the merged exit block params.
+        // Rewrite outside uses of live-out values (and matching debug_vars) to the merged exit block params.
+        let subst_live_out = |v: ValueId| {
+            live_out_subst
+                .get(v.0 as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(v)
+        };
         for bi in 0..orig_num_blocks {
             if plan.in_loop[bi] {
                 continue;
             }
-            for inst in &mut func.blocks[bi].insts {
-                inst.visit_uses_mut(|v| {
-                    if let Some(m) = live_out_subst.get(v.0 as usize).copied().flatten() {
-                        *v = m;
-                    }
-                });
-            }
-            func.blocks[bi].term.visit_uses_mut(|v| {
-                if let Some(m) = live_out_subst.get(v.0 as usize).copied().flatten() {
-                    *v = m;
-                }
-            });
+            crate::remap_block_uses(&mut func.blocks[bi], subst_live_out);
+        }
+        for dv in &mut func.debug_vars {
+            dv.value = subst_live_out(dv.value);
         }
     }
 

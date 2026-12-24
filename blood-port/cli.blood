@@ -31,6 +31,11 @@ priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn emit_cli_ir_error(path: str, err: IrError, json_mode: bool) needs { std.sys.Stdio } {
+    if json_mode { write_stdout_line("${single_error_json(path, err)}\n") }
+    else { std.sys.Stdio.eprintln("error [${err.code}]: ${err.message}") }
+}
+
 priv fn parse_opt_level(val: str) -> Option<OptLevel> {
     if val == "0" || val == "none" { return .Some(.None) }
     if val == "1" { return .Some(.O1) }
@@ -63,13 +68,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                 return 1u8
             }
         }
-        let cmd = std.sys.command(clang)
-        cmd.args.push("--version")
-        let out = try { std.sys.Process.run(cmd)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to run clang"); return 1u8 }
-            std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("error: clang --version failed"); return 1u8 }
+        let .Some((first_line, _)) = probe_clang_version_line(clang) else {
+            std.sys.Stdio.eprintln("error: failed to run clang --version")
+            return 1u8
         }
-        let first_line = out.stdout.lines().get_cloned(0) ?? out.stdout
         if json_mode {
             let doc_json = std.json.encode<DoctorOkJson>(DoctorOkJson { ok: true, clang: clang.clone(), version: first_line.clone() })
             write_stdout_line("$doc_json\n")
@@ -150,34 +152,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
 
     if sub == "check" {
-        let mods: Vec<Module> = []
+        let inputs: Vec<(str, str)> = []
         for fpath in files {
             let src = try { read_input(fpath)? } catch {
                 DriverError { message, .. } => { std.sys.Stdio.eprintln("error: $message"); return 1u8 }
             }
-            let m = try { parse_module(src)? } catch {
-                IrError { code, message, span } => {
-                    if json_mode { write_stdout_line("${single_error_json(fpath, IrError { code, message, span })}\n") }
-                    else { std.sys.Stdio.eprintln("parse error [$code]: $message") }
-                    return 1u8
-                }
-            }
-            let errs = verify_module_all(m)
-            if !errs.is_empty() {
-                if json_mode { write_stdout_line("${errors_to_json(fpath, errs)}\n") }
-                else { for e in errs { std.sys.Stdio.eprintln("verify error [${e.code}]: ${e.message}") } }
-                return 1u8
-            }
-            mods.push(move m)
+            inputs.push((fpath.clone(), src))
         }
-        if mods.len() > 1 {
-            let lerrs = verify_modules_link(mods)
-            if !lerrs.is_empty() {
+        try { let _ = check_modules_sources(inputs)? } catch {
+            CheckFailure { file, errs, is_parse } => {
                 if json_mode {
-                    let lj = errors_to_json("<link>", lerrs)
-                    write_stdout_line("$lj\n")
+                    write_stdout_line("${errors_to_json(file, errs)}\n")
+                } else {
+                    let kind = if is_parse { "parse error" } else if file == "<link>" { "link error" } else { "verify error" }
+                    for e in errs { std.sys.Stdio.eprintln("$kind [${e.code}]: ${e.message}") }
                 }
-                else { for e in lerrs { std.sys.Stdio.eprintln("link error [${e.code}]: ${e.message}") } }
                 return 1u8
             }
         }
@@ -192,11 +181,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 
     if sub == "emit-ir" {
         let text = try { pipeline_emit_ir(first_src, opts.optimize)? } catch {
-            IrError { code, message, span } => {
-                if json_mode { write_stdout_line("${single_error_json(first_path, IrError { code, message, span })}\n") }
-                else { std.sys.Stdio.eprintln("error [$code]: $message") }
-                return 1u8
-            }
+            IrError { code, message, span } => { emit_cli_ir_error(first_path, IrError { code, message, span }, json_mode); return 1u8 }
         }
         write_stdout_line(text)
         return 0u8
@@ -205,11 +190,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     if sub == "emit-llvm" {
         opts.module_name = first_path.clone()
         let text = try { pipeline_emit_llvm_with_options(first_src, opts)? } catch {
-            IrError { code, message, span } => {
-                if json_mode { write_stdout_line("${single_error_json(first_path, IrError { code, message, span })}\n") }
-                else { std.sys.Stdio.eprintln("error [$code]: $message") }
-                return 1u8
-            }
+            IrError { code, message, span } => { emit_cli_ir_error(first_path, IrError { code, message, span }, json_mode); return 1u8 }
         }
         write_stdout_line(text)
         return 0u8

@@ -1,5 +1,75 @@
 use crate::ir::Function;
 
+/// Computes reachability and reverse postorder (RPO) from entry block `0` without computing
+/// predecessors or dominators.
+pub fn compute_rpo(func: &Function) -> (Vec<bool>, Vec<usize>) {
+    let n = func.blocks.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Iterative DFS to compute postorder without risking stack overflow on deep CFGs.
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    let mut succs: Vec<usize> = Vec::with_capacity(4);
+
+    while let Some((b, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(b);
+            continue;
+        }
+        if b >= n || visited[b] {
+            continue;
+        }
+        visited[b] = true;
+        stack.push((b, true));
+
+        succs.clear();
+        func.blocks[b].term.visit_successors(|s| {
+            let si = s.0 as usize;
+            if si < n && !visited[si] {
+                succs.push(si);
+            }
+        });
+        for &s in succs.iter().rev() {
+            stack.push((s, false));
+        }
+    }
+
+    postorder.reverse();
+    (visited, postorder)
+}
+
+/// Returns `true` iff block `dst` is reachable from block `src` via CFG edges.
+pub fn block_reaches(func: &Function, src: usize, dst: usize) -> bool {
+    let n = func.blocks.len();
+    if src >= n || dst >= n {
+        return false;
+    }
+    if src == dst {
+        return true;
+    }
+    let mut visited = vec![false; n];
+    let mut stack = vec![src];
+    visited[src] = true;
+    while let Some(bi) = stack.pop() {
+        let mut found = false;
+        func.blocks[bi].term.visit_successors(|succ| {
+            let s = succ.0 as usize;
+            if s == dst {
+                found = true;
+            } else if s < n && !visited[s] {
+                visited[s] = true;
+                stack.push(s);
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 /// Precomputed CFG reachability, RPO traversal, predecessors, and immediate dominators.
 #[derive(Clone, Debug)]
 pub struct CfgInfo {
@@ -35,37 +105,7 @@ impl CfgInfo {
             };
         }
 
-        // Iterative DFS to compute postorder without risking stack overflow on deep CFGs.
-        let mut visited = vec![false; n];
-        let mut postorder = Vec::with_capacity(n);
-        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
-        let mut succs: Vec<usize> = Vec::with_capacity(4);
-
-        while let Some((b, expanded)) = stack.pop() {
-            if expanded {
-                postorder.push(b);
-                continue;
-            }
-            if b >= n || visited[b] {
-                continue;
-            }
-            visited[b] = true;
-            stack.push((b, true));
-
-            succs.clear();
-            func.blocks[b].term.visit_successors(|s| {
-                let si = s.0 as usize;
-                if si < n && !visited[si] {
-                    succs.push(si);
-                }
-            });
-            for &s in succs.iter().rev() {
-                stack.push((s, false));
-            }
-        }
-
-        postorder.reverse();
-        let rpo = postorder;
+        let (visited, rpo) = compute_rpo(func);
         let mut rpo_index = vec![None; n];
         for (idx, &b) in rpo.iter().enumerate() {
             rpo_index[b] = Some(idx);

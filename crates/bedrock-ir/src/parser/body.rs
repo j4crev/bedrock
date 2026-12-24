@@ -194,35 +194,29 @@ impl Parser {
         block_name: &str,
         insts: &mut Vec<(RawInst, Option<SourceLoc>, TextLoc)>,
     ) -> Result<Option<ParsedTerm>, ParseError> {
-        if matches!(self.peek().kind, TokKind::Local(_)) {
+        let first_dst = if matches!(self.peek().kind, TokKind::Local(_)) {
             let tok = self.bump();
-            let TokKind::Local(first_dst) = tok.kind else {
+            let TokKind::Local(name) = tok.kind else {
                 unreachable!()
             };
+            Some((name, tok.line, tok.col))
+        } else if matches!(&self.peek().kind, TokKind::Ident(kw) if kw == "_")
+            && matches!(self.peek_at(1).kind, TokKind::Eq | TokKind::Comma)
+        {
+            let tok = self.bump();
+            Some((DISCARD_DST.to_string(), tok.line, tok.col))
+        } else {
+            None
+        };
+        if let Some((first_dst, line, col)) = first_dst {
             let mut dsts = vec![first_dst];
             while self.peek().kind == TokKind::Comma {
                 self.bump();
                 dsts.push(self.expect_dst_local()?.0);
             }
             self.expect(&TokKind::Eq)?;
-            let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
-            let span = self.span_from(tok.line, tok.col);
-            let loc = self.parse_opt_loc()?;
-            insts.push((raw_inst, loc, span));
-            return Ok(None);
-        }
-        if matches!(&self.peek().kind, TokKind::Ident(kw) if kw == "_")
-            && matches!(self.peek_at(1).kind, TokKind::Eq | TokKind::Comma)
-        {
-            let tok = self.bump();
-            let mut dsts = vec![DISCARD_DST.to_string()];
-            while self.peek().kind == TokKind::Comma {
-                self.bump();
-                dsts.push(self.expect_dst_local()?.0);
-            }
-            self.expect(&TokKind::Eq)?;
-            let raw_inst = self.parse_value_inst(dsts, tok.line, tok.col)?;
-            let span = self.span_from(tok.line, tok.col);
+            let raw_inst = self.parse_value_inst(dsts, line, col)?;
+            let span = self.span_from(line, col);
             let loc = self.parse_opt_loc()?;
             insts.push((raw_inst, loc, span));
             return Ok(None);

@@ -85,11 +85,11 @@ pub fn LayoutEngine.new(abi: CAbi) -> LayoutEngine { LayoutEngine { abi } }
 pub fn LayoutEngine.host() -> LayoutEngine { LayoutEngine { abi: CAbi.host() } }
 
 priv fn checked_align_up_u32(offset: u32, align: u32) -> u32 fails { IrError } {
-    let off = offset.to_u64()
-    let al = align.to_u64()
-    if al == 0 || (al & (al - 1u64)) != 0 {
+    if !is_power_of_two(align) {
         fail IrError { code: "E_LAYOUT", message: "alignment $align is not a power of two", span: .None }
     }
+    let off = offset.to_u64()
+    let al = align.to_u64()
     let aligned = (off + (al - 1u64)) & ~(al - 1u64)
     if aligned > 0xffff_ffffu64 {
         fail IrError { code: "E_LAYOUT", message: "aggregate layout size overflows u32", span: .None }

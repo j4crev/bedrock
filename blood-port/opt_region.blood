@@ -86,7 +86,7 @@ priv fn promote_small_regions_in_func(mut f: Function) {
         let ok = for a in allocs {
             let (alloc_bi, csz, align) = a
             let .Some(sz) = csz else { break false }
-            if align == 0u32 || (align & (align - 1u32)) != 0u32 || align > 64u32 { break false }
+            if !is_power_of_two(align) || align > 64u32 { break false }
             if region_block_in_cycle_avoiding(f, alloc_bi, enter_bi) { break false }
             let eff = if sz == 0u64 { 1u64 } else { sz }
             total += eff
@@ -128,41 +128,34 @@ priv fn promote_small_regions_in_func(mut f: Function) {
     }
 }
 
+priv fn module_has_regions(m: Module) -> bool {
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                if (inst is .RegionEnter) || (inst is .RegionAlloc) || (inst is .RegionExit) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Lowers verified `region_enter` / `region_alloc` / `region_exit` instructions into either
 /// direct `stack_alloc`s (for small constant-size default-allocator regions) or pure-IR
 /// O(1) bump-pointer arenas (1024-byte stack fast-path + chained overflow chunks backed by
 /// optional custom allocator/deallocator function pointers or libc `malloc`/`free`).
 pub fn lower_regions_module(mut m: Module) {
-    let has_regions = false
-    for f in m.functions {
-        for b in f.blocks {
-            for inst in b.insts {
-                if (inst is .RegionEnter) || (inst is .RegionAlloc) || (inst is .RegionExit) {
-                    has_regions = true
-                }
-            }
-        }
-    }
-    if !has_regions { return }
+    if !module_has_regions(m) { return }
 
     for func in mut m.functions {
         promote_small_regions_in_func(mut func)
     }
 
-    let still_has_regions = false
-    for f in m.functions {
-        for b in f.blocks {
-            for inst in b.insts {
-                if (inst is .RegionEnter) || (inst is .RegionAlloc) || (inst is .RegionExit) {
-                    still_has_regions = true
-                }
-            }
-        }
-    }
-    if !still_has_regions { return }
+    if !module_has_regions(m) { return }
 
-    let malloc_callee = ensure_libc_extern(mut m, "malloc", [.U64], [.Ptr])
-    let free_callee = ensure_libc_extern(mut m, "free", [.Ptr], [])
+    let malloc_callee: Callee = .Extern { id: m.ensure_extern("malloc", [.U64], [.Ptr]) }
+    let free_callee: Callee = .Extern { id: m.ensure_extern("free", [.Ptr], []) }
 
     // Arena header layout (24 bytes, align 8):
     //   [0]: chunk_head: ptr (linked list of heap overflow chunks; each chunk has `[0] = next_ptr`)
@@ -232,30 +225,15 @@ pub fn lower_regions_module(mut m: Module) {
             let .Some(idx) = hit else { bi += 1; continue }
 
             let op = m.functions[fi].blocks[bi].insts[idx].clone()
-            let prefix_i: Vec<Inst> = []
-            let prefix_l: Vec<Option<SourceLoc>> = []
-            let suffix_i: Vec<Inst> = []
-            let suffix_l: Vec<Option<SourceLoc>> = []
-            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
-                let iloc: Option<SourceLoc> = if ii < m.functions[fi].blocks[bi].inst_locs.len() { m.functions[fi].blocks[bi].inst_locs[ii].clone() } else { .None }
-                if ii < idx { prefix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); prefix_l.push(iloc) }
-                else if ii > idx { suffix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); suffix_l.push(iloc) }
-            }
-            let orig_term = m.functions[fi].blocks[bi].term.clone()
-            let orig_tloc = m.functions[fi].blocks[bi].term_loc.clone()
-
             match op {
                 .RegionAlloc { dst, reg, size, align } => {
                     let slow_bb = m.functions[fi].add_block("reg_slow_${seq}")
                     let fast_bb = m.functions[fi].add_block("reg_fast_${seq}")
-                    let join_bb = m.functions[fi].add_block("reg_join_${seq}")
+                    let split = split_block_at(mut m.functions[fi], bi, idx, "reg_join_${seq}", [dst])
+                    let join_bb = split.cont_bb
+                    let prefix_i = split.prefix_insts
+                    let prefix_l = split.prefix_locs
                     seq += 1
-
-                    m.functions[fi].blocks[join_bb.id.to_u64()].params = [dst]
-                    m.functions[fi].blocks[join_bb.id.to_u64()].insts = move suffix_i
-                    m.functions[fi].blocks[join_bb.id.to_u64()].inst_locs = move suffix_l
-                    m.functions[fi].blocks[join_bb.id.to_u64()].term = move orig_term
-                    m.functions[fi].blocks[join_bb.id.to_u64()].term_loc = move orig_tloc
 
                     let c8 = m.functions[fi].alloc_value(.U64)
                     prefix_i.push(.IConst { dst: c8, ty: .U64, value: Int128.from_u64(8u64) }); prefix_l.push(.None)
@@ -417,13 +395,11 @@ pub fn lower_regions_module(mut m: Module) {
                 .RegionExit { reg } => {
                     let loop_bb = m.functions[fi].add_block("reg_free_hdr_${seq}")
                     let step_bb = m.functions[fi].add_block("reg_free_step_${seq}")
-                    let cont_bb = m.functions[fi].add_block("reg_exit_done_${seq}")
+                    let split = split_block_at(mut m.functions[fi], bi, idx, "reg_exit_done_${seq}", [])
+                    let cont_bb = split.cont_bb
+                    let prefix_i = split.prefix_insts
+                    let prefix_l = split.prefix_locs
                     seq += 1
-
-                    m.functions[fi].blocks[cont_bb.id.to_u64()].insts = move suffix_i
-                    m.functions[fi].blocks[cont_bb.id.to_u64()].inst_locs = move suffix_l
-                    m.functions[fi].blocks[cont_bb.id.to_u64()].term = move orig_term
-                    m.functions[fi].blocks[cont_bb.id.to_u64()].term_loc = move orig_tloc
 
                     let head_p = m.functions[fi].alloc_value(.Ptr)
                     prefix_i.push(.Load { dst: head_p, ty: .Ptr, addr: reg, attrs: MemAttrs { align: 8 } }); prefix_l.push(.None)

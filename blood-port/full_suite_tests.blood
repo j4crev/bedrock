@@ -44,12 +44,7 @@ test "SsaBuilder constructs valid SSA block parameters across if/else diamond an
         verify_module(m)?
         let brir = format_module(m)
 
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-ssa")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "ssa_bin")
-        build_native(brir, bin, BuildOptions { module_name: "ssa_test", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
-        assert out.status is std.sys.Exit.Code { code: 42 }
+        assert_native_exit(brir, BuildOptions { module_name: "ssa_test", optimize: true }, 42)?
     }
 }
 
@@ -97,13 +92,8 @@ test "High-IR SoA + stream_soa + stream_map + stream_reduce compiles and runs na
             ret %rc
         }
         """
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-soa")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "soa_bin")
-        build_native(src, bin, BuildOptions { module_name: "soa_test", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
         // 2*(1 + 2 + 3 + 4) = 20
-        assert out.status is std.sys.Exit.Code { code: 20 }
+        assert_native_exit(src, BuildOptions { module_name: "soa_test", optimize: true }, 20)?
     }
 }
 
@@ -121,9 +111,7 @@ test "verifier rejects escaping region pointer and allows valid region fast+over
             ret %p
         }
         """
-        let bm = parse_module(bad)?
-        let berrs = verify_module_all(bm)
-        assert !berrs.is_empty() && berrs[0].code == "E_VERIFY_REGION_ESCAPE"
+        assert_verify_fails(bad, .Some("E_VERIFY_REGION_ESCAPE"))?
 
         let good = """
         export fn @main() -> i32 {
@@ -144,12 +132,7 @@ test "verifier rejects escaping region pointer and allows valid region fast+over
             ret %sum
         }
         """
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-reg")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "reg_bin")
-        build_native(good, bin, BuildOptions { module_name: "reg_test", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
-        assert out.status is std.sys.Exit.Code { code: 42 }
+        assert_native_exit(good, BuildOptions { module_name: "reg_test", optimize: true }, 42)?
     }
 }
 
@@ -288,9 +271,6 @@ test "SIMD + atomics + multi-ret + switch + tail_call + bitops + overflow + DWAR
             ret %out
         }
         """
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-feat")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "feat_bin")
         let opts = BuildOptions { module_name: "feat", optimize: true, debug_info: true }
         let ll = pipeline_emit_llvm_with_options(src, opts)?
         assert ll.contains("DICompileUnit")
@@ -302,9 +282,7 @@ test "SIMD + atomics + multi-ret + switch + tail_call + bitops + overflow + DWAR
         assert ll.contains("tce_loop")
         assert !ll.contains("trap_fail_")
 
-        build_native(src, bin, opts)?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
-        assert out.status is std.sys.Exit.Code { code: 45 }
+        assert_native_exit(src, opts, 45)?
     }
 }
 
@@ -474,13 +452,8 @@ test "SoA stream alignment, header alias regions, unaligned stream_slice safety,
         assert ll_cnt.contains("load <64 x i8>")
         assert ll_cnt.contains(", align 64")
 
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-cnt-u8")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "cnt_bin")
-        build_native(src_cnt, bin, BuildOptions { module_name: "cnt_u8", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
         // Indices 0, 8, 16, ..., 144 => 19 hits
-        assert out.status is std.sys.Exit.Code { code: 19 }
+        assert_native_exit(src_cnt, BuildOptions { module_name: "cnt_u8", optimize: true }, 19)?
     }
 }
 
@@ -583,12 +556,7 @@ test "bounded self-recursive inlining unrolls tiny tree recursion and respects n
         """
         let opt_ir = pipeline_emit_ir(src, true)?
         assert opt_ir.contains("self_inl_")
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-self-inl")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let bin = std.path.join(tmp.path(), "fib_bin")
-        build_native(src, bin, BuildOptions { module_name: "fib_self", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(bin))?
-        assert out.status is std.sys.Exit.Code { code: 55 }
+        assert_native_exit(src, BuildOptions { module_name: "fib_self", optimize: true }, 55)?
     }
 }
 
@@ -614,16 +582,14 @@ test "security: Blood blocks LLVM IR, .brir, linker, and target injection" {
         ret
     }
     """
-    let nm = parse_module(nul_asm)?
-    assert !verify_module_all(nm).is_empty()
+    assert_verify_fails(nul_asm, .None)?
 
     // 3. Extern fn / extern data symbol injection rejected by verifier & LLVM emitter.
     let bad_ext = """
     extern fn @x = "x()\\nmodule asm \\"evil\\"" () -> void
     export fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }
     """
-    let em = parse_module(bad_ext)?
-    assert !verify_module_all(em).is_empty()
+    assert_verify_fails(bad_ext, .None)?
 
     // 4. Target triple / linker binary path injection rejected.
     let ok_src = "export fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }"
@@ -674,7 +640,7 @@ test "security: Blood scoped region verifier blocks escapes and musttail stack e
         ret
     }
     """
-    assert !verify_module_all(parse_module(sel_esc)?).is_empty()
+    assert_verify_fails(sel_esc, .None)?
 
     // 2. Cross-block use-after-region_exit
     let xblk = """
@@ -690,7 +656,7 @@ test "security: Blood scoped region verifier blocks escapes and musttail stack e
         ret %v
     }
     """
-    assert !verify_module_all(parse_module(xblk)?).is_empty()
+    assert_verify_fails(xblk, .None)?
 
     // 3. Inline asm escape
     let asm_esc = """
@@ -704,7 +670,7 @@ test "security: Blood scoped region verifier blocks escapes and musttail stack e
         ret
     }
     """
-    assert !verify_module_all(parse_module(asm_esc)?).is_empty()
+    assert_verify_fails(asm_esc, .None)?
 
     // 4. Missing region_exit at ret (region leak)
     let leak = """
@@ -714,7 +680,7 @@ test "security: Blood scoped region verifier blocks escapes and musttail stack e
         ret
     }
     """
-    assert !verify_module_all(parse_module(leak)?).is_empty()
+    assert_verify_fails(leak, .None)?
 
     // 5. musttail stack_alloc escape via helper call
     let tail_esc = """
@@ -727,7 +693,7 @@ test "security: Blood scoped region verifier blocks escapes and musttail stack e
         tail_call @sink(%q)
     }
     """
-    assert !verify_module_all(parse_module(tail_esc)?).is_empty()
+    assert_verify_fails(tail_esc, .None)?
 
     // 6. Inliner must not inline alias_region-annotated callees.
     let inl_reg = """

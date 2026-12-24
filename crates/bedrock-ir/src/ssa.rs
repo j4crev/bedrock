@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::builder::{FnBuilder, ModuleBuilder};
-use crate::ir::{BlockId, FuncId, Function, Term, Type, ValueId};
+use crate::ir::{BlockId, FuncId, Function, Type, ValueId};
 
 /// Mutable local-variable handle managed by [`SsaBuilder`] (Braun et al. SSA construction).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -195,14 +195,8 @@ impl SsaBuilder {
 
     /// Resolves a `ValueId` through any trivial-phi replacements performed during `seal_block` /
     /// `seal_all_blocks`, returning the live canonical `ValueId`.
-    pub fn resolve_val(&self, mut v: ValueId) -> ValueId {
-        while let Some(&next) = self.replacements.get(&v) {
-            if next == v {
-                break;
-            }
-            v = next;
-        }
-        v
+    pub fn resolve_val(&self, v: ValueId) -> ValueId {
+        resolve_in(&self.replacements, v)
     }
 
     fn alloc_phi_param(&mut self, mb: &mut ModuleBuilder, block: BlockId, var: VarId) -> ValueId {
@@ -309,11 +303,13 @@ impl SsaBuilder {
 
         for (pred, raw_val) in incoming {
             let val = self.resolve_val(raw_val);
-            visit_targets_mut(&mut func.blocks[pred.0 as usize].term, |target| {
-                if target.block == block {
-                    target.args[param_idx] = val;
-                }
-            });
+            func.blocks[pred.0 as usize]
+                .term
+                .visit_targets_mut(|target| {
+                    if target.block == block {
+                        target.args[param_idx] = val;
+                    }
+                });
         }
         Ok(())
     }
@@ -351,7 +347,7 @@ impl SsaBuilder {
             {
                 let func = mb.func(self.func_id);
                 for pred_block in &func.blocks {
-                    visit_targets(&pred_block.term, |target| {
+                    pred_block.term.visit_targets(|target| {
                         if non_trivial || target.block != block {
                             return;
                         }
@@ -386,7 +382,9 @@ impl SsaBuilder {
             // phi in another block and `block` is not reachable from entry (`BlockId(0)`), replacing
             // `phi` with `same_val` can break SSA dominance. Leave such unreachable phis intact.
             if let Some(&owner_bb) = self.phi_owner.get(&same_val) {
-                if owner_bb != block && !block_reachable_from_entry(mb.func(self.func_id), block) {
+                if owner_bb != block
+                    && !crate::cfg::block_reaches(mb.func(self.func_id), 0, block.0 as usize)
+                {
                     continue;
                 }
             }
@@ -398,7 +396,7 @@ impl SsaBuilder {
             let func = mb.func_mut(self.func_id);
             func.blocks[block.0 as usize].params.remove(param_idx);
             for b in &mut func.blocks {
-                visit_targets_mut(&mut b.term, |target| {
+                b.term.visit_targets_mut(|target| {
                     if target.block == block && param_idx < target.args.len() {
                         target.args.remove(param_idx);
                     }
@@ -408,7 +406,7 @@ impl SsaBuilder {
             // Collect dependent sealed-block phis whose incoming edge arg resolved to `phi`
             // (without cloning `block_params_snap` or scanning instructions).
             for b in &func.blocks {
-                visit_targets(&b.term, |target| {
+                b.term.visit_targets(|target| {
                     let tb = target.block;
                     if !self.is_sealed(tb) {
                         return;
@@ -435,28 +433,12 @@ impl SsaBuilder {
         // terminators, and debug variable bindings.
         for defs in &mut self.current_def {
             for v in defs.values_mut() {
-                let mut cur = *v;
-                while let Some(&next) = self.replacements.get(&cur) {
-                    if next == cur {
-                        break;
-                    }
-                    cur = next;
-                }
-                *v = cur;
+                *v = resolve_in(&self.replacements, *v);
             }
         }
 
         let func = mb.func_mut(self.func_id);
-        let resolve = |v: &mut ValueId| {
-            let mut cur = *v;
-            while let Some(&next) = self.replacements.get(&cur) {
-                if next == cur {
-                    break;
-                }
-                cur = next;
-            }
-            *v = cur;
-        };
+        let resolve = |v: &mut ValueId| *v = resolve_in(&self.replacements, *v);
         for b in &mut func.blocks {
             for inst in &mut b.insts {
                 inst.visit_uses_mut(resolve);
@@ -469,91 +451,21 @@ impl SsaBuilder {
     }
 }
 
-fn block_reachable_from_entry(func: &crate::ir::Function, target: BlockId) -> bool {
-    if func.blocks.is_empty() {
-        return false;
-    }
-    if target.0 == 0 {
-        return true;
-    }
-    let mut visited = vec![false; func.blocks.len()];
-    let mut stack = vec![0usize];
-    visited[0] = true;
-    while let Some(bi) = stack.pop() {
-        let mut found = false;
-        func.blocks[bi].term.visit_successors(|succ| {
-            let s = succ.0 as usize;
-            if succ == target {
-                found = true;
-            } else if s < func.blocks.len() && !visited[s] {
-                visited[s] = true;
-                stack.push(s);
-            }
-        });
-        if found {
-            return true;
+fn resolve_in(replacements: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    while let Some(&next) = replacements.get(&v) {
+        if next == v {
+            break;
         }
+        v = next;
     }
-    false
-}
-
-fn visit_targets<F: FnMut(&crate::ir::BranchTarget)>(term: &Term, mut f: F) {
-    match term {
-        Term::Br(t) => f(t),
-        Term::BrIf {
-            then_target,
-            else_target,
-            ..
-        } => {
-            f(then_target);
-            f(else_target);
-        }
-        Term::Switch { default, cases, .. } => {
-            f(default);
-            for (_, t) in cases {
-                f(t);
-            }
-        }
-        Term::Ret(_)
-        | Term::TailCall { .. }
-        | Term::TailCallIndirect { .. }
-        | Term::Trap { .. }
-        | Term::Unreachable
-        | Term::Unterminated => {}
-    }
-}
-
-fn visit_targets_mut<F: FnMut(&mut crate::ir::BranchTarget)>(term: &mut Term, mut f: F) {
-    match term {
-        Term::Br(t) => f(t),
-        Term::BrIf {
-            then_target,
-            else_target,
-            ..
-        } => {
-            f(then_target);
-            f(else_target);
-        }
-        Term::Switch { default, cases, .. } => {
-            f(default);
-            for (_, t) in cases {
-                f(t);
-            }
-        }
-        Term::Ret(_)
-        | Term::TailCall { .. }
-        | Term::TailCallIndirect { .. }
-        | Term::Trap { .. }
-        | Term::Unreachable
-        | Term::Unterminated => {}
-    }
+    v
 }
 
 fn collect_pred_blocks(func: &Function, target_block: BlockId) -> Vec<BlockId> {
     let mut preds = Vec::new();
     for (bi, b) in func.blocks.iter().enumerate() {
         let mut hits = false;
-        visit_targets(&b.term, |t| {
+        b.term.visit_targets(|t| {
             if t.block == target_block {
                 hits = true;
             }
@@ -568,7 +480,7 @@ fn collect_pred_blocks(func: &Function, target_block: BlockId) -> Vec<BlockId> {
 fn pad_incoming_edges(func: &mut Function, target_block: BlockId) {
     let target_params = func.blocks[target_block.0 as usize].params.clone();
     for b in &mut func.blocks {
-        visit_targets_mut(&mut b.term, |t| {
+        b.term.visit_targets_mut(|t| {
             if t.block == target_block && t.args.len() < target_params.len() {
                 for &p in &target_params[t.args.len()..] {
                     t.args.push(p);
@@ -581,7 +493,7 @@ fn pad_incoming_edges(func: &mut Function, target_block: BlockId) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{verify_module, BranchTarget, IcmpOp, IntBinOp};
+    use crate::{verify_module, BranchTarget, IcmpOp, IntBinOp, Term};
 
     #[test]
     fn ssa_builder_handles_diamond_and_nested_loops_with_minimal_phis() {

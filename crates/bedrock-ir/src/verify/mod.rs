@@ -347,7 +347,7 @@ impl VerifyError {
     }
 }
 
-fn is_valid_ir_symbol(name: &str) -> bool {
+pub fn is_valid_ir_symbol(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
@@ -356,13 +356,23 @@ fn is_valid_ir_symbol(name: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
-fn is_valid_c_ident(name: &str) -> bool {
+pub fn is_valid_c_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
         && bytes[1..]
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn has_abi_aggregate_attrs(attrs: &[Option<ParamAttr>]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.is_some_and(ParamAttr::is_abi_aggregate))
+}
+
+fn param_attrs_equal(a: &[Option<ParamAttr>], b: &[Option<ParamAttr>], len: usize) -> bool {
+    (0..len).all(|i| a.get(i).copied().flatten() == b.get(i).copied().flatten())
 }
 
 pub(super) fn is_valid_non_stream_type(module: &Module, ty: Type) -> bool {
@@ -959,12 +969,7 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
         ) {
             errors.push(LocatedVerifyError { error, site });
         }
-        if func.is_tail
-            && func
-                .param_attrs
-                .iter()
-                .any(|a| matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })))
-        {
+        if func.is_tail && has_abi_aggregate_attrs(&func.param_attrs) {
             errors.push(LocatedVerifyError {
                 error: VerifyError::TypeMismatch {
                     func: func.name.clone(),
@@ -988,114 +993,93 @@ pub fn verify_module_all(module: &Module) -> Result<(), Vec<LocatedVerifyError>>
             Type::U32,
         ];
         let site = Some(VerifySite::TrapHandler);
-        match handler {
-            Callee::Func(fid) => {
-                match module.functions.get(fid.0 as usize) {
-                    None => {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: "<trap_handler>".into(),
-                                block: "<module>".into(),
-                                detail: format!(
-                                    "`trap_handler` references unknown function #{}",
-                                    fid.0
-                                ),
-                            },
-                            site,
-                        });
-                    }
-                    Some(f) => {
-                        let param_tys: Vec<Type> = f
-                            .params
-                            .iter()
-                            .map(|v| f.value_type(*v).unwrap_or(Type::Void))
-                            .collect();
-                        if f.is_tail {
-                            errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: f.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail: "`trap_handler` cannot target a `tail fn` (must use standard C ABI)".into(),
-                            },
-                            site,
-                        });
-                        } else if f.param_attrs.iter().any(|a| {
-                            matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
-                        }) {
-                            errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: f.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail: "`trap_handler` cannot use `byval`/`sret` parameter attributes".into(),
-                            },
-                            site,
-                        });
-                        } else if param_tys.as_slice() != WANT_PARAMS || !f.rets.is_empty() {
-                            errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: f.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail: format!(
-                                    "`trap_handler` must have signature `(ptr, u64, ptr, u64, u32, u32) -> void`, got `({:?}) -> {:?}`",
-                                    param_tys, f.rets
-                                ),
-                            },
-                            site,
-                        });
-                        }
-                    }
-                }
-            }
-            Callee::Extern(eid) => match module.externs.get(eid.0 as usize) {
+        let push_trap_err = |errors: &mut Vec<LocatedVerifyError>,
+                             func_name: String,
+                             block: &str,
+                             detail: String| {
+            errors.push(LocatedVerifyError {
+                error: VerifyError::TypeMismatch {
+                    func: func_name,
+                    block: block.into(),
+                    detail,
+                },
+                site,
+            });
+        };
+        let target: Option<(
+            &str,
+            Vec<Type>,
+            &[Type],
+            &[Option<ParamAttr>],
+            Option<&'static str>,
+        )> = match handler {
+            Callee::Func(fid) => match module.functions.get(fid.0 as usize) {
                 None => {
-                    errors.push(LocatedVerifyError {
-                        error: VerifyError::TypeMismatch {
-                            func: "<trap_handler>".into(),
-                            block: "<module>".into(),
-                            detail: format!("`trap_handler` references unknown extern #{}", eid.0),
-                        },
-                        site,
-                    });
+                    push_trap_err(
+                        &mut errors,
+                        "<trap_handler>".into(),
+                        "<module>",
+                        format!("`trap_handler` references unknown function #{}", fid.0),
+                    );
+                    None
                 }
-                Some(ext) => {
-                    if ext.variadic {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: ext.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail: "`trap_handler` cannot target a variadic `extern fn`"
-                                    .into(),
-                            },
-                            site,
-                        });
-                    } else if ext.param_attrs.iter().any(|a| {
-                        matches!(a, Some(ParamAttr::ByVal { .. } | ParamAttr::SRet { .. }))
-                    }) {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: ext.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail:
-                                    "`trap_handler` cannot use `byval`/`sret` parameter attributes"
-                                        .into(),
-                            },
-                            site,
-                        });
-                    } else if ext.params.as_slice() != WANT_PARAMS || !ext.rets.is_empty() {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::TypeMismatch {
-                                func: ext.name.clone(),
-                                block: "<trap_handler>".into(),
-                                detail: format!(
-                                    "`trap_handler` must have signature `(ptr, u64, ptr, u64, u32, u32) -> void`, got `({:?}) -> {:?}`",
-                                    ext.params, ext.rets
-                                ),
-                            },
-                            site,
-                        });
-                    }
+                Some(f) => {
+                    let param_tys = f
+                        .params
+                        .iter()
+                        .map(|v| f.value_type(*v).unwrap_or(Type::Void))
+                        .collect();
+                    let extra_err = f.is_tail.then_some(
+                        "`trap_handler` cannot target a `tail fn` (must use standard C ABI)",
+                    );
+                    Some((&f.name, param_tys, &f.rets, &f.param_attrs, extra_err))
                 }
             },
+            Callee::Extern(eid) => match module.externs.get(eid.0 as usize) {
+                None => {
+                    push_trap_err(
+                        &mut errors,
+                        "<trap_handler>".into(),
+                        "<module>",
+                        format!("`trap_handler` references unknown extern #{}", eid.0),
+                    );
+                    None
+                }
+                Some(ext) => {
+                    let extra_err = ext
+                        .variadic
+                        .then_some("`trap_handler` cannot target a variadic `extern fn`");
+                    Some((
+                        &ext.name,
+                        ext.params.clone(),
+                        &ext.rets,
+                        &ext.param_attrs,
+                        extra_err,
+                    ))
+                }
+            },
+        };
+        if let Some((name, param_tys, rets, param_attrs, extra_err)) = target {
+            if let Some(msg) = extra_err {
+                push_trap_err(&mut errors, name.to_string(), "<trap_handler>", msg.into());
+            } else if has_abi_aggregate_attrs(param_attrs) {
+                push_trap_err(
+                    &mut errors,
+                    name.to_string(),
+                    "<trap_handler>",
+                    "`trap_handler` cannot use `byval`/`sret` parameter attributes".into(),
+                );
+            } else if param_tys.as_slice() != WANT_PARAMS || !rets.is_empty() {
+                push_trap_err(
+                    &mut errors,
+                    name.to_string(),
+                    "<trap_handler>",
+                    format!(
+                        "`trap_handler` must have signature `(ptr, u64, ptr, u64, u32, u32) -> void`, got `({:?}) -> {:?}`",
+                        param_tys, rets
+                    ),
+                );
+            }
         }
     }
 
@@ -1251,10 +1235,11 @@ pub fn verify_modules_link(modules: &[(&str, &Module)]) -> Result<(), Vec<Verify
                         });
                     } else {
                         // Multiple `linkonce` (or `export` + `linkonce`) definitions are legal iff their ABI matches.
-                        let attrs_match = (0..params.len().max(prev.params.len())).all(|i| {
-                            f.param_attrs.get(i).copied().flatten()
-                                == prev.param_attrs.get(i).copied().flatten()
-                        });
+                        let attrs_match = param_attrs_equal(
+                            &f.param_attrs,
+                            prev.param_attrs,
+                            params.len().max(prev.params.len()),
+                        );
                         if params != prev.params
                             || f.rets.as_slice() != prev.rets
                             || f.is_tail != prev.is_tail
@@ -1352,10 +1337,11 @@ pub fn verify_modules_link(modules: &[(&str, &Module)]) -> Result<(), Vec<Verify
     for &(mod_name, module) in modules {
         for ext in &module.externs {
             if let Some(&(prev_mod, prev_ext)) = seen_extern_fns.get(ext.symbol.as_str()) {
-                let attrs_match = (0..ext.params.len().max(prev_ext.params.len())).all(|i| {
-                    ext.param_attrs.get(i).copied().flatten()
-                        == prev_ext.param_attrs.get(i).copied().flatten()
-                });
+                let attrs_match = param_attrs_equal(
+                    &ext.param_attrs,
+                    &prev_ext.param_attrs,
+                    ext.params.len().max(prev_ext.params.len()),
+                );
                 if ext.params != prev_ext.params
                     || ext.rets != prev_ext.rets
                     || ext.variadic != prev_ext.variadic
@@ -1395,10 +1381,11 @@ pub fn verify_modules_link(modules: &[(&str, &Module)]) -> Result<(), Vec<Verify
                         ),
                     });
                 }
-                let attrs_match = (0..ext.params.len().max(exp.params.len())).all(|i| {
-                    ext.param_attrs.get(i).copied().flatten()
-                        == exp.param_attrs.get(i).copied().flatten()
-                });
+                let attrs_match = param_attrs_equal(
+                    &ext.param_attrs,
+                    exp.param_attrs,
+                    ext.params.len().max(exp.params.len()),
+                );
                 if ext.params != exp.params || ext.rets.as_slice() != exp.rets || !attrs_match {
                     errors.push(VerifyError::LinkMismatch {
                         detail: format!(
@@ -1683,28 +1670,6 @@ fn verify_function_all(
 
     let cfg = CfgInfo::compute(func);
 
-    let unreachable_reaches = |src: usize, dst: usize| -> bool {
-        let mut visited = vec![false; func.blocks.len()];
-        let mut stack = vec![src];
-        visited[src] = true;
-        while let Some(b) = stack.pop() {
-            let mut found = false;
-            func.blocks[b].term.visit_successors(|succ| {
-                let s = succ.0 as usize;
-                if s == dst {
-                    found = true;
-                } else if s < func.blocks.len() && !visited[s] {
-                    visited[s] = true;
-                    stack.push(s);
-                }
-            });
-            if found {
-                return true;
-            }
-        }
-        false
-    };
-
     let check_use = |v: ValueId, use_bi: usize, use_pos: usize| -> Result<Type, VerifyError> {
         let ty = func.value_type(v).ok_or(VerifyError::ValueOutOfBounds {
             func: func.name.clone(),
@@ -1721,7 +1686,9 @@ fn verify_function_all(
             if def_bi == use_bi {
                 def_pos < use_pos
             } else {
-                def_bi == 0 || cfg.reachable[def_bi] || unreachable_reaches(def_bi, use_bi)
+                def_bi == 0
+                    || cfg.reachable[def_bi]
+                    || crate::cfg::block_reaches(func, def_bi, use_bi)
             }
         } else if def_bi == use_bi {
             def_pos < use_pos

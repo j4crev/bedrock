@@ -43,6 +43,32 @@ impl ModuleBuilder {
         id
     }
 
+    fn push_data_decl(
+        &mut self,
+        name: impl Into<String>,
+        symbol: String,
+        linkage: DataLinkage,
+        writable: bool,
+        thread_local: bool,
+        align: u32,
+        items: Vec<DataInit>,
+    ) -> DataId {
+        let name = name.into();
+        self.data_names.insert(name.clone());
+        let id = DataId(self.module.data.len() as u32);
+        self.module.data.push(DataDecl {
+            name,
+            symbol,
+            linkage,
+            writable,
+            thread_local,
+            unnamed_addr: false,
+            align,
+            items,
+        });
+        id
+    }
+
     pub fn declare_data_items(
         &mut self,
         name: impl Into<String>,
@@ -52,20 +78,8 @@ impl ModuleBuilder {
         items: Vec<DataInit>,
     ) -> DataId {
         let name = name.into();
-        self.data_names.insert(name.clone());
         let symbol = DataDecl::default_symbol(&name, linkage);
-        let id = DataId(self.module.data.len() as u32);
-        self.module.data.push(DataDecl {
-            name,
-            symbol,
-            linkage,
-            writable,
-            thread_local: false,
-            unnamed_addr: false,
-            align,
-            items,
-        });
-        id
+        self.push_data_decl(name, symbol, linkage, writable, false, align, items)
     }
 
     pub fn declare_tls_data(
@@ -77,20 +91,8 @@ impl ModuleBuilder {
         items: Vec<DataInit>,
     ) -> DataId {
         let name = name.into();
-        self.data_names.insert(name.clone());
         let symbol = DataDecl::default_symbol(&name, linkage);
-        let id = DataId(self.module.data.len() as u32);
-        self.module.data.push(DataDecl {
-            name,
-            symbol,
-            linkage,
-            writable,
-            thread_local: true,
-            unnamed_addr: false,
-            align,
-            items,
-        });
-        id
+        self.push_data_decl(name, symbol, linkage, writable, true, align, items)
     }
 
     pub fn declare_extern_data(
@@ -99,20 +101,15 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
-        let name = name.into();
-        self.data_names.insert(name.clone());
-        let id = DataId(self.module.data.len() as u32);
-        self.module.data.push(DataDecl {
+        self.push_data_decl(
             name,
-            symbol: symbol.into(),
-            linkage: DataLinkage::Extern,
+            symbol.into(),
+            DataLinkage::Extern,
             writable,
-            thread_local: false,
-            unnamed_addr: false,
-            align: 1,
-            items: Vec::new(),
-        });
-        id
+            false,
+            1,
+            Vec::new(),
+        )
     }
 
     pub fn declare_extern_tls_data(
@@ -121,20 +118,15 @@ impl ModuleBuilder {
         symbol: impl Into<String>,
         writable: bool,
     ) -> DataId {
-        let name = name.into();
-        self.data_names.insert(name.clone());
-        let id = DataId(self.module.data.len() as u32);
-        self.module.data.push(DataDecl {
+        self.push_data_decl(
             name,
-            symbol: symbol.into(),
-            linkage: DataLinkage::Extern,
+            symbol.into(),
+            DataLinkage::Extern,
             writable,
-            thread_local: true,
-            unnamed_addr: false,
-            align: 1,
-            items: Vec::new(),
-        });
-        id
+            true,
+            1,
+            Vec::new(),
+        )
     }
 
     /// Interns an immutable byte blob, deduplicating identical byte sequences across the module.
@@ -323,17 +315,7 @@ impl ModuleBuilder {
         let name = name.into();
         let symbol = Module::default_extern_symbol(&name);
         let rets = if ret == Type::Void { vec![] } else { vec![ret] };
-        let id = ExternId(self.module.externs.len() as u32);
-        self.module.externs.push(ExternFn {
-            name,
-            symbol,
-            params,
-            param_attrs: Vec::new(),
-            variadic: false,
-            rets,
-            attrs: FnAttrs::default(),
-        });
-        id
+        self.declare_extern_full(name, symbol, params, Vec::new(), false, rets)
     }
 
     pub fn declare_extern_symbol(
@@ -343,17 +325,7 @@ impl ModuleBuilder {
         params: Vec<Type>,
         rets: Vec<Type>,
     ) -> ExternId {
-        let id = ExternId(self.module.externs.len() as u32);
-        self.module.externs.push(ExternFn {
-            name: name.into(),
-            symbol: symbol.into(),
-            params,
-            param_attrs: Vec::new(),
-            variadic: false,
-            rets,
-            attrs: FnAttrs::default(),
-        });
-        id
+        self.declare_extern_full(name, symbol, params, Vec::new(), false, rets)
     }
 
     pub fn declare_extern_full(
@@ -787,14 +759,9 @@ impl FnBuilder {
     ) -> ValueId {
         let f = mb.func_mut(self.func_id);
         let vty = f.value_type(val).unwrap();
-        let out_ty = match (op, vty) {
-            (HalfConvertOp::Bf16ToF32, Type::V16U8 | Type::V8U16) => Type::V8F32,
-            (HalfConvertOp::Bf16ToF32, Type::V32U8) => Type::V16F32,
-            (HalfConvertOp::F32ToBf16, Type::V8F32) => Type::V8U16,
-            (HalfConvertOp::F32ToBf16, Type::V16F32) => Type::V32U8,
-            (HalfConvertOp::F16ToF32 | HalfConvertOp::Bf16ToF32, _) => Type::F32,
-            (HalfConvertOp::F32ToF16 | HalfConvertOp::F32ToBf16, _) => Type::U16,
-        };
+        let out_ty = op
+            .result_type(vty)
+            .unwrap_or_else(|| op.default_result_type());
         let dst = f.alloc_value(out_ty, None);
         f.blocks[block.0 as usize]
             .insts
@@ -2135,6 +2102,94 @@ impl FnBuilder {
     }
 }
 
+macro_rules! delegate_fb {
+    () => {};
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident => $fb_name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty;
+        $($rest:tt)*
+    ) => {
+        $(#[$meta])*
+        pub fn $name(&mut self, $($arg: $ty),*) -> $ret {
+            let bb = self.bb();
+            let v = self.fb.$fb_name(self.mb, bb, $($arg),*);
+            self.attach_last_loc(bb);
+            v
+        }
+        delegate_fb!($($rest)*);
+    };
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident => $fb_name:ident($($arg:ident : $ty:ty),* $(,)?);
+        $($rest:tt)*
+    ) => {
+        $(#[$meta])*
+        pub fn $name(&mut self, $($arg: $ty),*) {
+            let bb = self.bb();
+            self.fb.$fb_name(self.mb, bb, $($arg),*);
+            self.attach_last_loc(bb);
+        }
+        delegate_fb!($($rest)*);
+    };
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty;
+        $($rest:tt)*
+    ) => {
+        $(#[$meta])*
+        pub fn $name(&mut self, $($arg: $ty),*) -> $ret {
+            let bb = self.bb();
+            let v = self.fb.$name(self.mb, bb, $($arg),*);
+            self.attach_last_loc(bb);
+            v
+        }
+        delegate_fb!($($rest)*);
+    };
+    (
+        $(#[$meta:meta])*
+        pub fn $name:ident($($arg:ident : $ty:ty),* $(,)?);
+        $($rest:tt)*
+    ) => {
+        $(#[$meta])*
+        pub fn $name(&mut self, $($arg: $ty),*) {
+            let bb = self.bb();
+            self.fb.$name(self.mb, bb, $($arg),*);
+            self.attach_last_loc(bb);
+        }
+        delegate_fb!($($rest)*);
+    };
+}
+
+macro_rules! int_bin_shortcuts {
+    ($($name:ident => $op:ident),* $(,)?) => {
+        $(
+            pub fn $name(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
+                self.int_bin(IntBinOp::$op, lhs, rhs)
+            }
+        )*
+    };
+}
+
+macro_rules! int_bin_flag_shortcuts {
+    ($($name:ident => ($op:ident, $flag:ident)),* $(,)?) => {
+        $(
+            pub fn $name(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
+                self.int_bin_with_flags(IntBinOp::$op, lhs, rhs, IntFlags::$flag)
+            }
+        )*
+    };
+}
+
+macro_rules! float_bin_shortcuts {
+    ($($name:ident => $op:ident),* $(,)?) => {
+        $(
+            pub fn $name(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
+                self.float_bin(FloatBinOp::$op, lhs, rhs)
+            }
+        )*
+    };
+}
+
 /// Stateful, cursor-based IR builder unifying `&mut ModuleBuilder`, `FuncId`, the active
 /// insertion `BlockId`, the ambient [`SourceLoc`], and an integrated [`SsaBuilder`].
 ///
@@ -2444,18 +2499,96 @@ impl<'m> IrBuilder<'m> {
 
     // ---- Constants & Arithmetic ----
 
-    pub fn iconst(&mut self, ty: Type, value: i64) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.iconst(self.mb, bb, ty, value);
-        self.attach_last_loc(bb);
-        v
+    delegate_fb! {
+        pub fn iconst(ty: Type, value: i64) -> ValueId;
+        pub fn iconst128(ty: Type, value: i128) -> ValueId;
+        pub fn fconst(ty: Type, value: f64) -> ValueId;
+        pub fn int_bin(op: IntBinOp, lhs: ValueId, rhs: ValueId) -> ValueId;
+        pub fn int_bin_with_flags(op: IntBinOp, lhs: ValueId, rhs: ValueId, flags: IntFlags) -> ValueId;
+        pub fn int_overflow(op: OverflowOp, lhs: ValueId, rhs: ValueId) -> (ValueId, ValueId);
+        pub fn float_unary(op: FloatUnaryOp, val: ValueId) -> ValueId;
+        pub fn float_unary_fmf(op: FloatUnaryOp, val: ValueId, fmf: FastMathFlags) -> ValueId;
+        pub fn float_bin(op: FloatBinOp, lhs: ValueId, rhs: ValueId) -> ValueId;
+        pub fn float_bin_fast(op: FloatBinOp, lhs: ValueId, rhs: ValueId, fast: bool) -> ValueId;
+        pub fn float_bin_fmf(op: FloatBinOp, lhs: ValueId, rhs: ValueId, fmf: FastMathFlags) -> ValueId;
+        pub fn bf16_dot(acc: ValueId, a: ValueId, b: ValueId) -> ValueId;
+        pub fn fma(a: ValueId, b: ValueId, c: ValueId, fast: bool) -> ValueId;
+        pub fn fma_fmf(a: ValueId, b: ValueId, c: ValueId, fmf: FastMathFlags) -> ValueId;
+        pub fn vreduce_add(val: ValueId, fast: bool) -> ValueId;
+        pub fn vreduce_add_fmf(val: ValueId, fmf: FastMathFlags) -> ValueId;
+        pub fn half_convert(op: HalfConvertOp, val: ValueId) -> ValueId;
+        /// Emits an LLVM `@llvm.assume` hint asserting `%cond` is `true` at this program point.
+        pub fn assume(cond: ValueId);
+        /// Queries the runtime scalable-vector multiplier (`@llvm.vscale`) as `i32`/`u32`/`i64`/`u64`.
+        pub fn vscale(ty: Type) -> ValueId;
+        pub fn icmp(op: IcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId;
+        pub fn fcmp(op: FcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId;
+        pub fn fcmp_fmf(op: FcmpOp, lhs: ValueId, rhs: ValueId, fmf: FastMathFlags) -> ValueId;
+        pub fn select(cond: ValueId, then_val: ValueId, else_val: ValueId) -> ValueId;
+        // ---- Conversions & Bit ops ----
+        pub fn zext(ty: Type, val: ValueId) -> ValueId;
+        pub fn sext(ty: Type, val: ValueId) -> ValueId;
+        pub fn trunc(ty: Type, val: ValueId) -> ValueId;
+        pub fn int_to_float(ty: Type, val: ValueId, signed: bool) -> ValueId;
+        pub fn float_to_int(ty: Type, val: ValueId, signed: bool) -> ValueId;
+        pub fn fpext(ty: Type, val: ValueId) -> ValueId;
+        pub fn fptrunc(ty: Type, val: ValueId) -> ValueId;
+        pub fn bitcast(ty: Type, val: ValueId) -> ValueId;
+        pub fn ptr_to_int(ty: Type, val: ValueId) -> ValueId;
+        pub fn int_to_ptr(val: ValueId) -> ValueId;
+        pub fn bswap(val: ValueId) -> ValueId;
+        pub fn popcnt(val: ValueId) -> ValueId;
+        pub fn ctz(val: ValueId) -> ValueId;
+        pub fn clz(val: ValueId) -> ValueId;
+        // ---- SIMD ----
+        pub fn vsplat(ty: Type, val: ValueId) -> ValueId;
+        pub fn vbitmask(val: ValueId) -> ValueId;
+        pub fn vextract(vec: ValueId, lane: u32) -> ValueId;
+        pub fn vinsert(vec: ValueId, val: ValueId, lane: u32) -> ValueId;
+        pub fn vshuffle(a: ValueId, b: ValueId, lanes: Vec<u32>) -> ValueId;
+        pub fn vselect(mask: ValueId, then_val: ValueId, else_val: ValueId) -> ValueId;
+        // ---- Memory, Globals & Atomics ----
     }
-
-    pub fn iconst128(&mut self, ty: Type, value: i128) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.iconst128(self.mb, bb, ty, value);
-        self.attach_last_loc(bb);
-        v
+    delegate_fb! {
+        pub fn stack_alloc(size: u32, align: u32) -> ValueId;
+        pub fn data_addr(data: DataId) -> ValueId;
+        pub fn tail_func_addr(func: FuncId) -> ValueId;
+        pub fn ptr_add(base: ValueId, offset: ValueId) -> ValueId;
+        pub fn ptr_add_inbounds(base: ValueId, offset: ValueId) -> ValueId;
+        pub fn load_with_attrs => load(ty: Type, addr: ValueId, attrs: MemAttrs) -> ValueId;
+        pub fn store_with_attrs => store(ty: Type, addr: ValueId, val: ValueId, attrs: MemAttrs);
+        pub fn memcpy(dst: ValueId, src: ValueId, len: ValueId);
+        pub fn memmove(dst: ValueId, src: ValueId, len: ValueId);
+        pub fn memset(dst: ValueId, val: ValueId, len: ValueId);
+        pub fn atomic_load(ty: Type, addr: ValueId, order: MemOrder) -> ValueId;
+        pub fn atomic_store(ty: Type, addr: ValueId, val: ValueId, order: MemOrder);
+        pub fn atomic_rmw(op: AtomicRmwOp, addr: ValueId, val: ValueId, order: MemOrder) -> ValueId;
+        pub fn atomic_cmpxchg(addr: ValueId, expected: ValueId, desired: ValueId, success: MemOrder, failure: MemOrder) -> (ValueId, ValueId);
+        pub fn fence(order: MemOrder);
+        // ---- Calls ----
+        pub fn call_indirect(callee_ptr: ValueId, param_tys: Vec<Type>, ret_tys: Vec<Type>, args: Vec<ValueId>) -> Vec<ValueId>;
+        pub fn call_indirect_with_attrs(callee_ptr: ValueId, param_tys: Vec<Type>, param_attrs: Vec<Option<ParamAttr>>, ret_tys: Vec<Type>, args: Vec<ValueId>) -> Vec<ValueId>;
+        // ---- SoA, Streams & Scoped Regions ----
+        pub fn soa_alloc(schema: SoaId, count: ValueId) -> ValueId;
+        pub fn soa_alloc_with(schema: SoaId, count: ValueId, allocator: Option<ValueId>) -> ValueId;
+        pub fn soa_free(table: ValueId);
+        pub fn soa_free_with(table: ValueId, deallocator: Option<ValueId>);
+        pub fn soa_load(schema: SoaId, field: u32, table: ValueId, index: ValueId) -> ValueId;
+        pub fn soa_store(schema: SoaId, field: u32, table: ValueId, index: ValueId, val: ValueId);
+        pub fn stream_slice(elem: StreamElem, base: ValueId, len: ValueId) -> ValueId;
+        pub fn stream_soa(schema: SoaId, field: u32, table: ValueId, len: ValueId) -> ValueId;
+        pub fn stream_range(start: ValueId, end: ValueId) -> ValueId;
+        pub fn stream_map => stream_map_env(stream: ValueId, func: FuncId, env: Vec<ValueId>) -> ValueId;
+        pub fn stream_filter => stream_filter_env(stream: ValueId, pred: FuncId, env: Vec<ValueId>) -> ValueId;
+        pub fn stream_reduce => stream_reduce_env(stream: ValueId, init: ValueId, func: FuncId, env: Vec<ValueId>) -> ValueId;
+        pub fn stream_count_eq(stream: ValueId, needle: ValueId) -> ValueId;
+        pub fn stream_find_eq(stream: ValueId, needle: ValueId) -> ValueId;
+        pub fn stream_find_any(stream: ValueId, needles: Vec<ValueId>) -> ValueId;
+        pub fn memcmp(lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId;
+        pub fn memeq(lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId;
+        pub fn region_enter() -> ValueId;
+        pub fn region_alloc(region: ValueId, size: ValueId, align: u32) -> ValueId;
+        pub fn region_exit(region: ValueId);
     }
 
     pub fn bool_const(&mut self, value: bool) -> ValueId {
@@ -2466,146 +2599,16 @@ impl<'m> IrBuilder<'m> {
         self.iconst(Type::Ptr, 0)
     }
 
-    pub fn fconst(&mut self, ty: Type, value: f64) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fconst(self.mb, bb, ty, value);
-        self.attach_last_loc(bb);
-        v
+    int_bin_shortcuts! {
+        add => Add, sub => Sub, mul => Mul,
+        sdiv => Sdiv, udiv => Udiv, srem => Srem, urem => Urem,
+        and => And, or => Or, xor => Xor,
+        shl => Shl, ushr => Ushr, sshr => Sshr, rotl => Rotl, rotr => Rotr,
     }
 
-    pub fn int_bin(&mut self, op: IntBinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.int_bin(self.mb, bb, op, lhs, rhs);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn add(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Add, lhs, rhs)
-    }
-
-    pub fn sub(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Sub, lhs, rhs)
-    }
-
-    pub fn mul(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Mul, lhs, rhs)
-    }
-
-    pub fn sdiv(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Sdiv, lhs, rhs)
-    }
-
-    pub fn udiv(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Udiv, lhs, rhs)
-    }
-
-    pub fn srem(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Srem, lhs, rhs)
-    }
-
-    pub fn urem(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Urem, lhs, rhs)
-    }
-
-    pub fn and(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::And, lhs, rhs)
-    }
-
-    pub fn or(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Or, lhs, rhs)
-    }
-
-    pub fn xor(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Xor, lhs, rhs)
-    }
-
-    pub fn shl(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Shl, lhs, rhs)
-    }
-
-    pub fn ushr(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Ushr, lhs, rhs)
-    }
-
-    pub fn sshr(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Sshr, lhs, rhs)
-    }
-
-    pub fn rotl(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Rotl, lhs, rhs)
-    }
-
-    pub fn rotr(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin(IntBinOp::Rotr, lhs, rhs)
-    }
-
-    pub fn int_bin_with_flags(
-        &mut self,
-        op: IntBinOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        flags: IntFlags,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.int_bin_with_flags(self.mb, bb, op, lhs, rhs, flags);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn add_nsw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Add, lhs, rhs, IntFlags::NSW)
-    }
-
-    pub fn sub_nsw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Sub, lhs, rhs, IntFlags::NSW)
-    }
-
-    pub fn mul_nsw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Mul, lhs, rhs, IntFlags::NSW)
-    }
-
-    pub fn add_nuw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Add, lhs, rhs, IntFlags::NUW)
-    }
-
-    pub fn sub_nuw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Sub, lhs, rhs, IntFlags::NUW)
-    }
-
-    pub fn mul_nuw(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.int_bin_with_flags(IntBinOp::Mul, lhs, rhs, IntFlags::NUW)
-    }
-
-    pub fn int_overflow(
-        &mut self,
-        op: OverflowOp,
-        lhs: ValueId,
-        rhs: ValueId,
-    ) -> (ValueId, ValueId) {
-        let bb = self.bb();
-        let v = self.fb.int_overflow(self.mb, bb, op, lhs, rhs);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn float_unary(&mut self, op: FloatUnaryOp, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_unary(self.mb, bb, op, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn float_unary_fmf(
-        &mut self,
-        op: FloatUnaryOp,
-        val: ValueId,
-        fmf: FastMathFlags,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_unary_fmf(self.mb, bb, op, val, fmf);
-        self.attach_last_loc(bb);
-        v
+    int_bin_flag_shortcuts! {
+        add_nsw => (Add, NSW), sub_nsw => (Sub, NSW), mul_nsw => (Mul, NSW),
+        add_nuw => (Add, NUW), sub_nuw => (Sub, NUW), mul_nuw => (Mul, NUW),
     }
 
     pub fn fneg(&mut self, val: ValueId) -> ValueId {
@@ -2620,103 +2623,8 @@ impl<'m> IrBuilder<'m> {
         self.float_unary(FloatUnaryOp::Fsqrt, val)
     }
 
-    pub fn float_bin(&mut self, op: FloatBinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_bin(self.mb, bb, op, lhs, rhs);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fadd(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fadd, lhs, rhs)
-    }
-
-    pub fn fsub(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fsub, lhs, rhs)
-    }
-
-    pub fn fmul(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fmul, lhs, rhs)
-    }
-
-    pub fn fdiv(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fdiv, lhs, rhs)
-    }
-
-    pub fn fmin(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fmin, lhs, rhs)
-    }
-
-    pub fn fmax(&mut self, lhs: ValueId, rhs: ValueId) -> ValueId {
-        self.float_bin(FloatBinOp::Fmax, lhs, rhs)
-    }
-
-    pub fn float_bin_fast(
-        &mut self,
-        op: FloatBinOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        fast: bool,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_bin_fast(self.mb, bb, op, lhs, rhs, fast);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn float_bin_fmf(
-        &mut self,
-        op: FloatBinOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        fmf: FastMathFlags,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_bin_fmf(self.mb, bb, op, lhs, rhs, fmf);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn bf16_dot(&mut self, acc: ValueId, a: ValueId, b: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.bf16_dot(self.mb, bb, acc, a, b);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fma(&mut self, a: ValueId, b: ValueId, c: ValueId, fast: bool) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fma(self.mb, bb, a, b, c, fast);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fma_fmf(&mut self, a: ValueId, b: ValueId, c: ValueId, fmf: FastMathFlags) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fma_fmf(self.mb, bb, a, b, c, fmf);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vreduce_add(&mut self, val: ValueId, fast: bool) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vreduce_add(self.mb, bb, val, fast);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vreduce_add_fmf(&mut self, val: ValueId, fmf: FastMathFlags) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vreduce_add_fmf(self.mb, bb, val, fmf);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn half_convert(&mut self, op: HalfConvertOp, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.half_convert(self.mb, bb, op, val);
-        self.attach_last_loc(bb);
-        v
+    float_bin_shortcuts! {
+        fadd => Fadd, fsub => Fsub, fmul => Fmul, fdiv => Fdiv, fmin => Fmin, fmax => Fmax,
     }
 
     pub fn trap_if(&mut self, cond: ValueId, message: impl Into<String>) {
@@ -2724,21 +2632,6 @@ impl<'m> IrBuilder<'m> {
         let cond = self.ssa.resolve_val(cond);
         let loc = self.current_loc.clone();
         self.fb.trap_if(self.mb, bb, cond, message, loc);
-    }
-
-    /// Emits an LLVM `@llvm.assume` hint asserting `%cond` is `true` at this program point.
-    pub fn assume(&mut self, cond: ValueId) {
-        let bb = self.bb();
-        self.fb.assume(self.mb, bb, cond);
-        self.attach_last_loc(bb);
-    }
-
-    /// Queries the runtime scalable-vector multiplier (`@llvm.vscale`) as `i32`/`u32`/`i64`/`u64`.
-    pub fn vscale(&mut self, ty: Type) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vscale(self.mb, bb, ty);
-        self.attach_last_loc(bb);
-        v
     }
 
     /// Emits an LLVM inline assembly instruction (`asm`).
@@ -2769,83 +2662,12 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
-    pub fn icmp(&mut self, op: IcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.icmp(self.mb, bb, op, lhs, rhs);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fcmp(&mut self, op: FcmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fcmp(self.mb, bb, op, lhs, rhs);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fcmp_fmf(
-        &mut self,
-        op: FcmpOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        fmf: FastMathFlags,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fcmp_fmf(self.mb, bb, op, lhs, rhs, fmf);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn select(&mut self, cond: ValueId, then_val: ValueId, else_val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.select(self.mb, bb, cond, then_val, else_val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    // ---- Conversions & Bit ops ----
-
-    pub fn zext(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.zext(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn sext(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.sext(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn trunc(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.trunc(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn int_to_float(&mut self, ty: Type, val: ValueId, signed: bool) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.int_to_float(self.mb, bb, ty, val, signed);
-        self.attach_last_loc(bb);
-        v
-    }
-
     pub fn sitofp(&mut self, ty: Type, val: ValueId) -> ValueId {
         self.int_to_float(ty, val, true)
     }
 
     pub fn uitofp(&mut self, ty: Type, val: ValueId) -> ValueId {
         self.int_to_float(ty, val, false)
-    }
-
-    pub fn float_to_int(&mut self, ty: Type, val: ValueId, signed: bool) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.float_to_int(self.mb, bb, ty, val, signed);
-        self.attach_last_loc(bb);
-        v
     }
 
     pub fn fptosi(&mut self, ty: Type, val: ValueId) -> ValueId {
@@ -2856,153 +2678,9 @@ impl<'m> IrBuilder<'m> {
         self.float_to_int(ty, val, false)
     }
 
-    pub fn fpext(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fpext(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fptrunc(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.fptrunc(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn bitcast(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.bitcast(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn ptr_to_int(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.ptr_to_int(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn int_to_ptr(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.int_to_ptr(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn bswap(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.bswap(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn popcnt(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.popcnt(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn ctz(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.ctz(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn clz(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.clz(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    // ---- SIMD ----
-
-    pub fn vsplat(&mut self, ty: Type, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vsplat(self.mb, bb, ty, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vbitmask(&mut self, val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vbitmask(self.mb, bb, val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vextract(&mut self, vec: ValueId, lane: u32) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vextract(self.mb, bb, vec, lane);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vinsert(&mut self, vec: ValueId, val: ValueId, lane: u32) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vinsert(self.mb, bb, vec, val, lane);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vshuffle(&mut self, a: ValueId, b: ValueId, lanes: Vec<u32>) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vshuffle(self.mb, bb, a, b, lanes);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn vselect(&mut self, mask: ValueId, then_val: ValueId, else_val: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.vselect(self.mb, bb, mask, then_val, else_val);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    // ---- Memory, Globals & Atomics ----
-
-    pub fn stack_alloc(&mut self, size: u32, align: u32) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stack_alloc(self.mb, bb, size, align);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn data_addr(&mut self, data: DataId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.data_addr(self.mb, bb, data);
-        self.attach_last_loc(bb);
-        v
-    }
-
     pub fn func_addr(&mut self, callee: impl Into<Callee>) -> ValueId {
         let bb = self.bb();
         let v = self.fb.func_addr(self.mb, bb, callee);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn tail_func_addr(&mut self, func: FuncId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.tail_func_addr(self.mb, bb, func);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn ptr_add(&mut self, base: ValueId, offset: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.ptr_add(self.mb, bb, base, offset);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn ptr_add_inbounds(&mut self, base: ValueId, offset: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.ptr_add_inbounds(self.mb, bb, base, offset);
         self.attach_last_loc(bb);
         v
     }
@@ -3031,13 +2709,6 @@ impl<'m> IrBuilder<'m> {
         self.load_with_attrs(ty, addr, MemAttrs::new().with_align(align))
     }
 
-    pub fn load_with_attrs(&mut self, ty: Type, addr: ValueId, attrs: MemAttrs) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.load(self.mb, bb, ty, addr, attrs);
-        self.attach_last_loc(bb);
-        v
-    }
-
     pub fn store(&mut self, ty: Type, addr: ValueId, val: ValueId) {
         self.store_with_attrs(ty, addr, val, MemAttrs::default());
     }
@@ -3045,80 +2716,6 @@ impl<'m> IrBuilder<'m> {
     pub fn store_aligned(&mut self, ty: Type, addr: ValueId, val: ValueId, align: u32) {
         self.store_with_attrs(ty, addr, val, MemAttrs::new().with_align(align));
     }
-
-    pub fn store_with_attrs(&mut self, ty: Type, addr: ValueId, val: ValueId, attrs: MemAttrs) {
-        let bb = self.bb();
-        self.fb.store(self.mb, bb, ty, addr, val, attrs);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn memcpy(&mut self, dst: ValueId, src: ValueId, len: ValueId) {
-        let bb = self.bb();
-        self.fb.memcpy(self.mb, bb, dst, src, len);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn memmove(&mut self, dst: ValueId, src: ValueId, len: ValueId) {
-        let bb = self.bb();
-        self.fb.memmove(self.mb, bb, dst, src, len);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn memset(&mut self, dst: ValueId, val: ValueId, len: ValueId) {
-        let bb = self.bb();
-        self.fb.memset(self.mb, bb, dst, val, len);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn atomic_load(&mut self, ty: Type, addr: ValueId, order: MemOrder) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.atomic_load(self.mb, bb, ty, addr, order);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn atomic_store(&mut self, ty: Type, addr: ValueId, val: ValueId, order: MemOrder) {
-        let bb = self.bb();
-        self.fb.atomic_store(self.mb, bb, ty, addr, val, order);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn atomic_rmw(
-        &mut self,
-        op: AtomicRmwOp,
-        addr: ValueId,
-        val: ValueId,
-        order: MemOrder,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.atomic_rmw(self.mb, bb, op, addr, val, order);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn atomic_cmpxchg(
-        &mut self,
-        addr: ValueId,
-        expected: ValueId,
-        desired: ValueId,
-        success: MemOrder,
-        failure: MemOrder,
-    ) -> (ValueId, ValueId) {
-        let bb = self.bb();
-        let v = self
-            .fb
-            .atomic_cmpxchg(self.mb, bb, addr, expected, desired, success, failure);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn fence(&mut self, order: MemOrder) {
-        let bb = self.bb();
-        self.fb.fence(self.mb, bb, order);
-        self.attach_last_loc(bb);
-    }
-
-    // ---- Calls ----
 
     pub fn call(&mut self, callee: impl Into<Callee>, args: Vec<ValueId>) -> Option<ValueId> {
         let bb = self.bb();
@@ -3148,214 +2745,6 @@ impl<'m> IrBuilder<'m> {
         v
     }
 
-    pub fn call_indirect(
-        &mut self,
-        callee_ptr: ValueId,
-        param_tys: Vec<Type>,
-        ret_tys: Vec<Type>,
-        args: Vec<ValueId>,
-    ) -> Vec<ValueId> {
-        let bb = self.bb();
-        let v = self
-            .fb
-            .call_indirect(self.mb, bb, callee_ptr, param_tys, ret_tys, args);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn call_indirect_with_attrs(
-        &mut self,
-        callee_ptr: ValueId,
-        param_tys: Vec<Type>,
-        param_attrs: Vec<Option<ParamAttr>>,
-        ret_tys: Vec<Type>,
-        args: Vec<ValueId>,
-    ) -> Vec<ValueId> {
-        let bb = self.bb();
-        let v = self.fb.call_indirect_with_attrs(
-            self.mb,
-            bb,
-            callee_ptr,
-            param_tys,
-            param_attrs,
-            ret_tys,
-            args,
-        );
-        self.attach_last_loc(bb);
-        v
-    }
-
-    // ---- SoA, Streams & Scoped Regions ----
-
-    pub fn soa_alloc(&mut self, schema: SoaId, count: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.soa_alloc(self.mb, bb, schema, count);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn soa_alloc_with(
-        &mut self,
-        schema: SoaId,
-        count: ValueId,
-        allocator: Option<ValueId>,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self
-            .fb
-            .soa_alloc_with(self.mb, bb, schema, count, allocator);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn soa_free(&mut self, table: ValueId) {
-        let bb = self.bb();
-        self.fb.soa_free(self.mb, bb, table);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn soa_free_with(&mut self, table: ValueId, deallocator: Option<ValueId>) {
-        let bb = self.bb();
-        self.fb.soa_free_with(self.mb, bb, table, deallocator);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn soa_load(
-        &mut self,
-        schema: SoaId,
-        field: u32,
-        table: ValueId,
-        index: ValueId,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.soa_load(self.mb, bb, schema, field, table, index);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn soa_store(
-        &mut self,
-        schema: SoaId,
-        field: u32,
-        table: ValueId,
-        index: ValueId,
-        val: ValueId,
-    ) {
-        let bb = self.bb();
-        self.fb
-            .soa_store(self.mb, bb, schema, field, table, index, val);
-        self.attach_last_loc(bb);
-    }
-
-    pub fn stream_slice(&mut self, elem: StreamElem, base: ValueId, len: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_slice(self.mb, bb, elem, base, len);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_soa(
-        &mut self,
-        schema: SoaId,
-        field: u32,
-        table: ValueId,
-        len: ValueId,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_soa(self.mb, bb, schema, field, table, len);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_range(&mut self, start: ValueId, end: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_range(self.mb, bb, start, end);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_map(&mut self, stream: ValueId, func: FuncId, env: Vec<ValueId>) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_map_env(self.mb, bb, stream, func, env);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_filter(&mut self, stream: ValueId, pred: FuncId, env: Vec<ValueId>) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_filter_env(self.mb, bb, stream, pred, env);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_reduce(
-        &mut self,
-        stream: ValueId,
-        init: ValueId,
-        func: FuncId,
-        env: Vec<ValueId>,
-    ) -> ValueId {
-        let bb = self.bb();
-        let v = self
-            .fb
-            .stream_reduce_env(self.mb, bb, stream, init, func, env);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_count_eq(&mut self, stream: ValueId, needle: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_count_eq(self.mb, bb, stream, needle);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_find_eq(&mut self, stream: ValueId, needle: ValueId) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.stream_find_eq(self.mb, bb, stream, needle);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn stream_find_any(&mut self, stream: ValueId, needles: Vec<ValueId>) -> ValueId {
-        let bb = self.bb();
-        let stream = self.ssa.resolve_val(stream);
-        let needles = needles
-            .into_iter()
-            .map(|n| self.ssa.resolve_val(n))
-            .collect();
-        let v = self.fb.stream_find_any(self.mb, bb, stream, needles);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn memcmp(&mut self, lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId {
-        let bb = self.bb();
-        let lhs = self.ssa.resolve_val(lhs);
-        let rhs = self.ssa.resolve_val(rhs);
-        let len = self.ssa.resolve_val(len);
-        let v = self.fb.memcmp(self.mb, bb, lhs, rhs, len);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn memeq(&mut self, lhs: ValueId, rhs: ValueId, len: ValueId) -> ValueId {
-        let bb = self.bb();
-        let lhs = self.ssa.resolve_val(lhs);
-        let rhs = self.ssa.resolve_val(rhs);
-        let len = self.ssa.resolve_val(len);
-        let v = self.fb.memeq(self.mb, bb, lhs, rhs, len);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn region_enter(&mut self) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.region_enter(self.mb, bb);
-        self.attach_last_loc(bb);
-        v
-    }
-
     /// Enters a lexical scoped region backed by custom overflow chunk allocator
     /// `(u64 /*align*/, u64 /*size*/) -> ptr` and deallocator `(ptr) -> void` function pointers
     /// (falling back to libc `malloc`/`free` if null at runtime).
@@ -3365,26 +2754,11 @@ impl<'m> IrBuilder<'m> {
         deallocator: ValueId,
     ) -> ValueId {
         let bb = self.bb();
-        let allocator = self.ssa.resolve_val(allocator);
-        let deallocator = self.ssa.resolve_val(deallocator);
         let v = self
             .fb
             .region_enter_with(self.mb, bb, Some(allocator), Some(deallocator));
         self.attach_last_loc(bb);
         v
-    }
-
-    pub fn region_alloc(&mut self, region: ValueId, size: ValueId, align: u32) -> ValueId {
-        let bb = self.bb();
-        let v = self.fb.region_alloc(self.mb, bb, region, size, align);
-        self.attach_last_loc(bb);
-        v
-    }
-
-    pub fn region_exit(&mut self, region: ValueId) {
-        let bb = self.bb();
-        self.fb.region_exit(self.mb, bb, region);
-        self.attach_last_loc(bb);
     }
 
     // ---- Terminators ----

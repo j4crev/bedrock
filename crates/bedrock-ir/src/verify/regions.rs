@@ -31,6 +31,56 @@ enum AllocProv {
     Unknown,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_region_store(
+    addr: ValueId,
+    val: ValueId,
+    prov: &[HashSet<ValueId>],
+    alloc_prov: &[AllocProv],
+    alloc_has_stored_ptrs: &mut HashSet<ValueId>,
+    stored_targets: &mut HashMap<ValueId, HashSet<ValueId>>,
+    alloc_stored_unknown: &mut HashSet<ValueId>,
+    region_any_stored_ptrs: &mut HashSet<ValueId>,
+    region_unknown_store: &mut HashSet<ValueId>,
+) -> bool {
+    let mut changed = false;
+    if prov[val.0 as usize].len() == 1 && prov[addr.0 as usize] == prov[val.0 as usize] {
+        let r = *prov[val.0 as usize].iter().next().unwrap();
+        if region_any_stored_ptrs.insert(r) {
+            changed = true;
+        }
+        match alloc_prov[addr.0 as usize].clone() {
+            AllocProv::Unknown | AllocProv::Bottom => {
+                if region_unknown_store.insert(r) {
+                    changed = true;
+                }
+            }
+            AllocProv::Known(dst_allocs) => {
+                let val_allocs = match &alloc_prov[val.0 as usize] {
+                    AllocProv::Known(s) => Some(s.clone()),
+                    AllocProv::Unknown | AllocProv::Bottom => None,
+                };
+                for a in dst_allocs {
+                    if alloc_has_stored_ptrs.insert(a) {
+                        changed = true;
+                    }
+                    if let Some(ref vas) = val_allocs {
+                        let entry = stored_targets.entry(a).or_default();
+                        for &va in vas {
+                            if entry.insert(va) {
+                                changed = true;
+                            }
+                        }
+                    } else if alloc_stored_unknown.insert(a) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn merge_must_region(dst: &mut MustRegion, src: MustRegion) -> bool {
     match (*dst, src) {
         (_, MustRegion::Uninit) => false,
@@ -166,42 +216,18 @@ pub(super) fn verify_scoped_regions(
                     Inst::Store { addr, val, .. }
                     | Inst::AtomicStore { addr, val, .. }
                     | Inst::AtomicRmw { addr, val, .. } => {
-                        if !prov[val.0 as usize].is_empty()
-                            && prov[val.0 as usize].len() == 1
-                            && prov[addr.0 as usize] == prov[val.0 as usize]
-                        {
-                            let r = *prov[val.0 as usize].iter().next().unwrap();
-                            if region_any_stored_ptrs.insert(r) {
-                                changed = true;
-                            }
-                            match alloc_prov[addr.0 as usize].clone() {
-                                AllocProv::Unknown | AllocProv::Bottom => {
-                                    if region_unknown_store.insert(r) {
-                                        changed = true;
-                                    }
-                                }
-                                AllocProv::Known(dst_allocs) => {
-                                    let val_allocs = match &alloc_prov[val.0 as usize] {
-                                        AllocProv::Known(s) => Some(s.clone()),
-                                        AllocProv::Unknown | AllocProv::Bottom => None,
-                                    };
-                                    for a in dst_allocs {
-                                        if alloc_has_stored_ptrs.insert(a) {
-                                            changed = true;
-                                        }
-                                        if let Some(ref vas) = val_allocs {
-                                            let entry = stored_targets.entry(a).or_default();
-                                            for &va in vas {
-                                                if entry.insert(va) {
-                                                    changed = true;
-                                                }
-                                            }
-                                        } else if alloc_stored_unknown.insert(a) {
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                            }
+                        if record_region_store(
+                            *addr,
+                            *val,
+                            &prov,
+                            &alloc_prov,
+                            &mut alloc_has_stored_ptrs,
+                            &mut stored_targets,
+                            &mut alloc_stored_unknown,
+                            &mut region_any_stored_ptrs,
+                            &mut region_unknown_store,
+                        ) {
+                            changed = true;
                         }
                         // `AtomicRmw` also loads the previous contents at `addr` into `dst`!
                         if let Inst::AtomicRmw { dst, .. } = inst {
@@ -237,42 +263,18 @@ pub(super) fn verify_scoped_regions(
                                 changed = true;
                             }
                         }
-                        if !prov[desired.0 as usize].is_empty()
-                            && prov[desired.0 as usize].len() == 1
-                            && prov[addr.0 as usize] == prov[desired.0 as usize]
-                        {
-                            let r = *prov[desired.0 as usize].iter().next().unwrap();
-                            if region_any_stored_ptrs.insert(r) {
-                                changed = true;
-                            }
-                            match alloc_prov[addr.0 as usize].clone() {
-                                AllocProv::Unknown | AllocProv::Bottom => {
-                                    if region_unknown_store.insert(r) {
-                                        changed = true;
-                                    }
-                                }
-                                AllocProv::Known(dst_allocs) => {
-                                    let val_allocs = match &alloc_prov[desired.0 as usize] {
-                                        AllocProv::Known(s) => Some(s.clone()),
-                                        AllocProv::Unknown | AllocProv::Bottom => None,
-                                    };
-                                    for a in dst_allocs {
-                                        if alloc_has_stored_ptrs.insert(a) {
-                                            changed = true;
-                                        }
-                                        if let Some(ref vas) = val_allocs {
-                                            let entry = stored_targets.entry(a).or_default();
-                                            for &va in vas {
-                                                if entry.insert(va) {
-                                                    changed = true;
-                                                }
-                                            }
-                                        } else if alloc_stored_unknown.insert(a) {
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                            }
+                        if record_region_store(
+                            *addr,
+                            *desired,
+                            &prov,
+                            &alloc_prov,
+                            &mut alloc_has_stored_ptrs,
+                            &mut stored_targets,
+                            &mut alloc_stored_unknown,
+                            &mut region_any_stored_ptrs,
+                            &mut region_unknown_store,
+                        ) {
+                            changed = true;
                         }
                         // `AtomicCmpxchg` loads old value into `dsts[0]`!
                         let tainted = addr_may_hold_region_ptrs(
@@ -572,7 +574,7 @@ pub(super) fn verify_scoped_regions(
                     }
                 }
             }
-            let mut propagate_target = |t: &BranchTarget| {
+            let propagate_target = |t: &BranchTarget| {
                 let dest = &func.blocks[t.block.0 as usize];
                 for (&arg, &param) in t.args.iter().zip(dest.params.iter()) {
                     let arg_mr = must_reg[arg.0 as usize];
@@ -596,29 +598,7 @@ pub(super) fn verify_scoped_regions(
                     }
                 }
             };
-            match &block.term {
-                Term::Br(t) => propagate_target(t),
-                Term::BrIf {
-                    then_target,
-                    else_target,
-                    ..
-                } => {
-                    propagate_target(then_target);
-                    propagate_target(else_target);
-                }
-                Term::Switch { default, cases, .. } => {
-                    propagate_target(default);
-                    for (_, t) in cases {
-                        propagate_target(t);
-                    }
-                }
-                Term::Ret(_)
-                | Term::TailCall { .. }
-                | Term::TailCallIndirect { .. }
-                | Term::Trap { .. }
-                | Term::Unreachable
-                | Term::Unterminated => {}
-            }
+            block.term.visit_targets(propagate_target);
         }
     }
 
@@ -858,7 +838,35 @@ pub(super) fn verify_scoped_regions(
                         }
                     }
                 }
-                Inst::StreamMap { stream, env, .. } | Inst::StreamFilter { stream, env, .. } => {
+                Inst::StreamMap { stream, env, .. }
+                | Inst::StreamFilter { stream, env, .. }
+                | Inst::StreamReduce { stream, env, .. } => {
+                    let is_reduce = matches!(inst, Inst::StreamReduce { .. });
+                    if let Inst::StreamReduce { init, .. } = inst {
+                        if !prov[init.0 as usize].is_empty() {
+                            errors.push(LocatedVerifyError {
+                                error: VerifyError::RegionEscape {
+                                    func: func.name.clone(),
+                                    block: bname.clone(),
+                                    detail: format!(
+                                        "region-allocated value {} cannot escape via `stream_reduce` init",
+                                        func.display_value(*init)
+                                    ),
+                                },
+                                site: inst_site,
+                            });
+                        }
+                    }
+                    let stage_label = if is_reduce {
+                        "`stream_reduce`"
+                    } else {
+                        "stream stage"
+                    };
+                    let cb_label = if is_reduce {
+                        "`stream_reduce`"
+                    } else {
+                        "stage"
+                    };
                     for &e in env {
                         if !prov[e.0 as usize].is_empty() {
                             errors.push(LocatedVerifyError {
@@ -866,7 +874,7 @@ pub(super) fn verify_scoped_regions(
                                     func: func.name.clone(),
                                     block: bname.clone(),
                                     detail: format!(
-                                        "region-allocated value {} cannot be captured in stream stage environment",
+                                        "region-allocated value {} cannot be captured in {stage_label} environment",
                                         func.display_value(e)
                                     ),
                                 },
@@ -889,61 +897,7 @@ pub(super) fn verify_scoped_regions(
                                 func: func.name.clone(),
                                 block: bname.clone(),
                                 detail: format!(
-                                    "stream {} over region memory containing stored region pointers cannot pass elements to stage callback",
-                                    func.display_value(*stream)
-                                ),
-                            },
-                            site: inst_site,
-                        });
-                    }
-                }
-                Inst::StreamReduce {
-                    stream, init, env, ..
-                } => {
-                    if !prov[init.0 as usize].is_empty() {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::RegionEscape {
-                                func: func.name.clone(),
-                                block: bname.clone(),
-                                detail: format!(
-                                    "region-allocated value {} cannot escape via `stream_reduce` init",
-                                    func.display_value(*init)
-                                ),
-                            },
-                            site: inst_site,
-                        });
-                    }
-                    for &e in env {
-                        if !prov[e.0 as usize].is_empty() {
-                            errors.push(LocatedVerifyError {
-                                error: VerifyError::RegionEscape {
-                                    func: func.name.clone(),
-                                    block: bname.clone(),
-                                    detail: format!(
-                                        "region-allocated value {} cannot be captured in `stream_reduce` environment",
-                                        func.display_value(e)
-                                    ),
-                                },
-                                site: inst_site,
-                            });
-                        }
-                    }
-                    if !addr_may_hold_region_ptrs(
-                        *stream,
-                        &prov,
-                        &alloc_prov,
-                        &alloc_has_stored_ptrs,
-                        &region_any_stored_ptrs,
-                        &region_unknown_store,
-                    )
-                    .is_empty()
-                    {
-                        errors.push(LocatedVerifyError {
-                            error: VerifyError::RegionEscape {
-                                func: func.name.clone(),
-                                block: bname.clone(),
-                                detail: format!(
-                                    "stream {} over region memory containing stored region pointers cannot pass elements to `stream_reduce` callback",
+                                    "stream {} over region memory containing stored region pointers cannot pass elements to {cb_label} callback",
                                     func.display_value(*stream)
                                 ),
                             },
@@ -1186,7 +1140,7 @@ pub(super) fn verify_musttail_stack_escape(
                     }
                 }
             }
-            let mut prop = |t: &BranchTarget| {
+            let prop = |t: &BranchTarget| {
                 let dest = &func.blocks[t.block.0 as usize];
                 for (&arg, &param) in t.args.iter().zip(dest.params.iter()) {
                     if stack_prov[arg.0 as usize] && !stack_prov[param.0 as usize] {
@@ -1195,24 +1149,7 @@ pub(super) fn verify_musttail_stack_escape(
                     }
                 }
             };
-            match &block.term {
-                Term::Br(t) => prop(t),
-                Term::BrIf {
-                    then_target,
-                    else_target,
-                    ..
-                } => {
-                    prop(then_target);
-                    prop(else_target);
-                }
-                Term::Switch { default, cases, .. } => {
-                    prop(default);
-                    for (_, t) in cases {
-                        prop(t);
-                    }
-                }
-                _ => {}
-            }
+            block.term.visit_targets(prop);
         }
     }
 

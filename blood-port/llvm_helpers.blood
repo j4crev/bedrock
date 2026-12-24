@@ -1,31 +1,21 @@
 namespace bedrock
 
-pub fn is_valid_c_symbol(s: str) -> bool {
+priv fn is_valid_ident_chars(s: str, allow_dot: bool) -> bool {
     let n = s.len()
-    if n == 0 { return false }
-    let b0 = s.byte(0)
-    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
-    if !first_ok { return false }
+    if n == 0 || !is_alpha(s.byte(0)) { return false }
     for i in 1..n {
         let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok { return false }
+        if !is_alnum(b) && !(allow_dot && b == '.') { return false }
     }
     true
 }
 
+pub fn is_valid_c_symbol(s: str) -> bool {
+    is_valid_ident_chars(s, false)
+}
+
 pub fn is_valid_ir_ident(s: str) -> bool {
-    let n = s.len()
-    if n == 0 { return false }
-    let b0 = s.byte(0)
-    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
-    if !first_ok { return false }
-    for i in 1..n {
-        let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
-        if !ok { return false }
-    }
-    true
+    is_valid_ident_chars(s, true)
 }
 
 /// Sanitizes an untrusted module/file stem so it cannot perform path traversal or flag injection.
@@ -34,8 +24,7 @@ pub fn sanitize_filename_component(s: str) -> str {
     let lim = if s.len() < 64u64 { s.len() } else { 64u64 }
     for i in 0..lim {
         let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        out.push_byte(if ok { b } else { '_' })
+        out.push_byte(if is_alnum(b) || b == '-' { b } else { '_' })
     }
     let raw = out.to_str() ?? ""
     let start: u64 = 0
@@ -46,21 +35,22 @@ pub fn sanitize_filename_component(s: str) -> str {
     raw[start..raw.len()].clone()
 }
 
-/// Escapes an arbitrary string for inclusion inside an LLVM double-quoted literal or metadata string.
-pub fn escape_llvm_str_contents(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
+priv fn push_llvm_escaped_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if b >= 0x20u8 && b <= 0x7eu8 && b != '"' && b != '\\' {
             out.push_byte(b)
         } else {
             out.push_byte('\\')
-            let hi = (b >> 4u8) & 15u8
-            let lo = b & 15u8
-            out.push_byte(if hi < 10 { '0' + hi } else { 'A' + (hi - 10u8) })
-            out.push_byte(if lo < 10 { '0' + lo } else { 'A' + (lo - 10u8) })
+            push_hex_byte_case(mut out, b, 'A')
         }
     }
+}
+
+/// Escapes an arbitrary string for inclusion inside an LLVM double-quoted literal or metadata string.
+pub fn escape_llvm_str_contents(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_llvm_escaped_bytes(mut out, s)
     out.to_str() ?? ""
 }
 
@@ -93,12 +83,10 @@ pub fn validate_target_ident(kind: str, s: str, allow_leading_sign: bool) fails 
         fail IrError { code: "E_INVALID_ARG", message: "invalid target $kind `$s`", span: .None }
     }
     let b0 = s.byte(0)
-    let is_alnum_u = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9') || b0 == '_'
-    let first_ok = if is_alnum_u {
+    let first_ok = if is_alnum(b0) {
         true
     } else if allow_leading_sign && (b0 == '+' || b0 == '-') && n > 1 {
-        let b1 = s.byte(1)
-        (b1 >= 'A' && b1 <= 'Z') || (b1 >= 'a' && b1 <= 'z') || (b1 >= '0' && b1 <= '9') || b1 == '_'
+        is_alnum(s.byte(1))
     } else {
         false
     }
@@ -107,8 +95,7 @@ pub fn validate_target_ident(kind: str, s: str, allow_leading_sign: bool) fails 
     }
     for i in 1..n {
         let b = s.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
-        if !ok {
+        if !is_alnum(b) && b != '-' && b != '.' {
             fail IrError { code: "E_INVALID_ARG", message: "invalid target $kind `$s`", span: .None }
         }
     }
@@ -127,8 +114,7 @@ pub fn validate_linker_name(linker: str) fails { IrError } {
     }
     for i in 0..n {
         let b = linker.byte(i)
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        if !ok {
+        if !is_alnum(b) && b != '-' {
             fail IrError { code: "E_INVALID_ARG", message: "invalid linker name `$linker` (must contain only ASCII letters, digits, `_`, or `-`)", span: .None }
         }
     }
@@ -217,6 +203,15 @@ pub fn llvm_ret_ty(rets: Vec<IrType>) -> str {
     out.to_str() ?? "void"
 }
 
+priv fn push_llvm_ptr_mods(mut out: std.bytes.Bytes, head: str, readonly: bool, writeonly: bool, nocapture: bool, nonnull: bool, deref: Option<u32>) {
+    out.push_str(head)
+    if readonly { out.push_str(" readonly") }
+    if writeonly { out.push_str(" writeonly") }
+    if nocapture { out.push_str(" nocapture") }
+    if nonnull { out.push_str(" nonnull") }
+    if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
+}
+
 pub fn push_llvm_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
     match attr {
         .ByVal { size, align } => {
@@ -226,19 +221,10 @@ pub fn push_llvm_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
             out.push_str(" sret(["); out.push_u64(size.to_u64()); out.push_str(" x i8]) align "); out.push_u64(align.to_u64())
         }
         .NoAlias { readonly, writeonly, nocapture, nonnull, deref } => {
-            out.push_str(" noalias")
-            if readonly { out.push_str(" readonly") }
-            if writeonly { out.push_str(" writeonly") }
-            if nocapture { out.push_str(" nocapture") }
-            if nonnull { out.push_str(" nonnull") }
-            if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
+            push_llvm_ptr_mods(mut out, " noalias", readonly, writeonly, nocapture, nonnull, deref)
         }
         .NoCapture { readonly, writeonly, nonnull, deref } => {
-            out.push_str(" nocapture")
-            if readonly { out.push_str(" readonly") }
-            if writeonly { out.push_str(" writeonly") }
-            if nonnull { out.push_str(" nonnull") }
-            if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
+            push_llvm_ptr_mods(mut out, " nocapture", readonly, writeonly, false, nonnull, deref)
         }
         .NoUndef => out.push_str(" noundef")
     }
@@ -263,18 +249,7 @@ pub fn push_llvm_fn_attrs(mut out: std.bytes.Bytes, attrs: FnAttrs) {
 }
 
 pub fn llvm_icmp_pred(op: IcmpOp) -> str {
-    match op {
-        .Eq => "eq"
-        .Ne => "ne"
-        .Slt => "slt"
-        .Sle => "sle"
-        .Sgt => "sgt"
-        .Sge => "sge"
-        .Ult => "ult"
-        .Ule => "ule"
-        .Ugt => "ugt"
-        .Uge => "uge"
-    }
+    op.name()
 }
 
 pub fn llvm_fcmp_pred(op: FcmpOp) -> str {
@@ -290,21 +265,11 @@ pub fn llvm_fcmp_pred(op: FcmpOp) -> str {
 
 pub fn llvm_int_bin_op(op: IntBinOp) -> str {
     match op {
-        .Add => "add"
-        .Sub => "sub"
-        .Mul => "mul"
-        .SDiv => "sdiv"
-        .UDiv => "udiv"
-        .SRem => "srem"
-        .URem => "urem"
-        .And => "and"
-        .Or => "or"
-        .Xor => "xor"
-        .Shl => "shl"
         .UShr => "lshr"
         .SShr => "ashr"
         .Rotl => "fshl"
         .Rotr => "fshr"
+        _ => op.name()
     }
 }
 
@@ -322,20 +287,7 @@ pub fn push_hex_u64_16(mut out: std.bytes.Bytes, v: u64) {
 
 pub fn push_llvm_c_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
     out.push_str("c\"")
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b >= 0x20u8 && b <= 0x7eu8 && b != '"' && b != '\\' {
-            out.push_byte(b)
-        } else {
-            out.push_byte('\\')
-            let hi = (b >> 4u8) & 15u8
-            let lo = b & 15u8
-            let hch: u8 = if hi < 10 { '0' + hi } else { 'A' + (hi - 10u8) }
-            let lch: u8 = if lo < 10 { '0' + lo } else { 'A' + (lo - 10u8) }
-            out.push_byte(hch)
-            out.push_byte(lch)
-        }
-    }
+    push_llvm_escaped_bytes(mut out, bytes)
     out.push_byte('"')
 }
 
@@ -355,27 +307,20 @@ pub fn push_llvm_iconst(mut out: std.bytes.Bytes, ty: IrType, value: Int128) {
     }
 }
 
+priv const DL_X86_64_LINUX: str = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+priv const DL_X86_64_DARWIN: str = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+priv const DL_AARCH64_LINUX: str = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+priv const DL_ARM64_DARWIN: str = "e-m:o-i64:64-i128:128-n32:64-S128"
+
 /// Returns LLVM data-layout string for standard Linux/macOS x86_64/aarch64 target triples.
 pub fn data_layout_for_triple(triple: str) -> Option<str> {
-    if triple.contains("x86_64") && triple.contains("linux") {
-        return .Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    }
-    if triple.contains("x86_64") && triple.contains("darwin") {
-        return .Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    }
-    if triple.contains("aarch64") && triple.contains("linux") {
-        return .Some("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128")
-    }
-    if (triple.contains("aarch64") || triple.contains("arm64")) && triple.contains("darwin") {
-        return .Some("e-m:o-i64:64-i128:128-n32:64-S128")
-    }
+    if triple.contains("x86_64") && triple.contains("linux") { return .Some(DL_X86_64_LINUX) }
+    if triple.contains("x86_64") && triple.contains("darwin") { return .Some(DL_X86_64_DARWIN) }
+    if triple.contains("aarch64") && triple.contains("linux") { return .Some(DL_AARCH64_LINUX) }
+    if (triple.contains("aarch64") || triple.contains("arm64")) && triple.contains("darwin") { return .Some(DL_ARM64_DARWIN) }
     .None
 }
 
 pub fn host_data_layout() -> str {
-    if std.os.target() is .MacOs {
-        "e-m:o-i64:64-i128:128-n32:64-S128"
-    } else {
-        "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-    }
+    if std.os.target() is .MacOs { DL_ARM64_DARWIN } else { DL_X86_64_LINUX }
 }

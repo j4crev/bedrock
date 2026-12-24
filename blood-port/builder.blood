@@ -49,14 +49,7 @@ pub fn ModuleBuilder.ensure_extern(
     params: Vec<IrType>,
     rets: Vec<IrType>,
 ) -> ExternId {
-    for i in 0..mb.module.externs.len() {
-        if mb.module.externs[i].symbol == sym {
-            return ExternId { id: i.to_u32() }
-        }
-    }
-    let attrs: Vec<Option<ParamAttr>> = []
-    for _ in 0..params.len() { attrs.push(.None) }
-    mb.declare_extern(sym, sym, params, attrs, rets, false)
+    mb.module.ensure_extern(sym, params, rets)
 }
 
 pub fn ModuleBuilder.declare_function(

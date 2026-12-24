@@ -49,6 +49,24 @@ static const char *MOD_MAIN =
     "    ret %r\n"
     "}\n";
 
+#define CHECK_OK_HAS(call_expr, out_ptr, diag_ptr, substr)                     \
+    do {                                                                       \
+        BedrockStatus _st = (call_expr);                                       \
+        assert(_st == BEDROCK_OK && (diag_ptr) == NULL && (out_ptr) != NULL);  \
+        if ((substr) != NULL) { assert(strstr((out_ptr), (substr)) != NULL); } \
+        bedrock_string_free((out_ptr));                                        \
+        (out_ptr) = NULL;                                                      \
+    } while (0)
+
+#define CHECK_ERR_HAS(call_expr, want_st, diag_ptr, substr)                    \
+    do {                                                                       \
+        BedrockStatus _st = (call_expr);                                       \
+        assert(_st == (want_st) && (diag_ptr) != NULL);                        \
+        if ((substr) != NULL) { assert(strstr((diag_ptr), (substr)) != NULL); }\
+        bedrock_string_free((diag_ptr));                                       \
+        (diag_ptr) = NULL;                                                     \
+    } while (0)
+
 int main(int argc, char **argv) {
     const char *out_bin = (argc > 1) ? argv[1] : "/tmp/bedrock_blood_c_fib";
     const char *cache_dir = (argc > 2) ? argv[2] : "/tmp/bedrock_blood_c_cache";
@@ -69,36 +87,28 @@ int main(int argc, char **argv) {
 
     /* 3. bedrock_check (invalid args, parse err, verify err, multi-module valid + link mismatch) */
     char *diag = NULL;
-    BedrockStatus st = bedrock_check(NULL, 0, &diag);
-    assert(st == BEDROCK_ERR_INVALID_ARG && diag != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_check(NULL, 0, &diag), BEDROCK_ERR_INVALID_ARG, diag, NULL);
     bedrock_string_free(NULL);
 
     BedrockModuleInput bad_parse = { "bad.brir", "not valid brir", 0 };
-    st = bedrock_check(&bad_parse, 1, &diag);
-    assert(st == BEDROCK_ERR_PARSE && diag != NULL && strstr(diag, "E_PARSE") != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_check(&bad_parse, 1, &diag), BEDROCK_ERR_PARSE, diag, "E_PARSE");
 
     BedrockModuleInput bad_verify = { "bad_ty.brir", "fn @f(%x: i64) -> i32 { entry: ret %x }", 0 };
-    st = bedrock_check(&bad_verify, 1, &diag);
-    assert(st == BEDROCK_ERR_VERIFY && diag != NULL && strstr(diag, "E_VERIFY_RET") != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_check(&bad_verify, 1, &diag), BEDROCK_ERR_VERIFY, diag, "E_VERIFY_RET");
 
     BedrockModuleInput mods[2] = {
         { "math.brir", MOD_MATH, 0 },
         { "main.brir", MOD_MAIN, 0 }
     };
     diag = (char *)0x1;
-    st = bedrock_check(mods, 2, &diag);
+    BedrockStatus st = bedrock_check(mods, 2, &diag);
     assert(st == BEDROCK_OK && diag == NULL);
 
     BedrockModuleInput bad_link[2] = {
         { "math.brir", MOD_MATH, 0 },
         { "bad_main.brir", "extern fn @fib(i32) -> i32\nexport fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }", 0 }
     };
-    st = bedrock_check(bad_link, 2, &diag);
-    assert(st == BEDROCK_ERR_VERIFY && diag != NULL && strstr(diag, "E_LINK_SIG") != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_check(bad_link, 2, &diag), BEDROCK_ERR_VERIFY, diag, "E_LINK_SIG");
 
     /* 4. bedrock_emit_ir */
     BedrockModuleInput fold_mod = {
@@ -107,9 +117,7 @@ int main(int argc, char **argv) {
         0
     };
     char *ir_out = NULL;
-    st = bedrock_emit_ir(&fold_mod, true, &ir_out, &diag);
-    assert(st == BEDROCK_OK && diag == NULL && ir_out != NULL && strstr(ir_out, "iconst i64 42") != NULL);
-    bedrock_string_free(ir_out);
+    CHECK_OK_HAS(bedrock_emit_ir(&fold_mod, true, &ir_out, &diag), ir_out, diag, "iconst i64 42");
 
     /* 5. bedrock_emit_llvm (with DWARF debug_info=true) */
     BedrockBuildOptions dbg_opts = opts;
@@ -150,21 +158,17 @@ int main(int argc, char **argv) {
 
     /* 9. bedrock_c_emit_extern_wrapper */
     char *wrap_brir = NULL;
-    st = bedrock_c_emit_extern_wrapper(BEDROCK_CABI_SYSV64, "call_pt", "c_sum_pt", "struct { i32, i32 }", "i64", NULL, &wrap_brir, &diag);
-    assert(st == BEDROCK_OK && diag == NULL && wrap_brir != NULL && strstr(wrap_brir, "export fn @call_pt") != NULL);
-    bedrock_string_free(wrap_brir);
+    CHECK_OK_HAS(bedrock_c_emit_extern_wrapper(BEDROCK_CABI_SYSV64, "call_pt", "c_sum_pt", "struct { i32, i32 }", "i64", NULL, &wrap_brir, &diag),
+                 wrap_brir, diag, "export fn @call_pt");
 
     /* 10. bedrock_c_emit_export_wrapper */
-    st = bedrock_c_emit_export_wrapper(BEDROCK_CABI_SYSV64, "c_make_pt", "internal_make_pt", "i64, i64", "struct { i64, i64 }", &wrap_brir, &diag);
-    assert(st == BEDROCK_OK && diag == NULL && wrap_brir != NULL && strstr(wrap_brir, "export fn @c_make_pt") != NULL);
-    bedrock_string_free(wrap_brir);
+    CHECK_OK_HAS(bedrock_c_emit_export_wrapper(BEDROCK_CABI_SYSV64, "c_make_pt", "internal_make_pt", "i64, i64", "struct { i64, i64 }", &wrap_brir, &diag),
+                 wrap_brir, diag, "export fn @c_make_pt");
 
 #ifdef BEDROCK_TEST_HOOKS
     /* 11. Trap-firewall check (enabled only in test-hook builds, excluded from release ABI) */
     diag = NULL;
-    st = bedrock_test_force_trap(&diag);
-    assert(st == BEDROCK_ERR_INTERNAL && diag != NULL && strstr(diag, "E_INTERNAL_TRAP") != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_test_force_trap(&diag), BEDROCK_ERR_INTERNAL, diag, "E_INTERNAL_TRAP");
 #endif
 
     /* 12. Security regression checks: small struct_size, linker injection, wrapper injection, DoS */
@@ -173,23 +177,21 @@ int main(int argc, char **argv) {
     small_opts.struct_size = 8u;
     ll_out = (char *)0x1;
     diag = (char *)0x1;
-    st = bedrock_emit_llvm(&mods[0], (const BedrockBuildOptions *)&small_opts, &ll_out, &diag);
-    assert(st == BEDROCK_ERR_INVALID_ARG && ll_out == NULL && diag != NULL && strstr(diag, "struct_size") != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_emit_llvm(&mods[0], (const BedrockBuildOptions *)&small_opts, &ll_out, &diag),
+                  BEDROCK_ERR_INVALID_ARG, diag, "struct_size");
+    assert(ll_out == NULL);
 
     BedrockBuildOptions bad_linker_opts = opts;
     bad_linker_opts.linker = "/tmp/evil_linker";
-    st = bedrock_emit_llvm(&mods[0], &bad_linker_opts, &ll_out, &diag);
-    assert(st == BEDROCK_ERR_INVALID_ARG && ll_out == NULL && diag != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_emit_llvm(&mods[0], &bad_linker_opts, &ll_out, &diag),
+                  BEDROCK_ERR_INVALID_ARG, diag, NULL);
 
-    st = bedrock_c_emit_extern_wrapper(BEDROCK_CABI_SYSV64, "bad() -> void {}", "puts", "ptr", "i32", NULL, &wrap_brir, &diag);
-    assert(st == BEDROCK_ERR_INVALID_ARG && wrap_brir == NULL && diag != NULL);
-    bedrock_string_free(diag);
+    CHECK_ERR_HAS(bedrock_c_emit_extern_wrapper(BEDROCK_CABI_SYSV64, "bad() -> void {}", "puts", "ptr", "i32", NULL, &wrap_brir, &diag),
+                  BEDROCK_ERR_INVALID_ARG, diag, NULL);
+    assert(wrap_brir == NULL);
 
-    st = bedrock_c_lower_sig(BEDROCK_CABI_SYSV64, "struct { [[struct {}; 4294967295]; 4294967295], i32 }", "void", false, &json, &diag);
-    assert(st == BEDROCK_OK && diag == NULL && json != NULL);
-    bedrock_string_free(json);
+    CHECK_OK_HAS(bedrock_c_lower_sig(BEDROCK_CABI_SYSV64, "struct { [[struct {}; 4294967295]; 4294967295], i32 }", "void", false, &json, &diag),
+                 json, diag, NULL);
 
     printf("ALL 12 BEDROCK.H C-API TESTS + SECURITY REGRESSIONS PASSED! (version=%s, struct_size=%u, multi_mod_fib(10)=55, cache_hit=2/2, trap_firewall=OK)\n",
            ver, opts.struct_size);

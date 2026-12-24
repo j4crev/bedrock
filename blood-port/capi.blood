@@ -55,12 +55,33 @@ pub struct CBuildStats {
     pub cached: u64
 }
 
+priv struct CapiErr {
+    status: i32
+    file: str
+    errs: Vec<IrError>
+}
+
+priv fn capi_invalid(msg: str) -> CapiErr {
+    CapiErr { status: STATUS_ERR_INVALID_ARG, file: "<capi>", errs: [IrError { code: "E_INVALID_ARG", message: msg.clone(), span: .None }] }
+}
+
+priv fn capi_from_ir(file: str, status: i32, err: IrError) -> CapiErr {
+    CapiErr { status, file: file.clone(), errs: [err.clone()] }
+}
+
+priv fn capi_from_driver(err: DriverError) -> CapiErr {
+    let status = if err.code == "E_IO" { STATUS_ERR_IO } else { STATUS_ERR_BACKEND }
+    CapiErr { status, file: "<capi>", errs: [IrError { code: err.code.clone(), message: err.message.clone(), span: .None }] }
+}
+
+priv fn CapiErr.emit(e: CapiErr, out_diag: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) -> i32 needs { CAlloc, std.Unsafe } {
+    let _ = write_out_str(out_diag, errors_to_json(e.file, e.errs))
+    e.status
+}
+
 priv fn alloc_c_str(s: str) -> std.ffi.MutPtr<u8> needs { CAlloc, std.Unsafe } {
     // Sanitize interior NUL bytes so returned C strings are never silently truncated.
-    let has_nul = for i in 0..s.len() {
-        if s.byte(i) == 0u8 { break true }
-    } else { false }
-    let clean: str = if has_nul {
+    let clean: str = if has_nul_byte(s) {
         let b = std.bytes.Bytes.new()
         for i in 0..s.len() {
             if s.byte(i) == 0u8 { b.push_str("\\u0000") } else { b.push_byte(s.byte(i)) }
@@ -86,8 +107,22 @@ priv fn write_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, s: s
     true
 }
 
+priv fn write_out_or_oom(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, s: str) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    if !write_out_str(out_slot, s) {
+        fail CapiErr {
+            status: STATUS_ERR_INTERNAL,
+            file: "<capi>",
+            errs: [IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }],
+        }
+    }
+}
+
 priv fn clear_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs { std.Unsafe } {
     if out_slot is .Some(slot) { slot.write(std.ffi.MutPtr.null()) }
+}
+
+priv fn require_out_slot(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, name: str) fails { CapiErr } {
+    if out_slot is .None { fail capi_invalid("`$name` must not be NULL") }
 }
 
 priv fn read_c_bytes(ptr: std.ffi.Ptr<u8>, explicit_len: u64) -> str needs { CAlloc, std.Unsafe } fails { IrError } {
@@ -100,16 +135,64 @@ priv fn read_c_bytes(ptr: std.ffi.Ptr<u8>, explicit_len: u64) -> str needs { CAl
     }
 }
 
+priv fn require_c_str(ptr: Option<std.ffi.Ptr<u8>>, name: str) -> str needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    let .Some(p) = ptr else { fail capi_invalid("`$name` must not be NULL") }
+    try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+}
+
+priv fn opt_c_str_or_empty(ptr: Option<std.ffi.Ptr<u8>>) -> str needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    let .Some(p) = ptr else { return "" }
+    try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+}
+
 priv fn read_opt_c_str(ptr: std.ffi.Ptr<u8>) -> Option<str> needs { CAlloc, std.Unsafe } fails { IrError } {
     if ptr.is_null() { return .None }
     let s = read_c_bytes(ptr, 0)?
     if s.is_empty() { .None } else { .Some(s) }
 }
 
+priv fn read_c_str_array(arr: std.ffi.Ptr<std.ffi.Ptr<u8>>, count: u64, field_name: str, count_name: str) -> Vec<str> needs { CAlloc, std.Unsafe } fails { IrError } {
+    let out: Vec<str> = []
+    if count > 0 {
+        if arr.is_null() {
+            fail IrError { code: "E_INVALID_ARG", message: "`options.$field_name` is NULL while `$count_name` > 0", span: .None }
+        }
+        for i in 0..count {
+            out.push(read_c_bytes(arr.read_at(i), 0)?)
+        }
+    }
+    out
+}
+
 priv fn read_module_input(m: CModuleInput, idx: u64) -> (str, str) needs { CAlloc, std.Unsafe } fails { IrError } {
     let name = read_opt_c_str(m.name)? ?? "module_${idx}.brir"
     let src = read_c_bytes(m.source, m.source_len)?
     (name, src)
+}
+
+priv fn read_modules_slice(modules: Option<std.ffi.Ptr<CModuleInput>>, module_count: std.ffi.CSize) -> Vec<(str, str)> needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    let count = module_count.to_u64()
+    let .Some(mods_ptr) = modules else { fail capi_invalid("`modules` must not be NULL") }
+    if count == 0 { fail capi_invalid("`module_count` must be > 0") }
+    let out: Vec<(str, str)> = []
+    for i in 0..count {
+        let pair = try { read_module_input(mods_ptr.read_at(i), i)? } catch {
+            IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span })
+        }
+        out.push(move pair)
+    }
+    out
+}
+
+priv fn read_single_module(module: Option<std.ffi.Ptr<CModuleInput>>) -> (str, str) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    let .Some(m_ptr) = module else { fail capi_invalid("`module` must not be NULL") }
+    try { read_module_input(m_ptr.read(), 0)? } catch {
+        IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span })
+    }
+}
+
+priv fn decode_cabi_capi(abi: u32) -> CAbi fails { CapiErr } {
+    try { decode_cabi(abi)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
 }
 
 priv fn decode_cabi(abi: u32) -> CAbi fails { IrError } {
@@ -170,22 +253,8 @@ priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> Bui
     if (bopts.pgo_mode is .Use) && (bopts.pgo_path is .None) {
         fail IrError { code: "E_INVALID_ARG", message: "`options.pgo_path` must be non-empty when `pgo_mode == BEDROCK_PGO_USE`", span: .None }
     }
-    if opt.features_count > 0 {
-        if opt.features.is_null() {
-            fail IrError { code: "E_INVALID_ARG", message: "`options.features` is NULL while `features_count` > 0", span: .None }
-        }
-        for i in 0..opt.features_count {
-            bopts.features.push(read_c_bytes(opt.features.read_at(i), 0)?)
-        }
-    }
-    if opt.extra_link_args_count > 0 {
-        if opt.extra_link_args.is_null() {
-            fail IrError { code: "E_INVALID_ARG", message: "`options.extra_link_args` is NULL while `extra_link_args_count` > 0", span: .None }
-        }
-        for i in 0..opt.extra_link_args_count {
-            bopts.extra_link_args.push(read_c_bytes(opt.extra_link_args.read_at(i), 0)?)
-        }
-    }
+    bopts.features = read_c_str_array(opt.features, opt.features_count, "features", "features_count")?
+    bopts.extra_link_args = read_c_str_array(opt.extra_link_args, opt.extra_link_args_count, "extra_link_args", "extra_link_args_count")?
     validate_build_options(bopts)?
     bopts
 }
@@ -228,6 +297,15 @@ pub fn bedrock_build_options_default() -> CBuildOptions {
 
 // ---- Trap-firewall-shimmed exports (wrapped in capi_shim.c) ----
 
+priv fn check_impl(modules: Option<std.ffi.Ptr<CModuleInput>>, module_count: std.ffi.CSize) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    let inputs = read_modules_slice(modules, module_count)?
+    try { let _ = check_modules_sources(inputs)? } catch {
+        CheckFailure { file, errs, is_parse } => {
+            fail CapiErr { status: if is_parse { STATUS_ERR_PARSE } else { STATUS_ERR_VERIFY }, file, errs }
+        }
+    }
+}
+
 @export("blood_bedrock_check")
 pub fn blood_bedrock_check(
     modules: Option<std.ffi.Ptr<CModuleInput>>,
@@ -236,45 +314,27 @@ pub fn blood_bedrock_check(
 ) -> i32 {
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_diagnostics_json)
-        let count = module_count.to_u64()
-        let .Some(mods_ptr) = modules else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`modules` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        if count == 0 {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module_count` must be > 0", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let parsed_all: Vec<Module> = []
-        for i in 0..count {
-            let (name, src) = try { read_module_input(mods_ptr.read_at(i), i)? } catch {
-                IrError { code, message, span } => {
-                    write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                    return STATUS_ERR_INVALID_ARG
-                }
-            }
-            let parsed = try { parse_module(src)? } catch {
-                IrError { code, message, span } => {
-                    write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
-                    return STATUS_ERR_PARSE
-                }
-            }
-            let verrs = verify_module_all(parsed)
-            if !verrs.is_empty() {
-                write_out_str(out_diagnostics_json, errors_to_json(name, verrs))
-                return STATUS_ERR_VERIFY
-            }
-            parsed_all.push(move parsed)
-        }
-        if parsed_all.len() > 1 {
-            let lerrs = verify_modules_link(parsed_all)
-            if !lerrs.is_empty() {
-                write_out_str(out_diagnostics_json, errors_to_json("<link>", lerrs))
-                return STATUS_ERR_VERIFY
-            }
-        }
-        STATUS_OK
+        try { check_impl(modules, module_count)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn emit_ir_impl(module: Option<std.ffi.Ptr<CModuleInput>>, optimize: bool, out_ir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_ir, "out_ir")?
+    let (name, src) = read_single_module(module)?
+    let mods = try { check_modules_sources([(name.clone(), src)])? } catch {
+        CheckFailure { file, errs, is_parse } => {
+            fail CapiErr { status: if is_parse { STATUS_ERR_PARSE } else { STATUS_ERR_VERIFY }, file, errs }
+        }
+    }
+    let parsed = mods[0]
+    if optimize {
+        optimize_module(mut parsed)
+        let post = verify_module_all(parsed)
+        if !post.is_empty() {
+            fail CapiErr { status: STATUS_ERR_VERIFY, file: name, errs: move post }
+        }
+    }
+    write_out_or_oom(out_ir, format_module(parsed))?
 }
 
 @export("blood_bedrock_emit_ir")
@@ -287,45 +347,26 @@ pub fn blood_bedrock_emit_ir(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_ir)
         clear_out_str(out_diagnostics_json)
-        if out_ir is .None {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_ir` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let .Some(m_ptr) = module else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let (name, src) = try { read_module_input(m_ptr.read(), 0)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return STATUS_ERR_INVALID_ARG
-            }
-        }
-        let parsed = try { parse_module(src)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
-                return STATUS_ERR_PARSE
-            }
-        }
-        let verrs = verify_module_all(parsed)
-        if !verrs.is_empty() {
-            write_out_str(out_diagnostics_json, errors_to_json(name, verrs))
-            return STATUS_ERR_VERIFY
-        }
-        if optimize {
-            optimize_module(mut parsed)
-            let post = verify_module_all(parsed)
-            if !post.is_empty() {
-                write_out_str(out_diagnostics_json, errors_to_json(name, post))
-                return STATUS_ERR_VERIFY
-            }
-        }
-        if !write_out_str(out_ir, format_module(parsed)) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        try { emit_ir_impl(module, optimize, out_ir)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn emit_llvm_impl(
+    module: Option<std.ffi.Ptr<CModuleInput>>,
+    options: Option<std.ffi.Ptr<CBuildOptions>>,
+    out_llvm: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_llvm, "out_llvm")?
+    let (name, src) = read_single_module(module)?
+    let bopts = try { decode_build_options(options)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    bopts.module_name = name.clone()
+    let ll = try { pipeline_emit_llvm_with_options(src, bopts)? } catch {
+        IrError { code, message, span } => {
+            let st = if code.starts_with("E_VERIFY") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
+            fail capi_from_ir(name, st, IrError { code, message, span })
+        }
+    }
+    write_out_or_oom(out_llvm, ll)?
 }
 
 @export("blood_bedrock_emit_llvm")
@@ -338,39 +379,30 @@ pub fn blood_bedrock_emit_llvm(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_llvm)
         clear_out_str(out_diagnostics_json)
-        if out_llvm is .None {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_llvm` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
+        try { emit_llvm_impl(module, options, out_llvm)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
+    }
+}
+
+priv fn build_impl(
+    modules: Option<std.ffi.Ptr<CModuleInput>>,
+    module_count: std.ffi.CSize,
+    output_path: Option<std.ffi.Ptr<u8>>,
+    options: Option<std.ffi.Ptr<CBuildOptions>>,
+    out_stats: Option<std.ffi.MutPtr<CBuildStats>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CAlloc, std.Unsafe } fails { CapiErr } {
+    if out_stats is .Some(st_ptr) { st_ptr.write(CBuildStats { compiled: 0u64, cached: 0u64 }) }
+    let mod_inputs = read_modules_slice(modules, module_count)?
+    let out_path = require_c_str(output_path, "output_path")?
+    let bopts = try { decode_build_options(options)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    let stats = try { build_modules_native(mod_inputs, out_path, bopts)? } catch {
+        IrError { code, message, span } => {
+            let st = if code.starts_with("E_VERIFY") || code.starts_with("E_LINK") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
+            fail capi_from_ir("<capi>", st, IrError { code, message, span })
         }
-        let .Some(m_ptr) = module else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let bopts = try { decode_build_options(options)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return STATUS_ERR_INVALID_ARG
-            }
-        }
-        let (name, src) = try { read_module_input(m_ptr.read(), 0)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return STATUS_ERR_INVALID_ARG
-            }
-        }
-        bopts.module_name = name.clone()
-        let ll = try { pipeline_emit_llvm_with_options(src, bopts)? } catch {
-            IrError { code, message, span } => {
-                let st = if code.starts_with("E_VERIFY") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
-                write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
-                return st
-            }
-        }
-        if !write_out_str(out_llvm, ll) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        DriverError { code, message } => fail capi_from_driver(DriverError { code, message })
+    }
+    if out_stats is .Some(st_ptr) {
+        st_ptr.write(CBuildStats { compiled: stats.compiled, cached: stats.cached })
     }
 }
 
@@ -385,63 +417,16 @@ pub fn blood_bedrock_build(
 ) -> i32 {
     provide { std.sys.Host, CAlloc, std.Unsafe } {
         clear_out_str(out_diagnostics_json)
-        if out_stats is .Some(st_ptr) {
-            st_ptr.write(CBuildStats { compiled: 0u64, cached: 0u64 })
-        }
-        let count = module_count.to_u64()
-        let .Some(mods_ptr) = modules else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`modules` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        if count == 0 {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module_count` must be > 0", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let .Some(out_path_ptr) = output_path else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`output_path` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let out_path = try { read_c_bytes(out_path_ptr, 0)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return STATUS_ERR_INVALID_ARG
-            }
-        }
-        let bopts = try { decode_build_options(options)? } catch {
-            IrError { code, message, span } => {
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return STATUS_ERR_INVALID_ARG
-            }
-        }
-        let mod_inputs: Vec<(str, str)> = []
-        for i in 0..count {
-            let pair = try { read_module_input(mods_ptr.read_at(i), i)? } catch {
-                IrError { code, message, span } => {
-                    write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                    return STATUS_ERR_INVALID_ARG
-                }
-            }
-            mod_inputs.push(move pair)
-        }
-
-        let stats = try { build_modules_native(mod_inputs, out_path, bopts)? } catch {
-            IrError { code, message, span } => {
-                let st = if code.starts_with("E_VERIFY") || code.starts_with("E_LINK") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
-                return st
-            }
-            DriverError { code, message } => {
-                let st = if code == "E_IO" { STATUS_ERR_IO } else { STATUS_ERR_BACKEND }
-                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span: .None }))
-                return st
-            }
-        }
-
-        if out_stats is .Some(st_ptr) {
-            st_ptr.write(CBuildStats { compiled: stats.compiled, cached: stats.cached })
-        }
-        STATUS_OK
+        try { build_impl(modules, module_count, output_path, options, out_stats)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn c_layout_impl(abi: u32, type_spec: Option<std.ffi.Ptr<u8>>, out_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_json, "out_json")?
+    let cabi = decode_cabi_capi(abi)?
+    let spec = require_c_str(type_spec, "type_spec")?
+    let json = try { compute_c_layout_json(cabi, spec)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    write_out_or_oom(out_json, json)?
 }
 
 @export("blood_bedrock_c_layout")
@@ -454,29 +439,23 @@ pub fn blood_bedrock_c_layout(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_json)
         clear_out_str(out_diagnostics_json)
-        if out_json is .None {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_json` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let cabi = try { decode_cabi(abi)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        let .Some(ts_ptr) = type_spec else {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`type_spec` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let spec = try { read_c_bytes(ts_ptr, 0)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        let json = try { compute_c_layout_json(cabi, spec)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        if !write_out_str(out_json, json) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        try { c_layout_impl(abi, type_spec, out_json)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn c_lower_sig_impl(
+    abi: u32,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    variadic: bool,
+    out_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_json, "out_json")?
+    let cabi = decode_cabi_capi(abi)?
+    let p_str = opt_c_str_or_empty(params_spec)?
+    let r_str = opt_c_str_or_empty(ret_spec)?
+    let json = try { compute_c_lower_sig_json(cabi, p_str, r_str, variadic)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    write_out_or_oom(out_json, json)?
 }
 
 @export("blood_bedrock_c_lower_sig")
@@ -491,32 +470,30 @@ pub fn blood_bedrock_c_lower_sig(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_json)
         clear_out_str(out_diagnostics_json)
-        if out_json is .None {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_json` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let cabi = try { decode_cabi(abi)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        let p_str = if params_spec is .Some(p) {
-            try { read_c_bytes(p, 0)? } catch {
-                IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-            }
-        } else { "" }
-        let r_str = if ret_spec is .Some(r) {
-            try { read_c_bytes(r, 0)? } catch {
-                IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-            }
-        } else { "" }
-        let json = try { compute_c_lower_sig_json(cabi, p_str, r_str, variadic)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        if !write_out_str(out_json, json) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        try { c_lower_sig_impl(abi, params_spec, ret_spec, variadic, out_json)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn c_emit_extern_wrapper_impl(
+    abi: u32,
+    wrapper_name: Option<std.ffi.Ptr<u8>>,
+    c_symbol: Option<std.ffi.Ptr<u8>>,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    variadic_arg_specs: Option<std.ffi.Ptr<u8>>,
+    out_brir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_brir, "out_brir")?
+    let cabi = decode_cabi_capi(abi)?
+    let wn = require_c_str(wrapper_name, "wrapper_name")?
+    let cs = require_c_str(c_symbol, "c_symbol")?
+    let ps = opt_c_str_or_empty(params_spec)?
+    let rs = opt_c_str_or_empty(ret_spec)?
+    let vs: Option<str> = if variadic_arg_specs is .Some(v) {
+        .Some(try { read_c_bytes(v, 0)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) })
+    } else { .None }
+    let brir = try { emit_c_extern_wrapper_brir(cabi, wn, cs, ps, rs, vs)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    write_out_or_oom(out_brir, brir)?
 }
 
 @export("blood_bedrock_c_emit_extern_wrapper")
@@ -533,37 +510,26 @@ pub fn blood_bedrock_c_emit_extern_wrapper(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_brir)
         clear_out_str(out_diagnostics_json)
-        if out_brir is .None {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_brir` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let cabi = try { decode_cabi(abi)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        let .Some(wn_p) = wrapper_name else {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`wrapper_name` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let .Some(cs_p) = c_symbol else {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`c_symbol` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let wn = try { read_c_bytes(wn_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
-        let cs = try { read_c_bytes(cs_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
-        let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
-        let rs = if ret_spec is .Some(r) { try { read_c_bytes(r, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
-        let vs: Option<str> = if variadic_arg_specs is .Some(v) {
-            .Some(try { read_c_bytes(v, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } })
-        } else { .None }
-        let brir = try { emit_c_extern_wrapper_brir(cabi, wn, cs, ps, rs, vs)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        if !write_out_str(out_brir, brir) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        try { c_emit_extern_wrapper_impl(abi, wrapper_name, c_symbol, params_spec, ret_spec, variadic_arg_specs, out_brir)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
+}
+
+priv fn c_emit_export_wrapper_impl(
+    abi: u32,
+    export_c_symbol: Option<std.ffi.Ptr<u8>>,
+    internal_fn_name: Option<std.ffi.Ptr<u8>>,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    out_brir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) needs { CAlloc, std.Unsafe } fails { CapiErr } {
+    require_out_slot(out_brir, "out_brir")?
+    let cabi = decode_cabi_capi(abi)?
+    let es = require_c_str(export_c_symbol, "export_c_symbol")?
+    let inf = require_c_str(internal_fn_name, "internal_fn_name")?
+    let ps = opt_c_str_or_empty(params_spec)?
+    let rs = opt_c_str_or_empty(ret_spec)?
+    let brir = try { emit_c_export_wrapper_brir(cabi, es, inf, ps, rs)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    write_out_or_oom(out_brir, brir)?
 }
 
 @export("blood_bedrock_c_emit_export_wrapper")
@@ -579,33 +545,7 @@ pub fn blood_bedrock_c_emit_export_wrapper(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_brir)
         clear_out_str(out_diagnostics_json)
-        if out_brir is .None {
-            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_brir` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let cabi = try { decode_cabi(abi)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        let .Some(es_p) = export_c_symbol else {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`export_c_symbol` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let .Some(in_p) = internal_fn_name else {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`internal_fn_name` must not be NULL", span: .None }))
-            return STATUS_ERR_INVALID_ARG
-        }
-        let es = try { read_c_bytes(es_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
-        let inf = try { read_c_bytes(in_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
-        let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
-        let rs = if ret_spec is .Some(r) { try { read_c_bytes(r, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
-        let brir = try { emit_c_export_wrapper_brir(cabi, es, inf, ps, rs)? } catch {
-            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
-        }
-        if !write_out_str(out_brir, brir) {
-            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
-            return STATUS_ERR_INTERNAL
-        }
-        STATUS_OK
+        try { c_emit_export_wrapper_impl(abi, export_c_symbol, internal_fn_name, params_spec, ret_spec, out_brir)?; STATUS_OK } catch { CapiErr { status, file, errs } => CapiErr { status, file, errs }.emit(out_diagnostics_json) }
     }
 }
 

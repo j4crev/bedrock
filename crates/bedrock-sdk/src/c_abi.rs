@@ -110,7 +110,7 @@ pub struct LoweredCSig {
     pub param_modes: Vec<CAbiPassMode>,
 }
 
-fn checked_align_up(offset: u32, align: u32) -> Option<u32> {
+pub(crate) fn checked_align_up(offset: u32, align: u32) -> Option<u32> {
     debug_assert!(align.is_power_of_two());
     let off = offset as u64;
     let al = align as u64;
@@ -180,7 +180,8 @@ impl CType {
             .expect("CType::layout overflowed u32")
     }
 
-    fn as_scalar_ir(&self) -> Option<Type> {
+    /// Returns the corresponding Bedrock scalar [`Type`] if this is a scalar C type.
+    pub fn as_scalar_ir(&self) -> Option<Type> {
         match self {
             CType::Bool => Some(Type::Bool),
             CType::I8 => Some(Type::I8),
@@ -391,15 +392,7 @@ fn classify_sysv64_aggregate(ty: &CType, is_return: bool) -> CAbiPassMode {
         let used = eb_used[eb];
         match cls {
             SysVClass::NoClass => {}
-            SysVClass::Integer => {
-                let reg_ty = match rem {
-                    1 => Type::U8,
-                    2 => Type::U16,
-                    3 | 4 => Type::U32,
-                    _ => Type::U64,
-                };
-                regs.push(reg_ty);
-            }
+            SysVClass::Integer => regs.push(int_reg_type_for_bytes(rem)),
             SysVClass::Sse => {
                 // Single 4-byte float in this eightbyte maps to `f32` (ignoring struct tail padding);
                 // an 8-byte `f64` or packed `{ f32, f32 }` uses the low 64 bits of an XMM register (`f64`).
@@ -530,38 +523,64 @@ fn classify_aapcs64_aggregate(ty: &CType, is_return: bool) -> CAbiPassMode {
 
     // Non-HFA composite <= 16 bytes is passed/returned in 1 or 2 general-purpose registers.
     if layout.size <= 8 {
-        let reg_ty = match layout.size {
-            1 => Type::U8,
-            2 => Type::U16,
-            3 | 4 => Type::U32,
-            _ => Type::U64,
-        };
-        CAbiPassMode::Direct(vec![reg_ty])
+        CAbiPassMode::Direct(vec![int_reg_type_for_bytes(layout.size)])
     } else {
         CAbiPassMode::Direct(vec![Type::U64, Type::U64])
     }
 }
 
-/// Classifies how a C parameter of type `ty` is passed across a C-ABI call boundary.
-pub fn classify_param(ty: &CType, abi: CAbi) -> CAbiPassMode {
+fn int_reg_type_for_bytes(bytes: u32) -> Type {
+    match bytes {
+        1 => Type::U8,
+        2 => Type::U16,
+        3 | 4 => Type::U32,
+        _ => Type::U64,
+    }
+}
+
+fn promote_c_variadic_type(ty: &CType, scalar: Type) -> Type {
+    match ty {
+        CType::F32 => Type::F64,
+        CType::I8 | CType::I16 | CType::U8 | CType::U16 | CType::Bool => Type::I32,
+        _ => scalar,
+    }
+}
+
+fn promote_c_variadic_scalar(b: &mut IrBuilder<'_>, c_ty: &CType, v: ValueId) -> ValueId {
+    match c_ty {
+        CType::F32 => b.fpext(Type::F64, v),
+        CType::I8 | CType::I16 => b.sext(Type::I32, v),
+        CType::U8 | CType::U16 | CType::Bool => b.zext(Type::I32, v),
+        _ => v,
+    }
+}
+
+fn direct_reg_span(offsets: &[(u32, Type)]) -> u32 {
+    offsets
+        .iter()
+        .map(|&(off, ty)| off + ty.byte_size().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+fn classify_c_type(ty: &CType, abi: CAbi, is_return: bool) -> CAbiPassMode {
     if let Some(scalar) = ty.as_scalar_ir() {
         return CAbiPassMode::Direct(vec![scalar]);
     }
     match abi {
-        CAbi::SysV64 => classify_sysv64_aggregate(ty, false),
-        CAbi::Aapcs64 | CAbi::Aapcs64Darwin => classify_aapcs64_aggregate(ty, false),
+        CAbi::SysV64 => classify_sysv64_aggregate(ty, is_return),
+        CAbi::Aapcs64 | CAbi::Aapcs64Darwin => classify_aapcs64_aggregate(ty, is_return),
     }
+}
+
+/// Classifies how a C parameter of type `ty` is passed across a C-ABI call boundary.
+pub fn classify_param(ty: &CType, abi: CAbi) -> CAbiPassMode {
+    classify_c_type(ty, abi, false)
 }
 
 /// Classifies how a C return value of type `ty` is returned across a C-ABI call boundary.
 pub fn classify_return(ty: &CType, abi: CAbi) -> CAbiPassMode {
-    if let Some(scalar) = ty.as_scalar_ir() {
-        return CAbiPassMode::Direct(vec![scalar]);
-    }
-    match abi {
-        CAbi::SysV64 => classify_sysv64_aggregate(ty, true),
-        CAbi::Aapcs64 | CAbi::Aapcs64Darwin => classify_aapcs64_aggregate(ty, true),
-    }
+    classify_c_type(ty, abi, true)
 }
 
 fn lower_param_with_regs(
@@ -575,12 +594,7 @@ fn lower_param_with_regs(
     // at 8-byte slots (no GP/FP register allocation, no `byval`, no `IndirectPadded`).
     if is_variadic && abi == CAbi::Aapcs64Darwin {
         if let Some(scalar) = p.as_scalar_ir() {
-            let promoted = match p {
-                CType::F32 => Type::F64,
-                CType::I8 | CType::I16 | CType::U8 | CType::U16 | CType::Bool => Type::I32,
-                _ => scalar,
-            };
-            return CAbiPassMode::Direct(vec![promoted]);
+            return CAbiPassMode::Direct(vec![promote_c_variadic_type(p, scalar)]);
         }
         return match classify_aapcs64_aggregate(p, false) {
             CAbiPassMode::Ignore => CAbiPassMode::Ignore,
@@ -599,11 +613,7 @@ fn lower_param_with_regs(
 
     if let Some(scalar) = p.as_scalar_ir() {
         let effective = if is_variadic {
-            match p {
-                CType::F32 => Type::F64,
-                CType::I8 | CType::I16 | CType::U8 | CType::U16 | CType::Bool => Type::I32,
-                _ => scalar,
-            }
+            promote_c_variadic_type(p, scalar)
         } else {
             scalar
         };
@@ -930,6 +940,27 @@ impl From<&CExternFn> for Callee {
     }
 }
 
+fn declare_c_extern_impl(
+    mb: &mut ModuleBuilder,
+    name: impl Into<String>,
+    symbol: impl Into<String>,
+    params: &[CType],
+    ret: Option<&CType>,
+    abi: CAbi,
+    variadic: bool,
+) -> (ExternId, LoweredCSig) {
+    let sig = lower_c_signature(params, ret, abi);
+    let id = mb.declare_extern_full(
+        name,
+        symbol,
+        sig.params.clone(),
+        sig.param_attrs.clone(),
+        variadic,
+        sig.rets.clone(),
+    );
+    (id, sig)
+}
+
 /// Declares an `extern fn` in `mb` whose signature is lowered from C types via [`lower_c_signature`].
 pub fn declare_c_extern(
     mb: &mut ModuleBuilder,
@@ -939,16 +970,7 @@ pub fn declare_c_extern(
     ret: Option<&CType>,
     abi: CAbi,
 ) -> (ExternId, LoweredCSig) {
-    let sig = lower_c_signature(params, ret, abi);
-    let id = mb.declare_extern_full(
-        name,
-        symbol,
-        sig.params.clone(),
-        sig.param_attrs.clone(),
-        false,
-        sig.rets.clone(),
-    );
-    (id, sig)
+    declare_c_extern_impl(mb, name, symbol, params, ret, abi, false)
 }
 
 /// Declares a variadic `extern fn` in `mb` whose fixed parameters and return type are lowered
@@ -961,16 +983,7 @@ pub fn declare_c_variadic_extern(
     ret: Option<&CType>,
     abi: CAbi,
 ) -> (ExternId, LoweredCSig) {
-    let sig = lower_c_signature(fixed_params, ret, abi);
-    let id = mb.declare_extern_full(
-        name,
-        symbol,
-        sig.params.clone(),
-        sig.param_attrs.clone(),
-        true,
-        sig.rets.clone(),
-    );
-    (id, sig)
+    declare_c_extern_impl(mb, name, symbol, fixed_params, ret, abi, true)
 }
 
 /// Declares a Bedrock `fn` matching the C ABI for `(params, ret)` under `abi`, ready to be
@@ -1088,9 +1101,9 @@ pub fn emit_c_ret(
         (CAbiPassMode::Ignore, _) | (_, None) => b.ret_void(),
         (CAbiPassMode::Indirect(ParamAttr::SRet { size, .. }), Some(_)) => {
             let dst = sret_ptr.expect("emit_c_ret: sret_ptr required for SRet return");
-            let src = match ret_val.expect("emit_c_ret: ret_val required for SRet return") {
-                CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
-            };
+            let src = ret_val
+                .expect("emit_c_ret: ret_val required for SRet return")
+                .raw_value();
             if *size > 0 {
                 let len = b.iconst(Type::U64, *size as i64);
                 b.memcpy(dst, src, len);
@@ -1106,6 +1119,14 @@ pub fn emit_c_ret(
     }
 }
 
+impl CArgValue {
+    fn raw_value(self) -> ValueId {
+        match self {
+            CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
+        }
+    }
+}
+
 /// Applies C standard default argument promotions (`f32 -> f64`, `bool`/`i8`/`u8`/`i16`/`u16` ->
 /// `i32`) to a variadic C argument and packs it for a variadic `call`.
 pub fn promote_c_variadic_arg(
@@ -1115,13 +1136,7 @@ pub fn promote_c_variadic_arg(
     abi: CAbi,
 ) -> Vec<ValueId> {
     if let (Some(_), CArgValue::Scalar(v)) = (c_ty.as_scalar_ir(), arg) {
-        let promoted = match c_ty {
-            CType::F32 => b.fpext(Type::F64, v),
-            CType::I8 | CType::I16 => b.sext(Type::I32, v),
-            CType::U8 | CType::U16 | CType::Bool => b.zext(Type::I32, v),
-            _ => v,
-        };
-        return vec![promoted];
+        return vec![promote_c_variadic_scalar(b, c_ty, v)];
     }
     let mode = classify_param(c_ty, abi);
     pack_c_arg(b, c_ty, arg, &mode, abi)
@@ -1160,16 +1175,9 @@ pub fn pack_c_arg(
 ) -> Vec<ValueId> {
     match mode {
         CAbiPassMode::Ignore => Vec::new(),
-        CAbiPassMode::Indirect(_) => {
-            let ptr = match arg {
-                CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
-            };
-            vec![ptr]
-        }
+        CAbiPassMode::Indirect(_) => vec![arg.raw_value()],
         CAbiPassMode::IndirectPadded { pad_regs, .. } => {
-            let ptr = match arg {
-                CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
-            };
+            let ptr = arg.raw_value();
             let mut out = Vec::with_capacity(pad_regs.len() + 1);
             for &pt in pad_regs {
                 let dummy = if pt.is_float() {
@@ -1183,9 +1191,7 @@ pub fn pack_c_arg(
             out
         }
         CAbiPassMode::IndirectCopy { size, align } => {
-            let src_ptr = match arg {
-                CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
-            };
+            let src_ptr = arg.raw_value();
             let copy = b.stack_alloc((*size).max(1), (*align).max(1));
             if *size > 0 {
                 let copy_len = b.iconst(Type::U64, *size as i64);
@@ -1199,16 +1205,10 @@ pub fn pack_c_arg(
                     return vec![v];
                 }
             }
-            let src_ptr = match arg {
-                CArgValue::AggregatePtr(p) | CArgValue::Scalar(p) => p,
-            };
+            let src_ptr = arg.raw_value();
             let layout = c_ty.layout(abi);
             let offsets = direct_reg_offsets(reg_tys, abi);
-            let max_end = offsets
-                .iter()
-                .map(|&(off, ty)| off + ty.byte_size().unwrap_or(0))
-                .max()
-                .unwrap_or(0);
+            let max_end = direct_reg_span(&offsets);
 
             let read_base = if max_end <= layout.size {
                 src_ptr
@@ -1276,11 +1276,7 @@ pub fn unpack_c_ret(
                 ret_vals.len(),
                 offsets.len()
             );
-            let max_end = offsets
-                .iter()
-                .map(|&(off, ty)| off + ty.byte_size().unwrap_or(0))
-                .max()
-                .unwrap_or(0);
+            let max_end = direct_reg_span(&offsets);
 
             if max_end <= layout.size {
                 for ((off, ty), &val) in offsets.into_iter().zip(ret_vals.iter()) {
@@ -1313,13 +1309,7 @@ fn pack_c_variadic_arg_with_regs(
 ) -> (Vec<ValueId>, Vec<Option<ParamAttr>>) {
     let mode = lower_param_with_regs(c_ty, abi, gp_rem, fp_rem, true);
     if let (Some(_), CArgValue::Scalar(v)) = (c_ty.as_scalar_ir(), arg) {
-        let promoted = match c_ty {
-            CType::F32 => b.fpext(Type::F64, v),
-            CType::I8 | CType::I16 => b.sext(Type::I32, v),
-            CType::U8 | CType::U16 | CType::Bool => b.zext(Type::I32, v),
-            _ => v,
-        };
-        return (vec![promoted], vec![None]);
+        return (vec![promote_c_variadic_scalar(b, c_ty, v)], vec![None]);
     }
     let vals = pack_c_arg(b, c_ty, arg, &mode, abi);
     let attrs = match &mode {
@@ -1333,6 +1323,34 @@ fn pack_c_variadic_arg_with_regs(
         CAbiPassMode::IndirectCopy { .. } | CAbiPassMode::Direct(_) => vec![None; vals.len()],
     };
     (vals, attrs)
+}
+
+fn marshal_fixed_c_call_args(
+    b: &mut IrBuilder<'_>,
+    fixed_param_tys: &[CType],
+    sig: &LoweredCSig,
+    fixed_args: &[CArgValue],
+    ret_dst: Option<ValueId>,
+    abi: CAbi,
+    extra_cap: usize,
+) -> (Option<ValueId>, Vec<ValueId>) {
+    let mut ir_args = Vec::with_capacity(sig.params.len() + extra_cap);
+    let effective_ret_dst = match sig.ret_mode {
+        CAbiPassMode::Indirect(ParamAttr::SRet { size, align }) => {
+            let slot = ret_dst.unwrap_or_else(|| b.stack_alloc(size.max(1), align.max(1)));
+            ir_args.push(slot);
+            Some(slot)
+        }
+        _ => ret_dst,
+    };
+    for ((c_ty, &arg), mode) in fixed_param_tys
+        .iter()
+        .zip(fixed_args.iter())
+        .zip(sig.param_modes.iter())
+    {
+        ir_args.extend(pack_c_arg(b, c_ty, arg, mode, abi));
+    }
+    (effective_ret_dst, ir_args)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1354,29 +1372,20 @@ fn emit_c_call_with_sig(
         fixed_param_tys.len(),
         fixed_args.len()
     );
-    let mut ir_args = Vec::with_capacity(sig.params.len() + var_args.len());
-    let mut ir_arg_attrs: Vec<Option<ParamAttr>> =
-        Vec::with_capacity(sig.params.len() + var_args.len());
-
-    let effective_ret_dst = match sig.ret_mode {
-        CAbiPassMode::Indirect(ParamAttr::SRet { size, align }) => {
-            let slot = ret_dst.unwrap_or_else(|| b.stack_alloc(size.max(1), align.max(1)));
-            ir_args.push(slot);
-            ir_arg_attrs.push(None);
-            Some(slot)
-        }
-        _ => ret_dst,
+    let (effective_ret_dst, mut ir_args) = marshal_fixed_c_call_args(
+        b,
+        fixed_param_tys,
+        sig,
+        fixed_args,
+        ret_dst,
+        abi,
+        var_args.len(),
+    );
+    let mut ir_arg_attrs: Vec<Option<ParamAttr>> = if var_args.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; ir_args.len()]
     };
-
-    for ((c_ty, &arg), mode) in fixed_param_tys
-        .iter()
-        .zip(fixed_args.iter())
-        .zip(sig.param_modes.iter())
-    {
-        let packed = pack_c_arg(b, c_ty, arg, mode, abi);
-        ir_arg_attrs.resize(ir_arg_attrs.len() + packed.len(), None);
-        ir_args.extend(packed);
-    }
 
     if !var_args.is_empty() {
         let (_, mut gp_rem, mut fp_rem) = lower_c_signature_with_regs(fixed_param_tys, ret_ty, abi);
@@ -1463,24 +1472,8 @@ pub fn emit_c_call_indirect(
         args.len()
     );
     let sig = lower_c_signature(param_tys, ret_ty, abi);
-    let mut ir_args = Vec::with_capacity(sig.params.len());
-
-    let effective_ret_dst = match sig.ret_mode {
-        CAbiPassMode::Indirect(ParamAttr::SRet { size, align }) => {
-            let slot = ret_dst.unwrap_or_else(|| b.stack_alloc(size.max(1), align.max(1)));
-            ir_args.push(slot);
-            Some(slot)
-        }
-        _ => ret_dst,
-    };
-
-    for ((c_ty, &arg), mode) in param_tys
-        .iter()
-        .zip(args.iter())
-        .zip(sig.param_modes.iter())
-    {
-        ir_args.extend(pack_c_arg(b, c_ty, arg, mode, abi));
-    }
+    let (effective_ret_dst, ir_args) =
+        marshal_fixed_c_call_args(b, param_tys, &sig, args, ret_dst, abi, 0);
 
     let ret_vals = b.call_indirect_with_attrs(
         callee_ptr,

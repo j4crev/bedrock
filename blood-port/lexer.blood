@@ -59,6 +59,26 @@ priv fn hex_val(ch: u8) -> u8 {
     }
 }
 
+priv fn scan_number(src: str, n: u64, mut pos: u64, mut col: u32) -> bool {
+    let is_float = false
+    if pos + 1 < n && src.byte(pos) == '0' && (src.byte(pos + 1) == 'x' || src.byte(pos + 1) == 'X' || src.byte(pos + 1) == 'b' || src.byte(pos + 1) == 'B') {
+        pos += 2; col += 2
+        while pos < n && (is_hex(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+    } else {
+        while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+        if pos < n && src.byte(pos) == '.' && pos + 1 < n && src.byte(pos + 1) != '.' {
+            is_float = true; pos += 1; col += 1
+            while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+        }
+        if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
+            is_float = true; pos += 1; col += 1
+            if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1; col += 1 }
+            while pos < n && is_digit(src.byte(pos)) { pos += 1; col += 1 }
+        }
+    }
+    is_float
+}
+
 /// Lexes `.brir` source text into tokens with 1-based line/column spans.
 pub fn lex_brir(src: str) -> Vec<Token> fails { IrError } {
     let tokens: Vec<Token> = []
@@ -218,22 +238,7 @@ pub fn lex_brir(src: str) -> Vec<Token> fails { IrError } {
                 continue
             }
             let num_start = pos
-            let is_float = false
-            if pos + 1 < n && src.byte(pos) == '0' && (src.byte(pos + 1) == 'x' || src.byte(pos + 1) == 'X' || src.byte(pos + 1) == 'b' || src.byte(pos + 1) == 'B') {
-                pos += 2; col += 2
-                while pos < n && (is_hex(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-            } else {
-                while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-                if pos < n && src.byte(pos) == '.' && pos + 1 < n && src.byte(pos + 1) != '.' {
-                    is_float = true; pos += 1; col += 1
-                    while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-                }
-                if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
-                    is_float = true; pos += 1; col += 1
-                    if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1; col += 1 }
-                    while pos < n && is_digit(src.byte(pos)) { pos += 1; col += 1 }
-                }
-            }
+            let is_float = scan_number(src, n, mut pos, mut col)
             if is_float {
                 tokens.push(Token { kind: .FloatLit { text: src[start..pos].clone() }, span: sp })
             } else {
@@ -245,22 +250,7 @@ pub fn lex_brir(src: str) -> Vec<Token> fails { IrError } {
         // Positive number
         if is_digit(ch) {
             let start = pos
-            let is_float = false
-            if pos + 1 < n && ch == '0' && (src.byte(pos + 1) == 'x' || src.byte(pos + 1) == 'X' || src.byte(pos + 1) == 'b' || src.byte(pos + 1) == 'B') {
-                pos += 2; col += 2
-                while pos < n && (is_hex(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-            } else {
-                while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-                if pos < n && src.byte(pos) == '.' && pos + 1 < n && src.byte(pos + 1) != '.' {
-                    is_float = true; pos += 1; col += 1
-                    while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
-                }
-                if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
-                    is_float = true; pos += 1; col += 1
-                    if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1; col += 1 }
-                    while pos < n && is_digit(src.byte(pos)) { pos += 1; col += 1 }
-                }
-            }
+            let is_float = scan_number(src, n, mut pos, mut col)
             let text = src[start..pos].clone()
             if is_float {
                 tokens.push(Token { kind: .FloatLit { text }, span: sp })

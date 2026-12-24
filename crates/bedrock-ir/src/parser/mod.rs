@@ -540,41 +540,39 @@ impl Parser {
     }
 
     fn expect_f64(&mut self) -> Result<f64, ParseError> {
-        let tok = self.bump();
-        match tok.kind {
-            TokKind::Float(ref s) => match s.as_str() {
-                "-inf" => Ok(f64::NEG_INFINITY),
-                "-nan" => Ok(-f64::NAN),
-                other => other.parse::<f64>().map_err(|_| {
-                    ParseError::new(
-                        tok.line,
-                        tok.col,
-                        format!("invalid float literal `{other}`"),
-                    )
-                }),
-            },
-            TokKind::Int(v) => Ok(v as f64),
-            TokKind::UInt(u) => Ok(u as f64),
-            TokKind::Ident(ref s) if s == "inf" => Ok(f64::INFINITY),
-            TokKind::Ident(ref s) if s == "NaN" || s == "nan" => Ok(f64::NAN),
-            other => Err(ParseError::new(
-                tok.line,
-                tok.col,
-                format!("expected float literal, got {}", other.describe()),
-            )
-            .with_hint(
-                "use a decimal/scientific float (e.g. `1.5`, `1e-6`), `inf`, `-inf`, or `nan`",
-            )),
-        }
+        self.expect_float(
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            |i| i as f64,
+            |u| u as f64,
+        )
     }
 
     fn expect_f32(&mut self) -> Result<f32, ParseError> {
+        self.expect_float(
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            |i| i as f32,
+            |u| u as f32,
+        )
+    }
+
+    fn expect_float<T: std::str::FromStr + std::ops::Neg<Output = T>>(
+        &mut self,
+        inf: T,
+        neg_inf: T,
+        nan: T,
+        from_i128: fn(i128) -> T,
+        from_u128: fn(u128) -> T,
+    ) -> Result<T, ParseError> {
         let tok = self.bump();
         match tok.kind {
             TokKind::Float(ref s) => match s.as_str() {
-                "-inf" => Ok(f32::NEG_INFINITY),
-                "-nan" => Ok(-f32::NAN),
-                other => other.parse::<f32>().map_err(|_| {
+                "-inf" => Ok(neg_inf),
+                "-nan" => Ok(-nan),
+                other => other.parse::<T>().map_err(|_| {
                     ParseError::new(
                         tok.line,
                         tok.col,
@@ -582,10 +580,10 @@ impl Parser {
                     )
                 }),
             },
-            TokKind::Int(v) => Ok(v as f32),
-            TokKind::UInt(u) => Ok(u as f32),
-            TokKind::Ident(ref s) if s == "inf" => Ok(f32::INFINITY),
-            TokKind::Ident(ref s) if s == "NaN" || s == "nan" => Ok(f32::NAN),
+            TokKind::Int(v) => Ok(from_i128(v)),
+            TokKind::UInt(u) => Ok(from_u128(u)),
+            TokKind::Ident(ref s) if s == "inf" => Ok(inf),
+            TokKind::Ident(ref s) if s == "NaN" || s == "nan" => Ok(nan),
             other => Err(ParseError::new(
                 tok.line,
                 tok.col,
@@ -1332,63 +1330,41 @@ impl Parser {
                     col: sc,
                 })
             }
-            "i8" => {
-                let v = self.expect_i64_strict("`i8` data item")?;
-                let x = i8::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`i8` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "u8" => {
-                let v = self.expect_u64("`u8` data item")?;
-                let x = u8::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`u8` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "i16" => {
-                let v = self.expect_i64_strict("`i16` data item")?;
-                let x = i16::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`i16` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "u16" => {
-                let v = self.expect_u64("`u16` data item")?;
-                let x = u16::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`u16` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "i32" => {
-                let v = self.expect_i64_strict("`i32` data item")?;
-                let x = i32::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`i32` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "u32" => {
-                let v = self.expect_u64("`u32` data item")?;
-                let x = u32::try_from(v).map_err(|_| {
-                    ParseError::new(line, col, format!("`u32` data item `{v}` out of range"))
-                })?;
-                Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
-            }
-            "i64" => {
-                let v = self.expect_i64_strict("`i64` data item")?;
-                Ok(RawDataInit::Bytes(v.to_le_bytes().to_vec()))
-            }
-            "u64" => {
-                let v = self.expect_u64("`u64` data item")?;
-                Ok(RawDataInit::Bytes(v.to_le_bytes().to_vec()))
-            }
-            "i128" => {
-                let v = self.expect_i128_strict("`i128` data item")?;
-                Ok(RawDataInit::Bytes(v.to_le_bytes().to_vec()))
-            }
-            "u128" => {
-                let v = self.expect_u128("`u128` data item")?;
-                Ok(RawDataInit::Bytes(v.to_le_bytes().to_vec()))
+            "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "i128" | "u128" => {
+                macro_rules! parse_narrow {
+                    ($ty:ty, $expect:ident, $label:literal) => {{
+                        let v = self.$expect(concat!("`", $label, "` data item"))?;
+                        let x = <$ty>::try_from(v).map_err(|_| {
+                            ParseError::new(
+                                line,
+                                col,
+                                format!("`{}` data item `{v}` out of range", $label),
+                            )
+                        })?;
+                        Ok(RawDataInit::Bytes(x.to_le_bytes().to_vec()))
+                    }};
+                }
+                match kw.as_str() {
+                    "i8" => parse_narrow!(i8, expect_i64_strict, "i8"),
+                    "u8" => parse_narrow!(u8, expect_u64, "u8"),
+                    "i16" => parse_narrow!(i16, expect_i64_strict, "i16"),
+                    "u16" => parse_narrow!(u16, expect_u64, "u16"),
+                    "i32" => parse_narrow!(i32, expect_i64_strict, "i32"),
+                    "u32" => parse_narrow!(u32, expect_u64, "u32"),
+                    "i64" => Ok(RawDataInit::Bytes(
+                        self.expect_i64_strict("`i64` data item")?.to_le_bytes().to_vec(),
+                    )),
+                    "u64" => Ok(RawDataInit::Bytes(
+                        self.expect_u64("`u64` data item")?.to_le_bytes().to_vec(),
+                    )),
+                    "i128" => Ok(RawDataInit::Bytes(
+                        self.expect_i128_strict("`i128` data item")?.to_le_bytes().to_vec(),
+                    )),
+                    "u128" => Ok(RawDataInit::Bytes(
+                        self.expect_u128("`u128` data item")?.to_le_bytes().to_vec(),
+                    )),
+                    _ => unreachable!(),
+                }
             }
             "f32" => Ok(RawDataInit::Bytes(self.expect_f32()?.to_le_bytes().to_vec())),
             "f64" => Ok(RawDataInit::Bytes(self.expect_f64()?.to_le_bytes().to_vec())),

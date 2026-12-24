@@ -94,68 +94,60 @@ static BedrockStatus bedrock_translate_trap(char **out_primary, char **out_diagn
     return BEDROCK_ERR_INTERNAL;
 }
 
+#define BEDROCK_TRAP_CALL(out_primary, out_diag, call_expr)              \
+    do {                                                                 \
+        bedrock_init_out((out_primary), (out_diag));                     \
+        int32_t bedrock_rc_ = (call_expr);                               \
+        if (blood_cdylib_last_trap() != 0) {                             \
+            return bedrock_translate_trap((out_primary), (out_diag));    \
+        }                                                                \
+        return (BedrockStatus)bedrock_rc_;                               \
+    } while (0)
+
 BedrockStatus bedrock_check(const BedrockModuleInput *modules, size_t module_count, char **out_diagnostics_json) {
-    bedrock_init_out(NULL, out_diagnostics_json);
-    int32_t rc = blood_bedrock_check(modules, module_count, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(NULL, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(NULL, out_diagnostics_json,
+        blood_bedrock_check(modules, module_count, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_emit_ir(const BedrockModuleInput *module, bool optimize, char **out_ir, char **out_diagnostics_json) {
-    bedrock_init_out(out_ir, out_diagnostics_json);
-    int32_t rc = blood_bedrock_emit_ir(module, optimize, out_ir, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_ir, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_ir, out_diagnostics_json,
+        blood_bedrock_emit_ir(module, optimize, out_ir, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_emit_llvm(const BedrockModuleInput *module, const BedrockBuildOptions *options, char **out_llvm, char **out_diagnostics_json) {
-    bedrock_init_out(out_llvm, out_diagnostics_json);
-    int32_t rc = blood_bedrock_emit_llvm(module, options, out_llvm, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_llvm, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_llvm, out_diagnostics_json,
+        blood_bedrock_emit_llvm(module, options, out_llvm, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_build(const BedrockModuleInput *modules, size_t module_count, const char *output_path, const BedrockBuildOptions *options, BedrockBuildStats *out_stats, char **out_diagnostics_json) {
-    bedrock_init_out(NULL, out_diagnostics_json);
     if (out_stats != NULL) { out_stats->compiled = 0; out_stats->cached = 0; }
-    int32_t rc = blood_bedrock_build(modules, module_count, output_path, options, out_stats, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(NULL, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(NULL, out_diagnostics_json,
+        blood_bedrock_build(modules, module_count, output_path, options, out_stats, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_c_layout(uint32_t abi, const char *type_spec, char **out_json, char **out_diagnostics_json) {
-    bedrock_init_out(out_json, out_diagnostics_json);
-    int32_t rc = blood_bedrock_c_layout(abi, type_spec, out_json, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_json, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_json, out_diagnostics_json,
+        blood_bedrock_c_layout(abi, type_spec, out_json, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_c_lower_sig(uint32_t abi, const char *params_spec, const char *ret_spec, bool variadic, char **out_json, char **out_diagnostics_json) {
-    bedrock_init_out(out_json, out_diagnostics_json);
-    int32_t rc = blood_bedrock_c_lower_sig(abi, params_spec, ret_spec, variadic, out_json, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_json, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_json, out_diagnostics_json,
+        blood_bedrock_c_lower_sig(abi, params_spec, ret_spec, variadic, out_json, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_c_emit_extern_wrapper(uint32_t abi, const char *wrapper_name, const char *c_symbol, const char *params_spec, const char *ret_spec, const char *variadic_arg_specs, char **out_brir, char **out_diagnostics_json) {
-    bedrock_init_out(out_brir, out_diagnostics_json);
-    int32_t rc = blood_bedrock_c_emit_extern_wrapper(abi, wrapper_name, c_symbol, params_spec, ret_spec, variadic_arg_specs, out_brir, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_brir, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_brir, out_diagnostics_json,
+        blood_bedrock_c_emit_extern_wrapper(abi, wrapper_name, c_symbol, params_spec, ret_spec, variadic_arg_specs, out_brir, out_diagnostics_json));
 }
 
 BedrockStatus bedrock_c_emit_export_wrapper(uint32_t abi, const char *export_c_symbol, const char *internal_fn_name, const char *params_spec, const char *ret_spec, char **out_brir, char **out_diagnostics_json) {
-    bedrock_init_out(out_brir, out_diagnostics_json);
-    int32_t rc = blood_bedrock_c_emit_export_wrapper(abi, export_c_symbol, internal_fn_name, params_spec, ret_spec, out_brir, out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(out_brir, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(out_brir, out_diagnostics_json,
+        blood_bedrock_c_emit_export_wrapper(abi, export_c_symbol, internal_fn_name, params_spec, ret_spec, out_brir, out_diagnostics_json));
 }
 
 #ifdef BEDROCK_TEST_HOOKS
 BedrockStatus bedrock_test_force_trap(char **out_diagnostics_json) {
-    bedrock_init_out(NULL, out_diagnostics_json);
-    int32_t rc = blood_bedrock_force_trap(out_diagnostics_json);
-    if (blood_cdylib_last_trap() != 0) { return bedrock_translate_trap(NULL, out_diagnostics_json); }
-    return (BedrockStatus)rc;
+    BEDROCK_TRAP_CALL(NULL, out_diagnostics_json,
+        blood_bedrock_force_trap(out_diagnostics_json));
 }
 #endif

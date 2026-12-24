@@ -225,34 +225,16 @@ pub fn lower_soa_module(module: &mut Module) {
     let mut needs_libc_alloc = false;
     let mut needs_libc_free = false;
     for f in &module.functions {
-        let mut func_addr_vals = HashSet::new();
+        let hooks = crate::HookInfo::scan_func(f);
         for b in &f.blocks {
             for inst in &b.insts {
-                if let Inst::FuncAddr { dst, .. } = inst {
-                    func_addr_vals.insert(*dst);
-                }
-            }
-        }
-        for b in &f.blocks {
-            for inst in &b.insts {
-                match inst {
-                    Inst::SoaAlloc {
-                        allocator: None, ..
-                    } => needs_libc_alloc = true,
-                    Inst::SoaAlloc {
-                        allocator: Some(a), ..
-                    } => {
-                        if !func_addr_vals.contains(a) {
-                            needs_libc_alloc = true;
-                        }
+                match *inst {
+                    Inst::SoaAlloc { allocator, .. } if hooks.needs_libc(allocator) => {
+                        needs_libc_alloc = true;
                     }
-                    Inst::SoaFree {
-                        deallocator: None, ..
-                    } => needs_libc_free = true,
-                    Inst::SoaFree {
-                        deallocator: Some(d),
-                        ..
-                    } if !func_addr_vals.contains(d) => needs_libc_free = true,
+                    Inst::SoaFree { deallocator, .. } if hooks.needs_libc(deallocator) => {
+                        needs_libc_free = true;
+                    }
                     _ => {}
                 }
             }
@@ -285,27 +267,9 @@ pub fn lower_soa_module(module: &mut Module) {
     // Step 3: Rewrite each function's SoA instructions into flat columnar pointer ops.
     for func in &mut module.functions {
         let mut local_cols: HashMap<(ValueId, u32), ValueId> = HashMap::new();
-        let mut func_addr_vals: HashSet<ValueId> = HashSet::new();
-        let mut null_ptr_vals: HashSet<ValueId> = HashSet::new();
+        let hooks = crate::HookInfo::scan_func(func);
         let mut used_block_names: HashSet<String> =
             func.blocks.iter().map(|b| b.name.clone()).collect();
-        for b in &func.blocks {
-            for inst in &b.insts {
-                match inst {
-                    Inst::FuncAddr { dst, .. } => {
-                        func_addr_vals.insert(*dst);
-                    }
-                    Inst::IConst {
-                        dst,
-                        ty: Type::Ptr,
-                        value: 0,
-                    } => {
-                        null_ptr_vals.insert(*dst);
-                    }
-                    _ => {}
-                }
-            }
-        }
         let mut split_tag = 0u32;
         let orig_block_count = func.blocks.len();
 
@@ -446,156 +410,23 @@ pub fn lower_soa_module(module: &mut Module) {
                             value: 64,
                         });
                         // Reuse `dst` as the lowered header/base pointer handle.
-                        match allocator {
-                            None => {
-                                emit_libc_call(
-                                    func,
-                                    aligned_alloc_target.as_ref().unwrap(),
-                                    vec![align64, total_bytes],
-                                    Some(dst),
-                                    &mut new_insts,
-                                );
-                            }
-                            Some(alloc_fn) if null_ptr_vals.contains(&alloc_fn) => {
-                                emit_libc_call(
-                                    func,
-                                    aligned_alloc_target.as_ref().unwrap(),
-                                    vec![align64, total_bytes],
-                                    Some(dst),
-                                    &mut new_insts,
-                                );
-                            }
-                            Some(alloc_fn) if func_addr_vals.contains(&alloc_fn) => {
-                                new_insts.push(Inst::CallIndirect {
-                                    dsts: vec![dst],
-                                    callee_ptr: alloc_fn,
-                                    param_tys: vec![Type::U64, Type::U64],
-                                    param_attrs: Vec::new(),
-                                    ret_tys: vec![Type::Ptr],
-                                    args: vec![align64, total_bytes],
-                                });
-                            }
-                            Some(alloc_fn) => {
-                                // Dynamic allocator pointer: fall back to libc `aligned_alloc` if null.
-                                let null_fn = func.alloc_value(Type::Ptr, None);
-                                let fn_is_null = func.alloc_value(Type::Bool, None);
-                                new_insts.push(Inst::IConst {
-                                    dst: null_fn,
-                                    ty: Type::Ptr,
-                                    value: 0,
-                                });
-                                new_insts.push(Inst::Icmp {
-                                    dst: fn_is_null,
-                                    op: IcmpOp::Eq,
-                                    lhs: alloc_fn,
-                                    rhs: null_fn,
-                                });
-                                let added_pre = new_insts.len() - start_len;
-                                new_locs
-                                    .extend(std::iter::repeat_with(|| loc.clone()).take(added_pre));
-
-                                let old_term = std::mem::replace(
-                                    &mut func.blocks[cur_bi].term,
-                                    Term::Ret(Vec::new()),
-                                );
-                                let old_term_loc = func.blocks[cur_bi].term_loc.take();
-                                let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
-                                let old_branch_hint = func.blocks[cur_bi].branch_hint.take();
-                                func.blocks[cur_bi].set_insts_with_locs(
-                                    std::mem::take(&mut new_insts),
-                                    std::mem::take(&mut new_locs),
-                                );
-
-                                let tag = split_tag;
-                                split_tag += 1;
-                                let libc_id = BlockId(func.blocks.len() as u32);
-                                let custom_id = BlockId(libc_id.0 + 1);
-                                let merge_id = BlockId(libc_id.0 + 2);
-                                let libc_name = fresh_soa_block_name(
-                                    &mut used_block_names,
-                                    format!("soa_alloc{tag}_libc"),
-                                );
-                                let custom_name = fresh_soa_block_name(
-                                    &mut used_block_names,
-                                    format!("soa_alloc{tag}_custom"),
-                                );
-                                let merge_name = fresh_soa_block_name(
-                                    &mut used_block_names,
-                                    format!("soa_alloc{tag}_merge"),
-                                );
-
-                                func.blocks[cur_bi].term = Term::BrIf {
-                                    cond: fn_is_null,
-                                    then_target: BranchTarget {
-                                        block: libc_id,
-                                        args: vec![],
-                                    },
-                                    else_target: BranchTarget {
-                                        block: custom_id,
-                                        args: vec![],
-                                    },
-                                };
-                                func.blocks[cur_bi].term_loc = loc.clone();
-
-                                let p_libc = func.alloc_value(Type::Ptr, None);
-                                let mut libc_insts = Vec::new();
-                                emit_libc_call(
-                                    func,
-                                    aligned_alloc_target.as_ref().unwrap(),
-                                    vec![align64, total_bytes],
-                                    Some(p_libc),
-                                    &mut libc_insts,
-                                );
-                                let libc_locs = vec![loc.clone(); libc_insts.len()];
-                                func.blocks.push(Block {
-                                    name: libc_name,
-                                    params: vec![],
-                                    insts: libc_insts,
-                                    inst_locs: libc_locs,
-                                    term: Term::Br(BranchTarget {
-                                        block: merge_id,
-                                        args: vec![p_libc],
-                                    }),
-                                    term_loc: loc.clone(),
-                                    loop_hint: None,
-                                    branch_hint: None,
-                                });
-
-                                let p_custom = func.alloc_value(Type::Ptr, None);
-                                func.blocks.push(Block {
-                                    name: custom_name,
-                                    params: vec![],
-                                    insts: vec![Inst::CallIndirect {
-                                        dsts: vec![p_custom],
-                                        callee_ptr: alloc_fn,
-                                        param_tys: vec![Type::U64, Type::U64],
-                                        param_attrs: Vec::new(),
-                                        ret_tys: vec![Type::Ptr],
-                                        args: vec![align64, total_bytes],
-                                    }],
-                                    inst_locs: vec![loc.clone()],
-                                    term: Term::Br(BranchTarget {
-                                        block: merge_id,
-                                        args: vec![p_custom],
-                                    }),
-                                    term_loc: loc.clone(),
-                                    loop_hint: None,
-                                    branch_hint: None,
-                                });
-
-                                func.blocks.push(Block {
-                                    name: merge_name,
-                                    params: vec![dst],
-                                    insts: Vec::new(),
-                                    inst_locs: Vec::new(),
-                                    term: old_term,
-                                    term_loc: old_term_loc,
-                                    loop_hint: old_loop_hint,
-                                    branch_hint: old_branch_hint,
-                                });
-                                cur_bi = merge_id.0 as usize;
-                            }
-                        }
+                        cur_bi = emit_soa_hook_dispatch(
+                            func,
+                            cur_bi,
+                            &mut used_block_names,
+                            &mut split_tag,
+                            "soa_alloc",
+                            "merge",
+                            hooks.classify(allocator),
+                            aligned_alloc_target.as_ref(),
+                            vec![Type::U64, Type::U64],
+                            vec![align64, total_bytes],
+                            Some(dst),
+                            start_len,
+                            &loc,
+                            &mut new_insts,
+                            &mut new_locs,
+                        );
                         let post_split_start = new_insts.len();
                         let null_ptr = func.alloc_value(Type::Ptr, None);
                         new_insts.push(Inst::IConst {
@@ -663,153 +494,30 @@ pub fn lower_soa_module(module: &mut Module) {
                         let _ = post_split_start;
                         continue;
                     }
-                    Inst::SoaFree { table, deallocator } => match deallocator {
-                        None => {
-                            emit_libc_call(
-                                func,
-                                free_target.as_ref().unwrap(),
-                                vec![table],
-                                None,
-                                &mut new_insts,
-                            );
-                        }
-                        Some(free_fn) if null_ptr_vals.contains(&free_fn) => {
-                            emit_libc_call(
-                                func,
-                                free_target.as_ref().unwrap(),
-                                vec![table],
-                                None,
-                                &mut new_insts,
-                            );
-                        }
-                        Some(free_fn) if func_addr_vals.contains(&free_fn) => {
-                            new_insts.push(Inst::CallIndirect {
-                                dsts: Vec::new(),
-                                callee_ptr: free_fn,
-                                param_tys: vec![Type::Ptr],
-                                param_attrs: Vec::new(),
-                                ret_tys: Vec::new(),
-                                args: vec![table],
-                            });
-                        }
-                        Some(free_fn) => {
-                            let null_fn = func.alloc_value(Type::Ptr, None);
-                            let fn_is_null = func.alloc_value(Type::Bool, None);
-                            new_insts.push(Inst::IConst {
-                                dst: null_fn,
-                                ty: Type::Ptr,
-                                value: 0,
-                            });
-                            new_insts.push(Inst::Icmp {
-                                dst: fn_is_null,
-                                op: IcmpOp::Eq,
-                                lhs: free_fn,
-                                rhs: null_fn,
-                            });
-                            let added_pre = new_insts.len() - start_len;
-                            new_locs.extend(std::iter::repeat_with(|| loc.clone()).take(added_pre));
-
-                            let old_term = std::mem::replace(
-                                &mut func.blocks[cur_bi].term,
-                                Term::Ret(Vec::new()),
-                            );
-                            let old_term_loc = func.blocks[cur_bi].term_loc.take();
-                            let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
-                            let old_branch_hint = func.blocks[cur_bi].branch_hint.take();
-                            func.blocks[cur_bi].set_insts_with_locs(
-                                std::mem::take(&mut new_insts),
-                                std::mem::take(&mut new_locs),
-                            );
-
-                            let tag = split_tag;
-                            split_tag += 1;
-                            let libc_id = BlockId(func.blocks.len() as u32);
-                            let custom_id = BlockId(libc_id.0 + 1);
-                            let cont_id = BlockId(libc_id.0 + 2);
-                            let libc_name = fresh_soa_block_name(
-                                &mut used_block_names,
-                                format!("soa_free{tag}_libc"),
-                            );
-                            let custom_name = fresh_soa_block_name(
-                                &mut used_block_names,
-                                format!("soa_free{tag}_custom"),
-                            );
-                            let cont_name = fresh_soa_block_name(
-                                &mut used_block_names,
-                                format!("soa_free{tag}_cont"),
-                            );
-
-                            func.blocks[cur_bi].term = Term::BrIf {
-                                cond: fn_is_null,
-                                then_target: BranchTarget {
-                                    block: libc_id,
-                                    args: vec![],
-                                },
-                                else_target: BranchTarget {
-                                    block: custom_id,
-                                    args: vec![],
-                                },
-                            };
-                            func.blocks[cur_bi].term_loc = loc.clone();
-
-                            let mut libc_insts = Vec::new();
-                            emit_libc_call(
-                                func,
-                                free_target.as_ref().unwrap(),
-                                vec![table],
-                                None,
-                                &mut libc_insts,
-                            );
-                            let libc_locs = vec![loc.clone(); libc_insts.len()];
-                            func.blocks.push(Block {
-                                name: libc_name,
-                                params: vec![],
-                                insts: libc_insts,
-                                inst_locs: libc_locs,
-                                term: Term::Br(BranchTarget {
-                                    block: cont_id,
-                                    args: vec![],
-                                }),
-                                term_loc: loc.clone(),
-                                loop_hint: None,
-                                branch_hint: None,
-                            });
-
-                            func.blocks.push(Block {
-                                name: custom_name,
-                                params: vec![],
-                                insts: vec![Inst::CallIndirect {
-                                    dsts: Vec::new(),
-                                    callee_ptr: free_fn,
-                                    param_tys: vec![Type::Ptr],
-                                    param_attrs: Vec::new(),
-                                    ret_tys: Vec::new(),
-                                    args: vec![table],
-                                }],
-                                inst_locs: vec![loc.clone()],
-                                term: Term::Br(BranchTarget {
-                                    block: cont_id,
-                                    args: vec![],
-                                }),
-                                term_loc: loc.clone(),
-                                loop_hint: None,
-                                branch_hint: None,
-                            });
-
-                            func.blocks.push(Block {
-                                name: cont_name,
-                                params: vec![],
-                                insts: Vec::new(),
-                                inst_locs: Vec::new(),
-                                term: old_term,
-                                term_loc: old_term_loc,
-                                loop_hint: old_loop_hint,
-                                branch_hint: old_branch_hint,
-                            });
-                            cur_bi = cont_id.0 as usize;
+                    Inst::SoaFree { table, deallocator } => {
+                        let kind = hooks.classify(deallocator);
+                        let was_dynamic = matches!(kind, crate::HookKind::Dynamic(_));
+                        cur_bi = emit_soa_hook_dispatch(
+                            func,
+                            cur_bi,
+                            &mut used_block_names,
+                            &mut split_tag,
+                            "soa_free",
+                            "cont",
+                            kind,
+                            free_target.as_ref(),
+                            vec![Type::Ptr],
+                            vec![table],
+                            None,
+                            start_len,
+                            &loc,
+                            &mut new_insts,
+                            &mut new_locs,
+                        );
+                        if was_dynamic {
                             continue;
                         }
-                    },
+                    }
                     Inst::SoaStore {
                         schema,
                         field,
@@ -821,29 +529,24 @@ pub fn lower_soa_module(module: &mut Module) {
                             // Dead-column elimination: field is never read anywhere!
                             continue;
                         };
-                        let fty = schemas[schema.0 as usize].fields[field as usize].ty;
-                        let elem_sz = fty.byte_size().unwrap() as i64;
-
-                        let hdr_rid = hdr_regions.get(&schema).copied().flatten();
-                        let col_ptr = resolve_col_ptr(
+                        let (fty, addr, attrs) = lower_soa_field_addr(
                             func,
+                            &schemas,
                             &local_cols,
-                            table,
+                            &hdr_regions,
+                            schema,
                             field,
                             slot,
-                            hdr_rid,
+                            region_id,
+                            table,
+                            index,
                             &mut new_insts,
                         );
-                        let addr = emit_elem_addr(func, col_ptr, index, elem_sz, &mut new_insts);
                         new_insts.push(Inst::Store {
                             ty: fty,
                             addr,
                             val,
-                            attrs: MemAttrs {
-                                alias_region: region_id,
-                                align: fty.byte_size(),
-                                ..MemAttrs::new()
-                            },
+                            attrs,
                         });
                     }
                     Inst::SoaLoad {
@@ -856,29 +559,24 @@ pub fn lower_soa_module(module: &mut Module) {
                         let &(slot, region_id) = col_meta
                             .get(&(schema, field))
                             .expect("loaded SoA field must be marked live");
-                        let fty = schemas[schema.0 as usize].fields[field as usize].ty;
-                        let elem_sz = fty.byte_size().unwrap() as i64;
-
-                        let hdr_rid = hdr_regions.get(&schema).copied().flatten();
-                        let col_ptr = resolve_col_ptr(
+                        let (fty, addr, attrs) = lower_soa_field_addr(
                             func,
+                            &schemas,
                             &local_cols,
-                            table,
+                            &hdr_regions,
+                            schema,
                             field,
                             slot,
-                            hdr_rid,
+                            region_id,
+                            table,
+                            index,
                             &mut new_insts,
                         );
-                        let addr = emit_elem_addr(func, col_ptr, index, elem_sz, &mut new_insts);
                         new_insts.push(Inst::Load {
                             dst,
                             ty: fty,
                             addr,
-                            attrs: MemAttrs {
-                                alias_region: region_id,
-                                align: fty.byte_size(),
-                                ..MemAttrs::new()
-                            },
+                            attrs,
                         });
                     }
                     Inst::StreamSoa {
@@ -915,19 +613,14 @@ pub fn lower_soa_module(module: &mut Module) {
                     }
                     mut other => {
                         match &mut other {
-                            Inst::Load { ty, .. } | Inst::Store { ty, .. } => {
-                                if matches!(ty, Type::Soa(_)) {
-                                    *ty = Type::Ptr;
-                                }
-                            }
+                            Inst::Load { ty, .. } | Inst::Store { ty, .. } => erase_soa_ty(ty),
                             Inst::CallIndirect {
                                 param_tys, ret_tys, ..
                             } => {
-                                for ty in param_tys.iter_mut().chain(ret_tys.iter_mut()) {
-                                    if matches!(ty, Type::Soa(_)) {
-                                        *ty = Type::Ptr;
-                                    }
-                                }
+                                param_tys
+                                    .iter_mut()
+                                    .chain(ret_tys.iter_mut())
+                                    .for_each(erase_soa_ty);
                             }
                             _ => {}
                         }
@@ -943,41 +636,201 @@ pub fn lower_soa_module(module: &mut Module) {
                 param_tys, ret_tys, ..
             } = &mut func.blocks[cur_bi].term
             {
-                for ty in param_tys.iter_mut().chain(ret_tys.iter_mut()) {
-                    if matches!(ty, Type::Soa(_)) {
-                        *ty = Type::Ptr;
-                    }
-                }
+                param_tys
+                    .iter_mut()
+                    .chain(ret_tys.iter_mut())
+                    .for_each(erase_soa_ty);
             }
         }
 
         // Rewrite all `Type::Soa(_)` types in this function to `Type::Ptr`.
-        for ty in &mut func.value_types {
-            if matches!(ty, Type::Soa(_)) {
-                *ty = Type::Ptr;
-            }
-        }
-        for ty in &mut func.rets {
-            if matches!(ty, Type::Soa(_)) {
-                *ty = Type::Ptr;
-            }
-        }
+        func.value_types.iter_mut().for_each(erase_soa_ty);
+        func.rets.iter_mut().for_each(erase_soa_ty);
     }
 
     for ext in &mut module.externs {
-        for ty in &mut ext.params {
-            if matches!(ty, Type::Soa(_)) {
-                *ty = Type::Ptr;
-            }
-        }
-        for ty in &mut ext.rets {
-            if matches!(ty, Type::Soa(_)) {
-                *ty = Type::Ptr;
-            }
-        }
+        ext.params.iter_mut().for_each(erase_soa_ty);
+        ext.rets.iter_mut().for_each(erase_soa_ty);
     }
 
     // All SoA schemas were taken via `std::mem::take` and lowered into flat Low IR.
+}
+
+fn erase_soa_ty(ty: &mut Type) {
+    if matches!(ty, Type::Soa(_)) {
+        *ty = Type::Ptr;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_soa_hook_dispatch(
+    func: &mut bedrock_ir::Function,
+    cur_bi: usize,
+    used_block_names: &mut HashSet<String>,
+    split_tag: &mut u32,
+    prefix: &str,
+    join_suffix: &str,
+    hook_kind: crate::HookKind,
+    libc_target: Option<&crate::LibcTarget>,
+    param_tys: Vec<Type>,
+    args: Vec<ValueId>,
+    dst: Option<ValueId>,
+    start_len: usize,
+    loc: &Option<bedrock_ir::SourceLoc>,
+    new_insts: &mut Vec<Inst>,
+    new_locs: &mut Vec<Option<bedrock_ir::SourceLoc>>,
+) -> usize {
+    let ret_tys = if dst.is_some() {
+        vec![Type::Ptr]
+    } else {
+        Vec::new()
+    };
+    match hook_kind {
+        crate::HookKind::Libc => {
+            emit_libc_call(func, libc_target.unwrap(), args, dst, new_insts);
+            cur_bi
+        }
+        crate::HookKind::Direct(hook_fn) => {
+            new_insts.push(Inst::CallIndirect {
+                dsts: dst.into_iter().collect(),
+                callee_ptr: hook_fn,
+                param_tys,
+                param_attrs: Vec::new(),
+                ret_tys,
+                args,
+            });
+            cur_bi
+        }
+        crate::HookKind::Dynamic(hook_fn) => {
+            let null_fn = func.alloc_value(Type::Ptr, None);
+            let fn_is_null = func.alloc_value(Type::Bool, None);
+            new_insts.push(Inst::IConst {
+                dst: null_fn,
+                ty: Type::Ptr,
+                value: 0,
+            });
+            new_insts.push(Inst::Icmp {
+                dst: fn_is_null,
+                op: IcmpOp::Eq,
+                lhs: hook_fn,
+                rhs: null_fn,
+            });
+            let added_pre = new_insts.len() - start_len;
+            new_locs.extend(std::iter::repeat_with(|| loc.clone()).take(added_pre));
+
+            let old_term = std::mem::replace(&mut func.blocks[cur_bi].term, Term::Ret(Vec::new()));
+            let old_term_loc = func.blocks[cur_bi].term_loc.take();
+            let old_loop_hint = func.blocks[cur_bi].loop_hint.take();
+            let old_branch_hint = func.blocks[cur_bi].branch_hint.take();
+            func.blocks[cur_bi]
+                .set_insts_with_locs(std::mem::take(new_insts), std::mem::take(new_locs));
+
+            let tag = *split_tag;
+            *split_tag += 1;
+            let libc_id = BlockId(func.blocks.len() as u32);
+            let custom_id = BlockId(libc_id.0 + 1);
+            let join_id = BlockId(libc_id.0 + 2);
+            let libc_name =
+                crate::fresh_block_name(used_block_names, format!("{prefix}{tag}_libc"));
+            let custom_name =
+                crate::fresh_block_name(used_block_names, format!("{prefix}{tag}_custom"));
+            let join_name =
+                crate::fresh_block_name(used_block_names, format!("{prefix}{tag}_{join_suffix}"));
+
+            func.blocks[cur_bi].term = Term::BrIf {
+                cond: fn_is_null,
+                then_target: BranchTarget {
+                    block: libc_id,
+                    args: vec![],
+                },
+                else_target: BranchTarget {
+                    block: custom_id,
+                    args: vec![],
+                },
+            };
+            func.blocks[cur_bi].term_loc = loc.clone();
+
+            let p_libc = dst.map(|_| func.alloc_value(Type::Ptr, None));
+            let mut libc_insts = Vec::new();
+            emit_libc_call(
+                func,
+                libc_target.unwrap(),
+                args.clone(),
+                p_libc,
+                &mut libc_insts,
+            );
+            crate::push_block_with_loc(
+                func,
+                libc_name,
+                vec![],
+                libc_insts,
+                Term::Br(BranchTarget {
+                    block: join_id,
+                    args: p_libc.into_iter().collect(),
+                }),
+                loc.clone(),
+            );
+
+            let p_custom = dst.map(|_| func.alloc_value(Type::Ptr, None));
+            crate::push_block_with_loc(
+                func,
+                custom_name,
+                vec![],
+                vec![Inst::CallIndirect {
+                    dsts: p_custom.into_iter().collect(),
+                    callee_ptr: hook_fn,
+                    param_tys,
+                    param_attrs: Vec::new(),
+                    ret_tys,
+                    args,
+                }],
+                Term::Br(BranchTarget {
+                    block: join_id,
+                    args: p_custom.into_iter().collect(),
+                }),
+                loc.clone(),
+            );
+
+            func.blocks.push(Block {
+                name: join_name,
+                params: dst.into_iter().collect(),
+                insts: Vec::new(),
+                inst_locs: Vec::new(),
+                term: old_term,
+                term_loc: old_term_loc,
+                loop_hint: old_loop_hint,
+                branch_hint: old_branch_hint,
+            });
+            join_id.0 as usize
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_soa_field_addr(
+    func: &mut bedrock_ir::Function,
+    schemas: &[bedrock_ir::SoaSchema],
+    local_cols: &HashMap<(ValueId, u32), ValueId>,
+    hdr_regions: &HashMap<SoaId, Option<u32>>,
+    schema: SoaId,
+    field: u32,
+    slot: usize,
+    region_id: Option<u32>,
+    table: ValueId,
+    index: ValueId,
+    out: &mut Vec<Inst>,
+) -> (Type, ValueId, MemAttrs) {
+    let fty = schemas[schema.0 as usize].fields[field as usize].ty;
+    let elem_sz = fty.byte_size().unwrap() as i64;
+    let hdr_rid = hdr_regions.get(&schema).copied().flatten();
+    let col_ptr = resolve_col_ptr(func, local_cols, table, field, slot, hdr_rid, out);
+    let addr = crate::emit_elem_addr(func, col_ptr, index, elem_sz, None, out);
+    let attrs = MemAttrs {
+        alias_region: region_id,
+        align: fty.byte_size(),
+        ..MemAttrs::new()
+    };
+    (fty, addr, attrs)
 }
 
 fn resolve_col_ptr(
@@ -1017,54 +870,4 @@ fn resolve_col_ptr(
         },
     });
     col_ptr
-}
-
-fn emit_elem_addr(
-    func: &mut bedrock_ir::Function,
-    col_ptr: ValueId,
-    index: ValueId,
-    elem_sz: i64,
-    out: &mut Vec<Inst>,
-) -> ValueId {
-    let byte_off = if elem_sz == 1 {
-        index
-    } else {
-        let stride = func.alloc_value(Type::U64, None);
-        out.push(Inst::IConst {
-            dst: stride,
-            ty: Type::U64,
-            value: elem_sz as i128,
-        });
-        let prod = func.alloc_value(Type::U64, None);
-        out.push(Inst::IntBin {
-            dst: prod,
-            op: IntBinOp::Mul,
-            lhs: index,
-            rhs: stride,
-            flags: IntFlags::NUW,
-        });
-        prod
-    };
-    let addr = func.alloc_value(Type::Ptr, None);
-    out.push(Inst::PtrAdd {
-        dst: addr,
-        base: col_ptr,
-        offset: byte_off,
-        inbounds: true,
-    });
-    addr
-}
-
-fn fresh_soa_block_name(used: &mut HashSet<String>, base: String) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut n = 0u32;
-    loop {
-        let cand = format!("{base}_{n}");
-        if used.insert(cand.clone()) {
-            return cand;
-        }
-        n += 1;
-    }
 }

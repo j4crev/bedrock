@@ -293,33 +293,104 @@ priv fn merge_alloc_prov(move dst: AllocProvState, src: AllocProvState) -> (Allo
     }
 }
 
-priv fn addr_may_hold_region_ptrs(
-    addr: ValueId,
-    prov: Vec<Vec<ValueId>>,
-    alloc_prov: Vec<AllocProvState>,
-    alloc_has_stored_ptrs: Set<ValueId>,
-    region_any_stored_ptrs: Set<ValueId>,
-    region_unknown_store: Set<ValueId>,
-) -> Vec<ValueId> {
+priv struct RegionProvState {
+    nvals: u64
+    prov: Vec<Vec<ValueId>>
+    must_reg: Vec<MustReg>
+    alloc_prov: Vec<AllocProvState>
+    alloc_has_stored_ptrs: Set<ValueId>
+    stored_targets: Map<ValueId, Vec<ValueId>>
+    alloc_stored_unknown: Set<ValueId>
+    region_any_stored_ptrs: Set<ValueId>
+    region_unknown_store: Set<ValueId>
+}
+
+priv fn RegionProvState.set_must(mut s: RegionProvState, idx: u64, src: MustReg) -> bool {
+    let (nm, mch) = merge_must_reg(s.must_reg[idx], src)
+    if mch { s.must_reg[idx] = nm }
+    mch
+}
+
+priv fn RegionProvState.merge_alloc(mut s: RegionProvState, idx: u64, src: AllocProvState) -> bool {
+    let cur_ap = s.alloc_prov[idx].clone()
+    let (nap, ach) = merge_alloc_prov(move cur_ap, src)
+    if ach { s.alloc_prov[idx] = move nap }
+    ach
+}
+
+priv fn RegionProvState.mark_unknown(mut s: RegionProvState, idx: u64) -> bool {
+    if !(s.alloc_prov[idx] is .Unknown) {
+        s.alloc_prov[idx] = .Unknown
+        true
+    } else {
+        false
+    }
+}
+
+priv fn RegionProvState.addr_taint(s: RegionProvState, addr: ValueId) -> Vec<ValueId> {
     let out: Vec<ValueId> = []
     let ai = addr.id.to_u64()
-    if ai >= prov.len() { return out }
-    for r in prov[ai] {
-        let hit = match alloc_prov[ai] {
+    if ai >= s.prov.len() { return out }
+    for r in s.prov[ai] {
+        let hit = match s.alloc_prov[ai] {
             .Known { allocs } => {
-                if region_unknown_store.contains(r) {
+                if s.region_unknown_store.contains(r) {
                     true
                 } else {
                     for a in allocs {
-                        if alloc_has_stored_ptrs.contains(a) { break true }
+                        if s.alloc_has_stored_ptrs.contains(a) { break true }
                     } else { false }
                 }
             }
-            .Unknown | .Bottom => region_unknown_store.contains(r) || region_any_stored_ptrs.contains(r)
+            .Unknown | .Bottom => s.region_unknown_store.contains(r) || s.region_any_stored_ptrs.contains(r)
         }
         if hit { out.push(r) }
     }
     out
+}
+
+priv fn RegionProvState.taint_dst_from_addr(mut s: RegionProvState, dst: ValueId, addr: ValueId) -> bool {
+    let di = dst.id.to_u64()
+    let ch = false
+    for r in s.addr_taint(addr) {
+        if vec_insert_val(mut s.prov[di], r) { ch = true }
+        if s.mark_unknown(di) { ch = true }
+    }
+    ch
+}
+
+priv fn RegionProvState.record_store(mut s: RegionProvState, addr: ValueId, val: ValueId) -> bool {
+    let vi = val.id.to_u64()
+    let ai = addr.id.to_u64()
+    let ch = false
+    if vi < s.nvals && ai < s.nvals && s.prov[vi].len() == 1 && s.prov[ai].len() == 1 {
+        let r_val = s.prov[vi][0]
+        if s.prov[ai][0] == r_val {
+            if s.region_any_stored_ptrs.insert(r_val) { ch = true }
+            match s.alloc_prov[ai] {
+                .Unknown | .Bottom => {
+                    if s.region_unknown_store.insert(r_val) { ch = true }
+                }
+                .Known { allocs: dst_allocs } => {
+                    for a in dst_allocs {
+                        if s.alloc_has_stored_ptrs.insert(a) { ch = true }
+                        match s.alloc_prov[vi] {
+                            .Known { allocs: val_allocs } => {
+                                let st = s.stored_targets.get_cloned(a) ?? []
+                                let st_ch = false
+                                for va in val_allocs { if vec_insert_val(mut st, va) { st_ch = true } }
+                                if st_ch { s.stored_targets.insert(a, move st); ch = true }
+                            }
+                            .Unknown | .Bottom => {
+                                if s.alloc_stored_unknown.insert(a) { ch = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ch
 }
 
 /// Full compile-time lifetime & escape verifier for lexical `region_enter` / `region_alloc` /
@@ -349,11 +420,17 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
         if pi < nvals { must_reg[pi] = .Top }
     }
 
-    let alloc_has_stored_ptrs: Set<ValueId> = Set.new()
-    let stored_targets: Map<ValueId, Vec<ValueId>> = Map.new()
-    let alloc_stored_unknown: Set<ValueId> = Set.new()
-    let region_any_stored_ptrs: Set<ValueId> = Set.new()
-    let region_unknown_store: Set<ValueId> = Set.new()
+    let st = RegionProvState {
+        nvals,
+        prov: move prov,
+        must_reg: move must_reg,
+        alloc_prov: move alloc_prov,
+        alloc_has_stored_ptrs: Set.new(),
+        stored_targets: Map.new(),
+        alloc_stored_unknown: Set.new(),
+        region_any_stored_ptrs: Set.new(),
+        region_unknown_store: Set.new(),
+    }
 
     // 1. Fixed-point provenance, must-region, and 3-state alloc_prov propagation.
     let changed = true
@@ -366,111 +443,38 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                 match inst {
                     .RegionAlloc { dst, reg, .. } => {
                         let di = dst.id.to_u64()
-                        if vec_insert_val(mut prov[di], reg) { changed = true }
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Exact { reg })
-                        if mch { must_reg[di] = nm; changed = true }
-                        let cur_ap = alloc_prov[di].clone()
-                        let (nap, ach) = merge_alloc_prov(move cur_ap, .Known { allocs: [dst] })
-                        if ach { alloc_prov[di] = move nap; changed = true }
+                        if vec_insert_val(mut st.prov[di], reg) { changed = true }
+                        if st.set_must(di, .Exact { reg }) { changed = true }
+                        if st.merge_alloc(di, .Known { allocs: [dst] }) { changed = true }
                     }
                     .Store { addr, val, .. } | .AtomicStore { addr, val, .. } | .AtomicRmw { addr, val, .. } => {
-                        let vi = val.id.to_u64()
-                        let ai = addr.id.to_u64()
-                        if vi < nvals && ai < nvals && prov[vi].len() == 1 && prov[ai].len() == 1 {
-                            let r_val = prov[vi][0]
-                            if prov[ai][0] == r_val {
-                                if region_any_stored_ptrs.insert(r_val) { changed = true }
-                                match alloc_prov[ai] {
-                                    .Unknown | .Bottom => {
-                                        if region_unknown_store.insert(r_val) { changed = true }
-                                    }
-                                    .Known { allocs: dst_allocs } => {
-                                        for a in dst_allocs {
-                                            if alloc_has_stored_ptrs.insert(a) { changed = true }
-                                            match alloc_prov[vi] {
-                                                .Known { allocs: val_allocs } => {
-                                                    let st = stored_targets.get_cloned(a) ?? []
-                                                    let st_ch = false
-                                                    for va in val_allocs { if vec_insert_val(mut st, va) { st_ch = true } }
-                                                    if st_ch { stored_targets.insert(a, move st); changed = true }
-                                                }
-                                                .Unknown | .Bottom => {
-                                                    if alloc_stored_unknown.insert(a) { changed = true }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        if st.record_store(addr, val) { changed = true }
                         if inst is .AtomicRmw { dst, .. } {
-                            let di = dst.id.to_u64()
-                            let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                            if mch { must_reg[di] = nm; changed = true }
-                            let tainted = addr_may_hold_region_ptrs(addr, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
-                            for r in tainted {
-                                if vec_insert_val(mut prov[di], r) { changed = true }
-                                if !(alloc_prov[di] is .Unknown) { alloc_prov[di] = .Unknown; changed = true }
-                            }
+                            if st.set_must(dst.id.to_u64(), .Top) { changed = true }
+                            if st.taint_dst_from_addr(dst, addr) { changed = true }
                         }
                     }
                     .AtomicCmpxchg { dst_old, dst_ok, addr, desired, .. } => {
-                        let d0 = dst_old.id.to_u64()
-                        let d1 = dst_ok.id.to_u64()
-                        let (nm0, mch0) = merge_must_reg(must_reg[d0], .Top)
-                        if mch0 { must_reg[d0] = nm0; changed = true }
-                        let (nm1, mch1) = merge_must_reg(must_reg[d1], .Top)
-                        if mch1 { must_reg[d1] = nm1; changed = true }
-                        let vi = desired.id.to_u64()
-                        let ai = addr.id.to_u64()
-                        if vi < nvals && ai < nvals && prov[vi].len() == 1 && prov[ai].len() == 1 {
-                            let r_val = prov[vi][0]
-                            if prov[ai][0] == r_val {
-                                if region_any_stored_ptrs.insert(r_val) { changed = true }
-                                match alloc_prov[ai] {
-                                    .Unknown | .Bottom => {
-                                        if region_unknown_store.insert(r_val) { changed = true }
-                                    }
-                                    .Known { allocs: dst_allocs } => {
-                                        for a in dst_allocs {
-                                            if alloc_has_stored_ptrs.insert(a) { changed = true }
-                                            match alloc_prov[vi] {
-                                                .Known { allocs: val_allocs } => {
-                                                    let st = stored_targets.get_cloned(a) ?? []
-                                                    let st_ch = false
-                                                    for va in val_allocs { if vec_insert_val(mut st, va) { st_ch = true } }
-                                                    if st_ch { stored_targets.insert(a, move st); changed = true }
-                                                }
-                                                .Unknown | .Bottom => {
-                                                    if alloc_stored_unknown.insert(a) { changed = true }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let tainted = addr_may_hold_region_ptrs(addr, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
-                        for r in tainted {
-                            if vec_insert_val(mut prov[d0], r) { changed = true }
-                            if !(alloc_prov[d0] is .Unknown) { alloc_prov[d0] = .Unknown; changed = true }
-                        }
+                        if st.set_must(dst_old.id.to_u64(), .Top) { changed = true }
+                        if st.set_must(dst_ok.id.to_u64(), .Top) { changed = true }
+                        if st.record_store(addr, desired) { changed = true }
+                        if st.taint_dst_from_addr(dst_old, addr) { changed = true }
                     }
                     .Memcpy { dst, src, .. } | .Memmove { dst, src, .. } => {
-                        let tainted = addr_may_hold_region_ptrs(src, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
+                        let tainted = st.addr_taint(src)
                         let si = src.id.to_u64()
                         let di = dst.id.to_u64()
-                        if !tainted.is_empty() && prov[si].len() == 1 && prov[di].len() == 1 && prov[di][0] == tainted[0] {
+                        if !tainted.is_empty() && st.prov[si].len() == 1 && st.prov[di].len() == 1 && st.prov[di][0] == tainted[0] {
                             let r = tainted[0]
-                            if region_any_stored_ptrs.insert(r) { changed = true }
-                            match alloc_prov[di] {
+                            if st.region_any_stored_ptrs.insert(r) { changed = true }
+                            match st.alloc_prov[di] {
                                 .Unknown | .Bottom => {
-                                    if region_unknown_store.insert(r) { changed = true }
+                                    if st.region_unknown_store.insert(r) { changed = true }
                                 }
                                 .Known { allocs: dst_allocs } => {
                                     for a in dst_allocs {
-                                        if alloc_has_stored_ptrs.insert(a) { changed = true }
-                                        if alloc_stored_unknown.insert(a) { changed = true }
+                                        if st.alloc_has_stored_ptrs.insert(a) { changed = true }
+                                        if st.alloc_stored_unknown.insert(a) { changed = true }
                                     }
                                 }
                             }
@@ -479,129 +483,100 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                     .Load { dst, ty, addr, .. } | .AtomicLoad { dst, ty, addr, .. } => {
                         let di = dst.id.to_u64()
                         let ai = addr.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                        if mch { must_reg[di] = nm; changed = true }
-                        let tainted = addr_may_hold_region_ptrs(addr, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
+                        if st.set_must(di, .Top) { changed = true }
+                        let tainted = st.addr_taint(addr)
                         let is_tainted = !tainted.is_empty()
-                        for r in tainted { if vec_insert_val(mut prov[di], r) { changed = true } }
+                        for r in tainted { if vec_insert_val(mut st.prov[di], r) { changed = true } }
                         if is_tainted {
                             let precise = false
                             let has_unk_reg = false
-                            for r in prov[ai] { if region_unknown_store.contains(r) { has_unk_reg = true } }
+                            for r in st.prov[ai] { if st.region_unknown_store.contains(r) { has_unk_reg = true } }
                             if (ty is .Ptr) && !has_unk_reg {
-                                if alloc_prov[ai] is .Known { allocs: addr_allocs } {
+                                if st.alloc_prov[ai] is .Known { allocs: addr_allocs } {
                                     let any_unk = false
-                                    for a in addr_allocs { if alloc_stored_unknown.contains(a) { any_unk = true } }
+                                    for a in addr_allocs { if st.alloc_stored_unknown.contains(a) { any_unk = true } }
                                     if !any_unk {
                                         let targets: Vec<ValueId> = []
                                         for a in addr_allocs {
-                                            if stored_targets.get_cloned(a) is .Some(ts) {
+                                            if st.stored_targets.get_cloned(a) is .Some(ts) {
                                                 for t in ts { let _ = vec_insert_val(mut targets, t) }
                                             }
                                         }
                                         if !targets.is_empty() {
                                             precise = true
-                                            let cur_ap = alloc_prov[di].clone()
-                                            let (nap, ach) = merge_alloc_prov(move cur_ap, .Known { allocs: move targets })
-                                            if ach { alloc_prov[di] = move nap; changed = true }
+                                            if st.merge_alloc(di, .Known { allocs: move targets }) { changed = true }
                                         }
                                     }
                                 }
                             }
-                            if !precise && !(alloc_prov[di] is .Unknown) {
-                                alloc_prov[di] = .Unknown
-                                changed = true
-                            }
+                            if !precise && st.mark_unknown(di) { changed = true }
                         }
                     }
                     .PtrAdd { dst, base, offset, .. } => {
                         let di = dst.id.to_u64()
                         let bi_v = base.id.to_u64()
                         let oi = offset.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], must_reg[bi_v])
-                        if mch { must_reg[di] = nm; changed = true }
+                        if st.set_must(di, st.must_reg[bi_v]) { changed = true }
                         let merged: Vec<ValueId> = []
-                        for r in prov[bi_v] { merged.push(r) }
-                        for r in prov[oi] { merged.push(r) }
-                        for r in merged { if vec_insert_val(mut prov[di], r) { changed = true } }
-                        if prov[oi].is_empty() {
-                            let base_ap = alloc_prov[bi_v].clone()
-                            let cur_ap = alloc_prov[di].clone()
-                            let (nap, ach) = merge_alloc_prov(move cur_ap, base_ap)
-                            if ach { alloc_prov[di] = move nap; changed = true }
-                        } else if !(alloc_prov[di] is .Unknown) {
-                            alloc_prov[di] = .Unknown; changed = true
+                        for r in st.prov[bi_v] { merged.push(r) }
+                        for r in st.prov[oi] { merged.push(r) }
+                        for r in merged { if vec_insert_val(mut st.prov[di], r) { changed = true } }
+                        if st.prov[oi].is_empty() {
+                            let base_ap = st.alloc_prov[bi_v].clone()
+                            if st.merge_alloc(di, base_ap) { changed = true }
+                        } else if st.mark_unknown(di) {
+                            changed = true
                         }
                     }
                     .IntToPtr { dst, src } => {
                         let di = dst.id.to_u64()
                         let si = src.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                        if mch { must_reg[di] = nm; changed = true }
-                        let merged: Vec<ValueId> = []
-                        for r in prov[si] { merged.push(r) }
+                        if st.set_must(di, .Top) { changed = true }
+                        let merged = st.prov[si].clone()
                         for r in merged {
-                            if vec_insert_val(mut prov[di], r) { changed = true }
-                            if !(alloc_prov[di] is .Unknown) { alloc_prov[di] = .Unknown; changed = true }
+                            if vec_insert_val(mut st.prov[di], r) { changed = true }
+                            if st.mark_unknown(di) { changed = true }
                         }
                     }
                     .Select { dst, on_true, on_false, .. } => {
                         let di = dst.id.to_u64()
                         let ti = on_true.id.to_u64()
                         let fi_v = on_false.id.to_u64()
-                        let (nm1, mch1) = merge_must_reg(must_reg[di], must_reg[ti])
-                        if mch1 { must_reg[di] = nm1; changed = true }
-                        let (nm2, mch2) = merge_must_reg(must_reg[di], must_reg[fi_v])
-                        if mch2 { must_reg[di] = nm2; changed = true }
+                        if st.set_must(di, st.must_reg[ti]) { changed = true }
+                        if st.set_must(di, st.must_reg[fi_v]) { changed = true }
                         let merged: Vec<ValueId> = []
-                        for r in prov[ti] { merged.push(r) }
-                        for r in prov[fi_v] { merged.push(r) }
-                        for r in merged { if vec_insert_val(mut prov[di], r) { changed = true } }
+                        for r in st.prov[ti] { merged.push(r) }
+                        for r in st.prov[fi_v] { merged.push(r) }
+                        for r in merged { if vec_insert_val(mut st.prov[di], r) { changed = true } }
                         for arm_i in [ti, fi_v] {
-                            if !prov[arm_i].is_empty() {
-                                let arm_ap: AllocProvState = if alloc_prov[arm_i] is .Bottom { .Unknown } else { alloc_prov[arm_i].clone() }
-                                let cur_ap = alloc_prov[di].clone()
-                                let (nap, ach) = merge_alloc_prov(move cur_ap, arm_ap)
-                                if ach { alloc_prov[di] = move nap; changed = true }
+                            if !st.prov[arm_i].is_empty() {
+                                let arm_ap: AllocProvState = if st.alloc_prov[arm_i] is .Bottom { .Unknown } else { st.alloc_prov[arm_i].clone() }
+                                if st.merge_alloc(di, arm_ap) { changed = true }
                             }
                         }
                     }
                     .StreamSlice { dst, base, .. } => {
                         let di = dst.id.to_u64()
                         let bi_v = base.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                        if mch { must_reg[di] = nm; changed = true }
-                        let merged: Vec<ValueId> = []
-                        for r in prov[bi_v] { merged.push(r) }
-                        for r in merged { if vec_insert_val(mut prov[di], r) { changed = true } }
-                        let base_ap = alloc_prov[bi_v].clone()
-                        let cur_ap = alloc_prov[di].clone()
-                        let (nap, ach) = merge_alloc_prov(move cur_ap, base_ap)
-                        if ach { alloc_prov[di] = move nap; changed = true }
+                        if st.set_must(di, .Top) { changed = true }
+                        let merged = st.prov[bi_v].clone()
+                        for r in merged { if vec_insert_val(mut st.prov[di], r) { changed = true } }
+                        let base_ap = st.alloc_prov[bi_v].clone()
+                        if st.merge_alloc(di, base_ap) { changed = true }
                     }
                     .StreamMap { dst, stream, env, .. } | .StreamFilter { dst, stream, env, .. } => {
                         let di = dst.id.to_u64()
                         let si = stream.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                        if mch { must_reg[di] = nm; changed = true }
-                        let merged: Vec<ValueId> = []
-                        for r in prov[si] { merged.push(r) }
-                        for ev in env { for r in prov[ev.id.to_u64()] { merged.push(r) } }
-                        for r in merged { if vec_insert_val(mut prov[di], r) { changed = true } }
-                        let src_ap = alloc_prov[si].clone()
-                        let cur_ap = alloc_prov[di].clone()
-                        let (nap, ach) = merge_alloc_prov(move cur_ap, src_ap)
-                        if ach { alloc_prov[di] = move nap; changed = true }
+                        if st.set_must(di, .Top) { changed = true }
+                        let merged = st.prov[si].clone()
+                        for ev in env { for r in st.prov[ev.id.to_u64()] { merged.push(r) } }
+                        for r in merged { if vec_insert_val(mut st.prov[di], r) { changed = true } }
+                        let src_ap = st.alloc_prov[si].clone()
+                        if st.merge_alloc(di, src_ap) { changed = true }
                     }
                     .StreamReduce { dst, stream, .. } => {
-                        let di = dst.id.to_u64()
-                        let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                        if mch { must_reg[di] = nm; changed = true }
-                        let tainted = addr_may_hold_region_ptrs(stream, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
-                        for r in tainted {
-                            if vec_insert_val(mut prov[di], r) { changed = true }
-                            if !(alloc_prov[di] is .Unknown) { alloc_prov[di] = .Unknown; changed = true }
-                        }
+                        if st.set_must(dst.id.to_u64(), .Top) { changed = true }
+                        if st.taint_dst_from_addr(dst, stream) { changed = true }
                     }
                     .Icmp { .. } | .Fcmp { .. } | .RegionEnter { .. } | .RegionExit { .. }
                     | .SoaLoad { .. } | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. }
@@ -610,9 +585,7 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                     | .SoaAlloc { .. } | .SoaFree { .. } | .SoaStore { .. }
                     | .StreamSoa { .. } | .StreamRange { .. } => {
                         for d in inst_results(inst) {
-                            let di = d.id.to_u64()
-                            let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                            if mch { must_reg[di] = nm; changed = true }
+                            if st.set_must(d.id.to_u64(), .Top) { changed = true }
                         }
                     }
                     _ => {
@@ -621,15 +594,14 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                             let p_merged: Vec<ValueId> = []
                             for u in inst_uses(inst) {
                                 let ui = u.id.to_u64()
-                                if ui < nvals { for r in prov[ui] { p_merged.push(r) } }
+                                if ui < nvals { for r in st.prov[ui] { p_merged.push(r) } }
                             }
                             for d in dsts {
                                 let di = d.id.to_u64()
-                                let (nm, mch) = merge_must_reg(must_reg[di], .Top)
-                                if mch { must_reg[di] = nm; changed = true }
+                                if st.set_must(di, .Top) { changed = true }
                                 for r in p_merged {
-                                    if vec_insert_val(mut prov[di], r) { changed = true }
-                                    if !(alloc_prov[di] is .Unknown) { alloc_prov[di] = .Unknown; changed = true }
+                                    if vec_insert_val(mut st.prov[di], r) { changed = true }
+                                    if st.mark_unknown(di) { changed = true }
                                 }
                             }
                         }
@@ -637,17 +609,7 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                 }
             }
             // Propagate across branch targets into block params.
-            let targets: Vec<BranchTarget> = match blk.term {
-                .Br { target, .. } => [target.clone()]
-                .BrIf { then_target, else_target, .. } => [then_target.clone(), else_target.clone()]
-                .Switch { default_target, cases, .. } => {
-                    let ts: Vec<BranchTarget> = [default_target.clone()]
-                    for c in cases { ts.push(c.target.clone()) }
-                    ts
-                }
-                _ => []
-            }
-            for t in targets {
+            for t in term_targets(blk.term) {
                 let dbi = t.block.id.to_u64()
                 if dbi >= f.blocks.len() { continue }
                 let dest = f.blocks[dbi]
@@ -656,15 +618,12 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                     let ai = t.args[k].id.to_u64()
                     let pi = dest.params[k].id.to_u64()
                     if ai >= nvals || pi >= nvals { continue }
-                    let (nm, mch) = merge_must_reg(must_reg[pi], must_reg[ai])
-                    if mch { must_reg[pi] = nm; changed = true }
-                    let src_p = prov[ai].clone()
-                    for r in src_p { if vec_insert_val(mut prov[pi], r) { changed = true } }
-                    if !prov[ai].is_empty() {
-                        let arm_ap: AllocProvState = if alloc_prov[ai] is .Bottom { .Unknown } else { alloc_prov[ai].clone() }
-                        let cur_ap = alloc_prov[pi].clone()
-                        let (nap, ach) = merge_alloc_prov(move cur_ap, arm_ap)
-                        if ach { alloc_prov[pi] = move nap; changed = true }
+                    if st.set_must(pi, st.must_reg[ai]) { changed = true }
+                    let src_p = st.prov[ai].clone()
+                    for r in src_p { if vec_insert_val(mut st.prov[pi], r) { changed = true } }
+                    if !st.prov[ai].is_empty() {
+                        let arm_ap: AllocProvState = if st.alloc_prov[ai] is .Bottom { .Unknown } else { st.alloc_prov[ai].clone() }
+                        if st.merge_alloc(pi, arm_ap) { changed = true }
                     }
                 }
             }
@@ -691,7 +650,7 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
             for u in inst_uses(inst) {
                 let ui = u.id.to_u64()
                 if ui < nvals {
-                    for r in prov[ui] {
+                    for r in st.prov[ui] {
                         if !vec_contains_val(active, r) {
                             push_verr(mut errs, "E_VERIFY_REGION", "$ctx: value %v${u.id} derived from region %v${r.id} used after `region_exit`")
                         }
@@ -732,11 +691,11 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                 .Store { ty, addr, val, .. } => {
                     let vi = val.id.to_u64()
                     let ai = addr.id.to_u64()
-                    if vi < nvals && !prov[vi].is_empty() {
+                    if vi < nvals && !st.prov[vi].is_empty() {
                         let same_region = false
-                        if (ty is .Ptr) && prov[vi].len() == 1 && ai < nvals {
-                            let r_val = prov[vi][0]
-                            if must_reg[ai] is .Exact { reg: mr } {
+                        if (ty is .Ptr) && st.prov[vi].len() == 1 && ai < nvals {
+                            let r_val = st.prov[vi][0]
+                            if st.must_reg[ai] is .Exact { reg: mr } {
                                 if mr == r_val { same_region = true }
                             }
                         }
@@ -746,12 +705,12 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                     }
                 }
                 .Memcpy { dst, src, .. } | .Memmove { dst, src, .. } => {
-                    let src_tainted = addr_may_hold_region_ptrs(src, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
+                    let src_tainted = st.addr_taint(src)
                     if !src_tainted.is_empty() {
                         let di = dst.id.to_u64()
                         let same_region = false
                         if src_tainted.len() == 1 && di < nvals {
-                            if must_reg[di] is .Exact { reg: mr } {
+                            if st.must_reg[di] is .Exact { reg: mr } {
                                 if mr == src_tainted[0] { same_region = true }
                             }
                         }
@@ -762,65 +721,57 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
                 }
                 .InlineAsm { args, .. } => {
                     for a in args {
-                        if !prov[a.id.to_u64()].is_empty() {
+                        if !st.prov[a.id.to_u64()].is_empty() {
                             push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${a.id} cannot escape via inline `asm`")
                         }
                     }
                 }
                 .SoaAlloc { allocator: .Some(a), .. } => {
-                    if !prov[a.id.to_u64()].is_empty() {
+                    if !st.prov[a.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${a.id} cannot be passed as `soa_alloc` allocator")
                     }
                 }
                 .SoaFree { deallocator: .Some(d), .. } => {
-                    if !prov[d.id.to_u64()].is_empty() {
+                    if !st.prov[d.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${d.id} cannot be passed as `soa_free` deallocator")
                     }
                 }
                 .SoaStore { val, .. } => {
-                    if !prov[val.id.to_u64()].is_empty() {
+                    if !st.prov[val.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${val.id} cannot escape via `soa_store`")
                     }
                 }
                 .Call { args, .. } | .CallIndirect { args, .. } => {
                     for a in args {
-                        if !prov[a.id.to_u64()].is_empty() {
+                        if !st.prov[a.id.to_u64()].is_empty() {
                             push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${a.id} cannot escape via function call")
                         }
                     }
                 }
-                .StreamMap { stream, env, .. } | .StreamFilter { stream, env, .. } => {
-                    for ev in env {
-                        if !prov[ev.id.to_u64()].is_empty() {
-                            push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${ev.id} cannot be captured in stream stage environment")
+                .StreamMap { stream, env, .. } | .StreamFilter { stream, env, .. } | .StreamReduce { stream, env, .. } => {
+                    if inst is .StreamReduce { init, .. } {
+                        if !st.prov[init.id.to_u64()].is_empty() {
+                            push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${init.id} cannot escape via `stream_reduce` init")
                         }
                     }
-                    let st_t = addr_may_hold_region_ptrs(stream, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
-                    if !st_t.is_empty() {
-                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: stream %v${stream.id} over region memory containing stored region pointers cannot pass elements to stage callback")
-                    }
-                }
-                .StreamReduce { stream, init, env, .. } => {
-                    if !prov[init.id.to_u64()].is_empty() {
-                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${init.id} cannot escape via `stream_reduce` init")
-                    }
+                    let stage_label = if inst is .StreamReduce { "`stream_reduce`" } else { "stream stage" }
                     for ev in env {
-                        if !prov[ev.id.to_u64()].is_empty() {
-                            push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${ev.id} cannot be captured in `stream_reduce` environment")
+                        if !st.prov[ev.id.to_u64()].is_empty() {
+                            push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated value %v${ev.id} cannot be captured in $stage_label environment")
                         }
                     }
-                    let st_t = addr_may_hold_region_ptrs(stream, prov, alloc_prov, alloc_has_stored_ptrs, region_any_stored_ptrs, region_unknown_store)
+                    let st_t = st.addr_taint(stream)
                     if !st_t.is_empty() {
-                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: stream %v${stream.id} over region memory containing stored region pointers cannot pass elements to `stream_reduce` callback")
+                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: stream %v${stream.id} over region memory containing stored region pointers cannot pass elements to callback")
                     }
                 }
                 .AtomicStore { val, .. } | .AtomicRmw { val, .. } => {
-                    if !prov[val.id.to_u64()].is_empty() {
+                    if !st.prov[val.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated pointer %v${val.id} cannot escape through atomic store/rmw")
                     }
                 }
                 .AtomicCmpxchg { desired, .. } => {
-                    if !prov[desired.id.to_u64()].is_empty() {
+                    if !st.prov[desired.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated pointer %v${desired.id} cannot escape through `atomic_cmpxchg`")
                     }
                 }
@@ -833,14 +784,14 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
         match blk.term {
             .Ret { values } => {
                 for rv in values {
-                    if !prov[rv.id.to_u64()].is_empty() {
+                    if !st.prov[rv.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated pointer %v${rv.id} cannot be returned")
                     }
                 }
             }
             .TailCall { args, .. } | .TailCallIndirect { args, .. } => {
                 for a in args {
-                    if !prov[a.id.to_u64()].is_empty() {
+                    if !st.prov[a.id.to_u64()].is_empty() {
                         push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region-allocated pointer %v${a.id} cannot escape via tail call")
                     }
                 }
@@ -852,7 +803,7 @@ priv fn verify_regions_in_func(f: Function, dom: DomTree, mut errs: Vec<IrError>
         for u in term_uses(blk.term) {
             let ui = u.id.to_u64()
             if ui < nvals {
-                for r in prov[ui] {
+                for r in st.prov[ui] {
                     if !vec_contains_val(active, r) {
                         push_verr(mut errs, "E_VERIFY_REGION", "$ctx: value %v${u.id} derived from region %v${r.id} used in terminator after `region_exit`")
                     }
@@ -953,17 +904,7 @@ priv fn verify_musttail_stack_escape(m: Module, f: Function, dom: DomTree, mut e
                     }
                 }
             }
-            let targets: Vec<BranchTarget> = match blk.term {
-                .Br { target, .. } => [target.clone()]
-                .BrIf { then_target, else_target, .. } => [then_target.clone(), else_target.clone()]
-                .Switch { default_target, cases, .. } => {
-                    let ts: Vec<BranchTarget> = [default_target.clone()]
-                    for c in cases { ts.push(c.target.clone()) }
-                    ts
-                }
-                _ => []
-            }
-            for t in targets {
+            for t in term_targets(blk.term) {
                 let dbi = t.block.id.to_u64()
                 if dbi >= f.blocks.len() { continue }
                 let dest = f.blocks[dbi]
@@ -999,12 +940,15 @@ priv fn verify_musttail_stack_escape(m: Module, f: Function, dom: DomTree, mut e
     }
 }
 
-/// Runs full IR verification on a module, returning all detected errors.
-pub fn verify_module_all(m: Module) -> Vec<IrError> {
-    let errs: Vec<IrError> = []
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
 
-    // 1. Data declarations
-    let data_names: Set<str> = Set.new()
+/// Validates all module data, extern, function, and block identifiers/linker symbols.
+priv fn verify_module_symbols(m: Module, mut errs: Vec<IrError>) {
     for d in m.data {
         if !is_valid_ir_ident(d.name) {
             push_verr(mut errs, "E_VERIFY_SYM", "invalid data name `@${d.name}`")
@@ -1012,6 +956,35 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
         if !is_valid_c_symbol(d.symbol) {
             push_verr(mut errs, "E_VERIFY_SYM", "invalid data linker symbol `${d.symbol}` (must match `[A-Za-z_][A-Za-z0-9_]*`)")
         }
+    }
+    for ext in m.externs {
+        if !is_valid_ir_ident(ext.name) {
+            push_verr(mut errs, "E_VERIFY_SYM", "invalid extern name `@${ext.name}`")
+        }
+        if !is_valid_c_symbol(ext.symbol) {
+            push_verr(mut errs, "E_VERIFY_SYM", "invalid extern linker symbol `${ext.symbol}` (must match `[A-Za-z_][A-Za-z0-9_]*`)")
+        }
+    }
+    for f in m.functions {
+        if !is_valid_ir_ident(f.name) || !is_valid_c_symbol(f.linker_symbol()) {
+            push_verr(mut errs, "E_VERIFY_SYM", "invalid function symbol `@${f.name}`")
+        }
+        for blk in f.blocks {
+            if !is_valid_ir_ident(blk.name) {
+                push_verr(mut errs, "E_VERIFY_SYM", "@${f.name}: invalid block label `${blk.name}`")
+            }
+        }
+    }
+}
+
+/// Runs full IR verification on a module, returning all detected errors.
+pub fn verify_module_all(m: Module) -> Vec<IrError> {
+    let errs: Vec<IrError> = []
+    verify_module_symbols(m, mut errs)
+
+    // 1. Data declarations
+    let data_names: Set<str> = Set.new()
+    for d in m.data {
         if !data_names.insert(d.name.clone()) {
             push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate data symbol `@${d.name}`")
         }
@@ -1068,12 +1041,6 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
     // 3. Externs
     let fn_names: Set<str> = Set.new()
     for ext in m.externs {
-        if !is_valid_ir_ident(ext.name) {
-            push_verr(mut errs, "E_VERIFY_SYM", "invalid extern name `@${ext.name}`")
-        }
-        if !is_valid_c_symbol(ext.symbol) {
-            push_verr(mut errs, "E_VERIFY_SYM", "invalid extern linker symbol `${ext.symbol}` (must match `[A-Za-z_][A-Za-z0-9_]*`)")
-        }
         if !fn_names.insert(ext.name.clone()) {
             push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate symbol `@${ext.name}`")
         }
@@ -1086,9 +1053,6 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
 
     // 4. Functions
     for f in m.functions {
-        if !is_valid_ir_ident(f.name) || !is_valid_c_symbol(f.linker_symbol()) {
-            push_verr(mut errs, "E_VERIFY_SYM", "invalid function symbol `@${f.name}`")
-        }
         if !fn_names.insert(f.name.clone()) {
             push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate function symbol `@${f.name}`")
         }
@@ -1117,7 +1081,7 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
         let nvals = f.value_types.len()
         let def_block: Vec<u64> = []
         let def_pos: Vec<u64> = []
-        for _ in 0..nvals { def_block.push(0xffff_ffff_ffff_ffffu64); def_pos.push(0) }
+        for _ in 0..nvals { def_block.push(NO_BLOCK); def_pos.push(0) }
         for pv in f.params {
             let idx = pv.id.to_u64()
             if idx < nvals { def_block[idx] = 0; def_pos[idx] = 0 }
@@ -1131,7 +1095,7 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
                 for d in inst_results(f.blocks[bi].insts[ii]) {
                     let idx = d.id.to_u64()
                     if idx < nvals {
-                        if def_block[idx] != 0xffff_ffff_ffff_ffffu64 {
+                        if def_block[idx] != NO_BLOCK {
                             push_verr(mut errs, "E_VERIFY_SSA", "@${f.name}: duplicate definition of %v${d.id}")
                         }
                         def_block[idx] = bi
@@ -1145,9 +1109,6 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
 
         for bi in 0..f.blocks.len() {
             let blk = f.blocks[bi]
-            if !is_valid_ir_ident(blk.name) {
-                push_verr(mut errs, "E_VERIFY_SYM", "@${f.name}: invalid block label `${blk.name}`")
-            }
             let ctx = "@${f.name}:${blk.name}"
             for ii in 0..blk.insts.len() {
                 let inst = blk.insts[ii]
@@ -1320,50 +1281,38 @@ pub fn verify_module_all(m: Module) -> Vec<IrError> {
                         if !(check_val_type(f, reg, mut errs, ctx) is .Region) { push_verr(mut errs, "E_VERIFY_REGION", "$ctx: region_exit requires `region` handle") }
                     }
                     .Call { dsts, callee, args, .. } => {
-                        match callee {
+                        let (expected_params, expected_rets, variadic, kind_label) = match callee {
                             .Func { id } => {
                                 let cf = m.functions[id.id.to_u64()]
-                                if args.len() != cf.params.len() { push_verr(mut errs, "E_VERIFY_CALL_ARITY", "$ctx: call arity mismatch") }
-                                else {
-                                    for ai in 0..args.len() {
-                                        if check_val_type(f, args[ai], mut errs, ctx) != cf.value_types[cf.params[ai].id.to_u64()] {
-                                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: call arg $ai type mismatch")
-                                        }
-                                    }
-                                }
-                                if !dsts.is_empty() && dsts.len() != cf.rets.len() {
-                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: call result count mismatch")
-                                }
+                                let pts: Vec<IrType> = []
+                                for p in cf.params { pts.push(cf.value_types[p.id.to_u64()]) }
+                                (move pts, cf.rets.clone(), false, "call")
                             }
                             .Extern { id } => {
                                 let ce = m.externs[id.id.to_u64()]
-                                let ok = if ce.variadic { args.len() >= ce.params.len() } else { args.len() == ce.params.len() }
-                                if !ok { push_verr(mut errs, "E_VERIFY_CALL_ARITY", "$ctx: extern call arity mismatch") }
-                                else {
-                                    for ai in 0..ce.params.len() {
-                                        if check_val_type(f, args[ai], mut errs, ctx) != ce.params[ai] {
-                                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: extern call arg $ai type mismatch")
-                                        }
-                                    }
-                                }
-                                if !dsts.is_empty() && dsts.len() != ce.rets.len() {
-                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: extern call result count mismatch")
+                                (ce.params.clone(), ce.rets.clone(), ce.variadic, "extern call")
+                            }
+                        }
+                        let arity_ok = if variadic { args.len() >= expected_params.len() } else { args.len() == expected_params.len() }
+                        if !arity_ok {
+                            push_verr(mut errs, "E_VERIFY_CALL_ARITY", "$ctx: $kind_label arity mismatch")
+                        } else {
+                            for ai in 0..expected_params.len() {
+                                if check_val_type(f, args[ai], mut errs, ctx) != expected_params[ai] {
+                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: $kind_label arg $ai type mismatch")
                                 }
                             }
+                        }
+                        if !dsts.is_empty() && dsts.len() != expected_rets.len() {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: $kind_label result count mismatch")
                         }
                     }
                     .InlineAsm { template, constraints, .. } => {
-                        for ti in 0..template.len() {
-                            if template.byte(ti) == 0u8 {
-                                push_verr(mut errs, "E_VERIFY_ASM", "$ctx: inline asm template must not contain NUL bytes")
-                                break
-                            }
+                        if has_nul_byte(template) {
+                            push_verr(mut errs, "E_VERIFY_ASM", "$ctx: inline asm template must not contain NUL bytes")
                         }
-                        for ci in 0..constraints.len() {
-                            if constraints.byte(ci) == 0u8 {
-                                push_verr(mut errs, "E_VERIFY_ASM", "$ctx: inline asm constraints must not contain NUL bytes")
-                                break
-                            }
+                        if has_nul_byte(constraints) {
+                            push_verr(mut errs, "E_VERIFY_ASM", "$ctx: inline asm constraints must not contain NUL bytes")
                         }
                     }
                     _ => {}

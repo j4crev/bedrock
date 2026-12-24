@@ -1,5 +1,29 @@
 namespace bedrock
 
+// ---- Shared test helpers ----
+
+priv fn assert_verify_fails(src: str, want_code: Option<str>) fails { IrError } {
+    let m = parse_module(src)?
+    let errs = verify_module_all(m)
+    assert !errs.is_empty()
+    if want_code is .Some(c) {
+        assert errs[0].code == c
+    }
+}
+
+priv fn assert_native_exit(src: str, opts: BuildOptions, want_code: u8) needs { std.sys.Host } fails { IrError, DriverError, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bedrock-${opts.module_name}")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let exe_path = std.path.join(tmp.path(), "${opts.module_name}_bin")
+    build_native(src, exe_path, opts)?
+    let out = std.sys.Process.run_status(std.sys.command(exe_path))?
+    if out.status is std.sys.Exit.Code { code } {
+        assert code == want_code
+    } else {
+        assert false
+    }
+}
+
 // ---- 1. Int128 unit & property tests ----
 
 test "i128 decimal, hex, binary parsing and formatting" {
@@ -89,9 +113,7 @@ test "verifier catches type mismatch, dominance error, and bad align" {
         ret %x
     }
     """
-    let m1 = parse_module(bad_type)?
-    let e1 = verify_module_all(m1)
-    assert !e1.is_empty() && e1[0].code == "E_VERIFY_RET"
+    assert_verify_fails(bad_type, .Some("E_VERIFY_RET"))?
 
     let bad_dom = """
     fn @bad_dom(%c: bool) -> i64 {
@@ -109,9 +131,7 @@ test "verifier catches type mismatch, dominance error, and bad align" {
         ret %x
     }
     """
-    let m2 = parse_module(bad_dom)?
-    let e2 = verify_module_all(m2)
-    assert !e2.is_empty() && e2[0].code == "E_VERIFY_DOM"
+    assert_verify_fails(bad_dom, .Some("E_VERIFY_DOM"))?
 
     let bad_align = """
     fn @bad_align() -> ptr {
@@ -120,9 +140,7 @@ test "verifier catches type mismatch, dominance error, and bad align" {
         ret %p
     }
     """
-    let m3 = parse_module(bad_align)?
-    let e3 = verify_module_all(m3)
-    assert !e3.is_empty() && e3[0].code == "E_VERIFY_ALIGN"
+    assert_verify_fails(bad_align, .Some("E_VERIFY_ALIGN"))?
 }
 
 test "optimizer folds constants, branches, and eliminates dead instructions" {
@@ -144,11 +162,7 @@ test "optimizer folds constants, branches, and eliminates dead instructions" {
         ret %z
     }
     """
-    let m = parse_module(src)?
-    verify_module(m)?
-    optimize_module(mut m)
-    verify_module(m)?
-    let formatted = format_module(m)
+    let formatted = pipeline_emit_ir(src, true)?
     assert formatted.contains("iconst i64 42")
     assert !formatted.contains("mul ")
     assert formatted.contains("br yes")
@@ -231,16 +245,8 @@ test "write_llvm_file and CLI check work under MemFs" {
 
 test "compile iterative fib .brir to native executable and verify fib(10) == 55" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-e2e")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-
-        let exe_path = std.path.join(tmp.path(), "fib_bin")
-        build_native(FIB_BRIR, exe_path, BuildOptions { module_name: "fib", optimize: true })?
-
-        let cmd = std.sys.command(exe_path)
-        let out = std.sys.Process.run_status(cmd)?
         // fib(10) = 55 -> process exit code 55!
-        assert out.status is std.sys.Exit.Code { code: 55 }
+        assert_native_exit(FIB_BRIR, BuildOptions { module_name: "fib", optimize: true }, 55)?
     }
 }
 
@@ -315,22 +321,13 @@ test "loop-invariant 32-bit div/rem strength reduction optimizes and runs accura
             ret %rc
         }
         """
-        let m = parse_module(src)?
-        verify_module(m)?
-        optimize_module(mut m)
-        verify_module(m)?
-        let opt_ir = format_module(m)
+        let opt_ir = pipeline_emit_ir(src, true)?
         assert opt_ir.contains("_div_guard")
         assert opt_ir.contains("_div_prep")
         assert opt_ir.contains("_div_fast")
         assert opt_ir.contains("clz ")
 
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-div-opt")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let exe_path = std.path.join(tmp.path(), "div_opt_bin")
-        build_native(src, exe_path, BuildOptions { module_name: "div_opt", optimize: true })?
-        let out = std.sys.Process.run_status(std.sys.command(exe_path))?
-        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert_native_exit(src, BuildOptions { module_name: "div_opt", optimize: true }, 0)?
     }
 }
 
@@ -378,17 +375,8 @@ test "bf16_dot parses, verifies, emits portable and native LLVM, and computes ex
         verify_module(m)?
         assert format_module(m).contains("bf16_dot ")
 
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-bf16dot")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let exe_port = std.path.join(tmp.path(), "bf16_port")
-        build_native(src, exe_port, BuildOptions { module_name: "bf16_port", optimize: true })?
-        let out_p = std.sys.Process.run_status(std.sys.command(exe_port))?
-        assert out_p.status is std.sys.Exit.Code { code: 0 }
-
-        let exe_nat = std.path.join(tmp.path(), "bf16_nat")
-        build_native(src, exe_nat, BuildOptions { module_name: "bf16_nat", optimize: true, cpu: .Some("native") })?
-        let out_n = std.sys.Process.run_status(std.sys.command(exe_nat))?
-        assert out_n.status is std.sys.Exit.Code { code: 0 }
+        assert_native_exit(src, BuildOptions { module_name: "bf16_port", optimize: true }, 0)?
+        assert_native_exit(src, BuildOptions { module_name: "bf16_nat", optimize: true, cpu: .Some("native") }, 0)?
     }
 }
 
@@ -512,9 +500,7 @@ test "CLI/systems features: unnamed_addr, nocapture/writeonly, branch hints, sel
         }
         """
 
-        let opt_m = parse_module(src)?
-        optimize_module(mut opt_m)
-        let opt_brir = format_module(opt_m)
+        let opt_brir = pipeline_emit_ir(src, true)?
         assert !opt_brir.contains("min_u <= len")
         assert !opt_brir.contains("min_u <= 64")
         assert !opt_brir.contains("subslice oob")
@@ -527,16 +513,11 @@ test "CLI/systems features: unnamed_addr, nocapture/writeonly, branch hints, sel
         assert ll.contains("!\"branch_weights\", i32 2000, i32 1")
         assert !ll.contains("@malloc(")
 
-        let tmp = std.r#test.TempDir.with_prefix("bedrock-cli-sys")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let exe = std.path.join(tmp.path(), "cli_sys_oz")
-        build_native(src, exe, BuildOptions {
+        assert_native_exit(src, BuildOptions {
             module_name: "cli_sys_oz",
             optimize: true,
             opt_level: .SizeMin,
             strip: true,
-        })?
-        let out = std.sys.Process.run_status(std.sys.command(exe))?
-        assert out.status is std.sys.Exit.Code { code: 0 }
+        }, 0)?
     }
 }

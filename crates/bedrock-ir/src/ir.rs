@@ -556,94 +556,104 @@ pub enum ParamAttr {
     NoUndef,
 }
 
-impl fmt::Display for ParamAttr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            ParamAttr::ByVal { size, align } => write!(f, "byval({size}, {align})"),
-            ParamAttr::SRet { size, align } => write!(f, "sret({size}, {align})"),
+/// Normalized pointer-attribute modifiers shared by `ParamAttr::NoAlias` and `ParamAttr::NoCapture`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PtrAttrMods {
+    pub noalias: bool,
+    pub readonly: bool,
+    pub writeonly: bool,
+    pub nocapture: bool,
+    pub nonnull: bool,
+    pub dereferenceable: u32,
+}
+
+impl ParamAttr {
+    /// Returns `true` for ABI aggregate-passing attributes (`byval` / `sret`).
+    pub fn is_abi_aggregate(self) -> bool {
+        matches!(self, ParamAttr::ByVal { .. } | ParamAttr::SRet { .. })
+    }
+
+    /// Returns normalized pointer modifiers if this attribute is `NoAlias` or `NoCapture`.
+    pub fn ptr_modifiers(self) -> Option<PtrAttrMods> {
+        match self {
             ParamAttr::NoAlias {
                 readonly,
                 writeonly,
                 nocapture,
                 nonnull,
                 dereferenceable,
-            } => {
-                if !readonly && !writeonly && !nocapture && !nonnull && dereferenceable == 0 {
-                    f.write_str("noalias")
-                } else {
-                    f.write_str("noalias(")?;
-                    let mut first = true;
-                    if readonly {
-                        f.write_str("readonly")?;
-                        first = false;
-                    }
-                    if writeonly {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        f.write_str("writeonly")?;
-                        first = false;
-                    }
-                    if nocapture {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        f.write_str("nocapture")?;
-                        first = false;
-                    }
-                    if nonnull {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        f.write_str("nonnull")?;
-                        first = false;
-                    }
-                    if dereferenceable > 0 {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        write!(f, "deref={dereferenceable}")?;
-                    }
-                    f.write_str(")")
-                }
-            }
+            } => Some(PtrAttrMods {
+                noalias: true,
+                readonly,
+                writeonly,
+                nocapture,
+                nonnull,
+                dereferenceable,
+            }),
             ParamAttr::NoCapture {
                 readonly,
                 writeonly,
                 nonnull,
                 dereferenceable,
-            } => {
-                if !readonly && !writeonly && !nonnull && dereferenceable == 0 {
-                    f.write_str("nocapture")
-                } else {
-                    f.write_str("nocapture(")?;
-                    let mut first = true;
-                    if readonly {
-                        f.write_str("readonly")?;
-                        first = false;
-                    }
-                    if writeonly {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        f.write_str("writeonly")?;
-                        first = false;
-                    }
-                    if nonnull {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        f.write_str("nonnull")?;
-                        first = false;
-                    }
-                    if dereferenceable > 0 {
-                        if !first {
-                            f.write_str(", ")?;
-                        }
-                        write!(f, "deref={dereferenceable}")?;
-                    }
-                    f.write_str(")")
+            } => Some(PtrAttrMods {
+                noalias: false,
+                readonly,
+                writeonly,
+                nocapture: true,
+                nonnull,
+                dereferenceable,
+            }),
+            ParamAttr::ByVal { .. } | ParamAttr::SRet { .. } | ParamAttr::NoUndef => None,
+        }
+    }
+}
+
+impl fmt::Display for ParamAttr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            ParamAttr::ByVal { size, align } => write!(f, "byval({size}, {align})"),
+            ParamAttr::SRet { size, align } => write!(f, "sret({size}, {align})"),
+            ParamAttr::NoAlias { .. } | ParamAttr::NoCapture { .. } => {
+                let m = self.ptr_modifiers().unwrap();
+                let head = if m.noalias { "noalias" } else { "nocapture" };
+                let inner_nocapture = m.noalias && m.nocapture;
+                if !m.readonly
+                    && !m.writeonly
+                    && !inner_nocapture
+                    && !m.nonnull
+                    && m.dereferenceable == 0
+                {
+                    return f.write_str(head);
                 }
+                f.write_str(head)?;
+                f.write_str("(")?;
+                let mut first = true;
+                let mut push_flag = |f: &mut fmt::Formatter<'_>, name: &str| -> fmt::Result {
+                    if !first {
+                        f.write_str(", ")?;
+                    }
+                    first = false;
+                    f.write_str(name)
+                };
+                if m.readonly {
+                    push_flag(f, "readonly")?;
+                }
+                if m.writeonly {
+                    push_flag(f, "writeonly")?;
+                }
+                if inner_nocapture {
+                    push_flag(f, "nocapture")?;
+                }
+                if m.nonnull {
+                    push_flag(f, "nonnull")?;
+                }
+                if m.dereferenceable > 0 {
+                    if !first {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "deref={}", m.dereferenceable)?;
+                }
+                f.write_str(")")
             }
             ParamAttr::NoUndef => f.write_str("noundef"),
         }
@@ -1335,6 +1345,29 @@ pub enum HalfConvertOp {
     F32ToBf16,
 }
 
+impl HalfConvertOp {
+    /// Returns the valid result type for converting `src` with this operation, or `None` if `src` is unsupported.
+    pub fn result_type(self, src: Type) -> Option<Type> {
+        match (self, src) {
+            (HalfConvertOp::F16ToF32 | HalfConvertOp::Bf16ToF32, Type::U16) => Some(Type::F32),
+            (HalfConvertOp::F32ToF16 | HalfConvertOp::F32ToBf16, Type::F32) => Some(Type::U16),
+            (HalfConvertOp::Bf16ToF32, Type::V16U8 | Type::V8U16) => Some(Type::V8F32),
+            (HalfConvertOp::Bf16ToF32, Type::V32U8) => Some(Type::V16F32),
+            (HalfConvertOp::F32ToBf16, Type::V8F32) => Some(Type::V8U16),
+            (HalfConvertOp::F32ToBf16, Type::V16F32) => Some(Type::V32U8),
+            _ => None,
+        }
+    }
+
+    /// Fallback scalar result type used by builder/parser before verification rejects invalid operands.
+    pub fn default_result_type(self) -> Type {
+        match self {
+            HalfConvertOp::F16ToF32 | HalfConvertOp::Bf16ToF32 => Type::F32,
+            HalfConvertOp::F32ToF16 | HalfConvertOp::F32ToBf16 => Type::U16,
+        }
+    }
+}
+
 impl fmt::Display for HalfConvertOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
@@ -1814,10 +1847,9 @@ pub enum Inst {
     RegionExit { region: ValueId },
 }
 
-impl Inst {
-    /// Returns all SSA `ValueId`s defined by this instruction (0, 1, or N for multi-value calls).
-    pub fn results(&self) -> &[ValueId] {
-        match self {
+macro_rules! inst_results_body {
+    ($self:expr, $from_one:path, $as_slice:ident, $empty:expr) => {
+        match $self {
             Inst::IConst { dst, .. }
             | Inst::FConst { dst, .. }
             | Inst::IntBin { dst, .. }
@@ -1873,7 +1905,7 @@ impl Inst {
             | Inst::StreamFindAny { dst, .. }
             | Inst::RegionEnter { dst, .. }
             | Inst::RegionAlloc { dst, .. }
-            | Inst::VScale { dst, .. } => std::slice::from_ref(dst),
+            | Inst::VScale { dst, .. } => $from_one(dst),
             Inst::Store { .. }
             | Inst::Memcpy { .. }
             | Inst::Memmove { .. }
@@ -1884,12 +1916,277 @@ impl Inst {
             | Inst::SoaStore { .. }
             | Inst::RegionExit { .. }
             | Inst::TrapIf { .. }
-            | Inst::Assume { .. } => &[],
-            Inst::IntOverflow { dsts, .. } | Inst::AtomicCmpxchg { dsts, .. } => dsts.as_slice(),
+            | Inst::Assume { .. } => $empty,
+            Inst::IntOverflow { dsts, .. } | Inst::AtomicCmpxchg { dsts, .. } => dsts.$as_slice(),
             Inst::Call { dsts, .. }
             | Inst::CallIndirect { dsts, .. }
-            | Inst::InlineAsm { dsts, .. } => dsts.as_slice(),
+            | Inst::InlineAsm { dsts, .. } => dsts.$as_slice(),
         }
+    };
+}
+
+macro_rules! visit_inst_uses_body {
+    ($self:expr, $call:ident) => {
+        match $self {
+            Inst::IConst { .. }
+            | Inst::FConst { .. }
+            | Inst::StackAlloc { .. }
+            | Inst::DataAddr { .. }
+            | Inst::FuncAddr { .. }
+            | Inst::TailFuncAddr { .. }
+            | Inst::VScale { .. }
+            | Inst::Fence { .. } => {}
+            Inst::RegionEnter {
+                allocator,
+                deallocator,
+                ..
+            } => {
+                if let Some(a) = allocator {
+                    $call(a);
+                }
+                if let Some(d) = deallocator {
+                    $call(d);
+                }
+            }
+            Inst::IntBin { lhs, rhs, .. }
+            | Inst::IntOverflow { lhs, rhs, .. }
+            | Inst::FloatBin { lhs, rhs, .. }
+            | Inst::Icmp { lhs, rhs, .. }
+            | Inst::Fcmp { lhs, rhs, .. } => {
+                $call(lhs);
+                $call(rhs);
+            }
+            Inst::Fma { a, b, c, .. } => {
+                $call(a);
+                $call(b);
+                $call(c);
+            }
+            Inst::Bf16Dot { acc, a, b, .. } => {
+                $call(acc);
+                $call(a);
+                $call(b);
+            }
+            Inst::FloatUnary { val, .. }
+            | Inst::VReduceAdd { val, .. }
+            | Inst::HalfConvert { val, .. }
+            | Inst::Zext { val, .. }
+            | Inst::Sext { val, .. }
+            | Inst::Trunc { val, .. }
+            | Inst::IntToFloat { val, .. }
+            | Inst::FloatToInt { val, .. }
+            | Inst::FpExt { val, .. }
+            | Inst::FpTrunc { val, .. }
+            | Inst::Bitcast { val, .. }
+            | Inst::PtrToInt { val, .. }
+            | Inst::IntToPtr { val, .. }
+            | Inst::Bswap { val, .. }
+            | Inst::VSplat { val, .. }
+            | Inst::VBitmask { val, .. }
+            | Inst::VExtract { vec: val, .. }
+            | Inst::Popcnt { val, .. }
+            | Inst::Ctz { val, .. }
+            | Inst::Clz { val, .. } => $call(val),
+            Inst::TrapIf { cond, .. } | Inst::Assume { cond } => $call(cond),
+            Inst::InlineAsm { args, .. } | Inst::Call { args, .. } => {
+                for a in args {
+                    $call(a);
+                }
+            }
+            Inst::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                $call(cond);
+                $call(then_val);
+                $call(else_val);
+            }
+            Inst::VInsert { vec, val, .. } => {
+                $call(vec);
+                $call(val);
+            }
+            Inst::VShuffle { a, b, .. } => {
+                $call(a);
+                $call(b);
+            }
+            Inst::VSelect {
+                mask,
+                then_val,
+                else_val,
+                ..
+            } => {
+                $call(mask);
+                $call(then_val);
+                $call(else_val);
+            }
+            Inst::PtrAdd { base, offset, .. } => {
+                $call(base);
+                $call(offset);
+            }
+            Inst::Load { addr, .. } | Inst::AtomicLoad { addr, .. } => $call(addr),
+            Inst::Store { addr, val, .. }
+            | Inst::AtomicStore { addr, val, .. }
+            | Inst::AtomicRmw { addr, val, .. } => {
+                $call(addr);
+                $call(val);
+            }
+            Inst::Memcpy { dst, src, len } | Inst::Memmove { dst, src, len } => {
+                $call(dst);
+                $call(src);
+                $call(len);
+            }
+            Inst::Memset { dst, val, len } => {
+                $call(dst);
+                $call(val);
+                $call(len);
+            }
+            Inst::Memcmp { lhs, rhs, len, .. } | Inst::Memeq { lhs, rhs, len, .. } => {
+                $call(lhs);
+                $call(rhs);
+                $call(len);
+            }
+            Inst::AtomicCmpxchg {
+                addr,
+                expected,
+                desired,
+                ..
+            } => {
+                $call(addr);
+                $call(expected);
+                $call(desired);
+            }
+            Inst::CallIndirect {
+                callee_ptr, args, ..
+            } => {
+                $call(callee_ptr);
+                for a in args {
+                    $call(a);
+                }
+            }
+            Inst::SoaAlloc {
+                count, allocator, ..
+            } => {
+                $call(count);
+                if let Some(a) = allocator {
+                    $call(a);
+                }
+            }
+            Inst::SoaFree { table, deallocator } => {
+                $call(table);
+                if let Some(d) = deallocator {
+                    $call(d);
+                }
+            }
+            Inst::SoaLoad { table, index, .. } => {
+                $call(table);
+                $call(index);
+            }
+            Inst::SoaStore {
+                table, index, val, ..
+            } => {
+                $call(table);
+                $call(index);
+                $call(val);
+            }
+            Inst::StreamSlice { base, len, .. } => {
+                $call(base);
+                $call(len);
+            }
+            Inst::StreamSoa { table, len, .. } => {
+                $call(table);
+                $call(len);
+            }
+            Inst::StreamRange { start, end, .. } => {
+                $call(start);
+                $call(end);
+            }
+            Inst::StreamMap { stream, env, .. } | Inst::StreamFilter { stream, env, .. } => {
+                $call(stream);
+                for e in env {
+                    $call(e);
+                }
+            }
+            Inst::StreamReduce {
+                stream, init, env, ..
+            } => {
+                $call(stream);
+                $call(init);
+                for e in env {
+                    $call(e);
+                }
+            }
+            Inst::StreamCountEq { stream, needle, .. }
+            | Inst::StreamFindEq { stream, needle, .. } => {
+                $call(stream);
+                $call(needle);
+            }
+            Inst::StreamFindAny {
+                stream, needles, ..
+            } => {
+                $call(stream);
+                for n in needles {
+                    $call(n);
+                }
+            }
+            Inst::RegionAlloc { region, size, .. } => {
+                $call(region);
+                $call(size);
+            }
+            Inst::RegionExit { region } => $call(region),
+        }
+    };
+}
+
+impl Inst {
+    /// Returns `true` if this instruction is a High-IR SoA operation (`soa_*`).
+    pub fn is_soa_op(&self) -> bool {
+        matches!(
+            self,
+            Inst::SoaAlloc { .. }
+                | Inst::SoaFree { .. }
+                | Inst::SoaLoad { .. }
+                | Inst::SoaStore { .. }
+        )
+    }
+
+    /// Returns `true` if this instruction is a High-IR Stream pipeline operation (`stream_*`).
+    pub fn is_stream_op(&self) -> bool {
+        matches!(
+            self,
+            Inst::StreamSlice { .. }
+                | Inst::StreamSoa { .. }
+                | Inst::StreamRange { .. }
+                | Inst::StreamMap { .. }
+                | Inst::StreamFilter { .. }
+                | Inst::StreamReduce { .. }
+                | Inst::StreamCountEq { .. }
+                | Inst::StreamFindEq { .. }
+                | Inst::StreamFindAny { .. }
+        )
+    }
+
+    /// Returns `true` if this instruction is a High-IR Scoped Region operation (`region_*`).
+    pub fn is_region_op(&self) -> bool {
+        matches!(
+            self,
+            Inst::RegionEnter { .. } | Inst::RegionAlloc { .. } | Inst::RegionExit { .. }
+        )
+    }
+
+    /// Returns `true` if this instruction is any High-IR operation (`soa_*`, `stream_*`, or `region_*`).
+    pub fn is_high_ir(&self) -> bool {
+        self.is_soa_op() || self.is_stream_op() || self.is_region_op()
+    }
+
+    /// Returns all SSA `ValueId`s defined by this instruction (0, 1, or N for multi-value calls).
+    pub fn results(&self) -> &[ValueId] {
+        inst_results_body!(self, std::slice::from_ref, as_slice, &[])
+    }
+
+    /// Mutably returns all SSA `ValueId`s defined by this instruction.
+    pub fn results_mut(&mut self) -> &mut [ValueId] {
+        inst_results_body!(self, std::slice::from_mut, as_mut_slice, &mut [])
     }
 
     pub fn result(&self) -> Option<ValueId> {
@@ -1898,526 +2195,19 @@ impl Inst {
 
     /// Visits every SSA `ValueId` read (used) by this instruction.
     pub fn visit_uses(&self, mut f: impl FnMut(ValueId)) {
-        match self {
-            Inst::IConst { .. }
-            | Inst::FConst { .. }
-            | Inst::StackAlloc { .. }
-            | Inst::DataAddr { .. }
-            | Inst::FuncAddr { .. }
-            | Inst::TailFuncAddr { .. }
-            | Inst::VScale { .. } => {}
-            Inst::RegionEnter {
-                allocator,
-                deallocator,
-                ..
-            } => {
-                if let Some(a) = allocator {
-                    f(*a);
-                }
-                if let Some(d) = deallocator {
-                    f(*d);
-                }
-            }
-            Inst::IntBin { lhs, rhs, .. }
-            | Inst::IntOverflow { lhs, rhs, .. }
-            | Inst::FloatBin { lhs, rhs, .. }
-            | Inst::Icmp { lhs, rhs, .. }
-            | Inst::Fcmp { lhs, rhs, .. } => {
-                f(*lhs);
-                f(*rhs);
-            }
-            Inst::Fma { a, b, c, .. } => {
-                f(*a);
-                f(*b);
-                f(*c);
-            }
-            Inst::Bf16Dot { acc, a, b, .. } => {
-                f(*acc);
-                f(*a);
-                f(*b);
-            }
-            Inst::FloatUnary { val, .. }
-            | Inst::VReduceAdd { val, .. }
-            | Inst::HalfConvert { val, .. } => f(*val),
-            Inst::TrapIf { cond, .. } | Inst::Assume { cond } => f(*cond),
-            Inst::InlineAsm { args, .. } => {
-                for &a in args {
-                    f(a);
-                }
-            }
-            Inst::Select {
-                cond,
-                then_val,
-                else_val,
-                ..
-            } => {
-                f(*cond);
-                f(*then_val);
-                f(*else_val);
-            }
-            Inst::Zext { val, .. }
-            | Inst::Sext { val, .. }
-            | Inst::Trunc { val, .. }
-            | Inst::IntToFloat { val, .. }
-            | Inst::FloatToInt { val, .. }
-            | Inst::FpExt { val, .. }
-            | Inst::FpTrunc { val, .. }
-            | Inst::Bitcast { val, .. }
-            | Inst::PtrToInt { val, .. }
-            | Inst::IntToPtr { val, .. }
-            | Inst::Bswap { val, .. }
-            | Inst::VSplat { val, .. }
-            | Inst::VBitmask { val, .. }
-            | Inst::VExtract { vec: val, .. }
-            | Inst::Popcnt { val, .. }
-            | Inst::Ctz { val, .. }
-            | Inst::Clz { val, .. } => f(*val),
-            Inst::VInsert { vec, val, .. } => {
-                f(*vec);
-                f(*val);
-            }
-            Inst::VShuffle { a, b, .. } => {
-                f(*a);
-                f(*b);
-            }
-            Inst::VSelect {
-                mask,
-                then_val,
-                else_val,
-                ..
-            } => {
-                f(*mask);
-                f(*then_val);
-                f(*else_val);
-            }
-            Inst::PtrAdd { base, offset, .. } => {
-                f(*base);
-                f(*offset);
-            }
-            Inst::Load { addr, .. } => f(*addr),
-            Inst::Store { addr, val, .. } => {
-                f(*addr);
-                f(*val);
-            }
-            Inst::Memcpy { dst, src, len } | Inst::Memmove { dst, src, len } => {
-                f(*dst);
-                f(*src);
-                f(*len);
-            }
-            Inst::Memset { dst, val, len } => {
-                f(*dst);
-                f(*val);
-                f(*len);
-            }
-            Inst::Memcmp { lhs, rhs, len, .. } | Inst::Memeq { lhs, rhs, len, .. } => {
-                f(*lhs);
-                f(*rhs);
-                f(*len);
-            }
-            Inst::AtomicLoad { addr, .. } => f(*addr),
-            Inst::AtomicStore { addr, val, .. } | Inst::AtomicRmw { addr, val, .. } => {
-                f(*addr);
-                f(*val);
-            }
-            Inst::AtomicCmpxchg {
-                addr,
-                expected,
-                desired,
-                ..
-            } => {
-                f(*addr);
-                f(*expected);
-                f(*desired);
-            }
-            Inst::Fence { .. } => {}
-            Inst::Call { args, .. } => {
-                for &a in args {
-                    f(a);
-                }
-            }
-            Inst::CallIndirect {
-                callee_ptr, args, ..
-            } => {
-                f(*callee_ptr);
-                for &a in args {
-                    f(a);
-                }
-            }
-            Inst::SoaAlloc {
-                count, allocator, ..
-            } => {
-                f(*count);
-                if let Some(a) = allocator {
-                    f(*a);
-                }
-            }
-            Inst::SoaFree { table, deallocator } => {
-                f(*table);
-                if let Some(d) = deallocator {
-                    f(*d);
-                }
-            }
-            Inst::SoaLoad { table, index, .. } => {
-                f(*table);
-                f(*index);
-            }
-            Inst::SoaStore {
-                table, index, val, ..
-            } => {
-                f(*table);
-                f(*index);
-                f(*val);
-            }
-            Inst::StreamSlice { base, len, .. } => {
-                f(*base);
-                f(*len);
-            }
-            Inst::StreamSoa { table, len, .. } => {
-                f(*table);
-                f(*len);
-            }
-            Inst::StreamRange { start, end, .. } => {
-                f(*start);
-                f(*end);
-            }
-            Inst::StreamMap { stream, env, .. } | Inst::StreamFilter { stream, env, .. } => {
-                f(*stream);
-                for &e in env {
-                    f(e);
-                }
-            }
-            Inst::StreamReduce {
-                stream, init, env, ..
-            } => {
-                f(*stream);
-                f(*init);
-                for &e in env {
-                    f(e);
-                }
-            }
-            Inst::StreamCountEq { stream, needle, .. }
-            | Inst::StreamFindEq { stream, needle, .. } => {
-                f(*stream);
-                f(*needle);
-            }
-            Inst::StreamFindAny {
-                stream, needles, ..
-            } => {
-                f(*stream);
-                for n in needles {
-                    f(*n);
-                }
-            }
-            Inst::RegionAlloc { region, size, .. } => {
-                f(*region);
-                f(*size);
-            }
-            Inst::RegionExit { region } => f(*region),
-        }
+        let mut call = |v: &ValueId| f(*v);
+        visit_inst_uses_body!(self, call);
     }
 
     /// Mutably visits every SSA `ValueId` read (used) by this instruction.
     pub fn visit_uses_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Inst::IConst { .. }
-            | Inst::FConst { .. }
-            | Inst::StackAlloc { .. }
-            | Inst::DataAddr { .. }
-            | Inst::FuncAddr { .. }
-            | Inst::TailFuncAddr { .. }
-            | Inst::VScale { .. } => {}
-            Inst::RegionEnter {
-                allocator,
-                deallocator,
-                ..
-            } => {
-                if let Some(a) = allocator {
-                    f(a);
-                }
-                if let Some(d) = deallocator {
-                    f(d);
-                }
-            }
-            Inst::IntBin { lhs, rhs, .. }
-            | Inst::IntOverflow { lhs, rhs, .. }
-            | Inst::FloatBin { lhs, rhs, .. }
-            | Inst::Icmp { lhs, rhs, .. }
-            | Inst::Fcmp { lhs, rhs, .. } => {
-                f(lhs);
-                f(rhs);
-            }
-            Inst::Fma { a, b, c, .. } => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Inst::Bf16Dot { acc, a, b, .. } => {
-                f(acc);
-                f(a);
-                f(b);
-            }
-            Inst::FloatUnary { val, .. }
-            | Inst::VReduceAdd { val, .. }
-            | Inst::HalfConvert { val, .. } => f(val),
-            Inst::TrapIf { cond, .. } | Inst::Assume { cond } => f(cond),
-            Inst::InlineAsm { args, .. } => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Inst::Select {
-                cond,
-                then_val,
-                else_val,
-                ..
-            } => {
-                f(cond);
-                f(then_val);
-                f(else_val);
-            }
-            Inst::Zext { val, .. }
-            | Inst::Sext { val, .. }
-            | Inst::Trunc { val, .. }
-            | Inst::IntToFloat { val, .. }
-            | Inst::FloatToInt { val, .. }
-            | Inst::FpExt { val, .. }
-            | Inst::FpTrunc { val, .. }
-            | Inst::Bitcast { val, .. }
-            | Inst::PtrToInt { val, .. }
-            | Inst::IntToPtr { val, .. }
-            | Inst::Bswap { val, .. }
-            | Inst::VSplat { val, .. }
-            | Inst::VBitmask { val, .. }
-            | Inst::VExtract { vec: val, .. }
-            | Inst::Popcnt { val, .. }
-            | Inst::Ctz { val, .. }
-            | Inst::Clz { val, .. } => f(val),
-            Inst::VInsert { vec, val, .. } => {
-                f(vec);
-                f(val);
-            }
-            Inst::VShuffle { a, b, .. } => {
-                f(a);
-                f(b);
-            }
-            Inst::VSelect {
-                mask,
-                then_val,
-                else_val,
-                ..
-            } => {
-                f(mask);
-                f(then_val);
-                f(else_val);
-            }
-            Inst::PtrAdd { base, offset, .. } => {
-                f(base);
-                f(offset);
-            }
-            Inst::Load { addr, .. } => f(addr),
-            Inst::Store { addr, val, .. } => {
-                f(addr);
-                f(val);
-            }
-            Inst::Memcpy { dst, src, len } | Inst::Memmove { dst, src, len } => {
-                f(dst);
-                f(src);
-                f(len);
-            }
-            Inst::Memset { dst, val, len } => {
-                f(dst);
-                f(val);
-                f(len);
-            }
-            Inst::Memcmp { lhs, rhs, len, .. } | Inst::Memeq { lhs, rhs, len, .. } => {
-                f(lhs);
-                f(rhs);
-                f(len);
-            }
-            Inst::AtomicLoad { addr, .. } => f(addr),
-            Inst::AtomicStore { addr, val, .. } | Inst::AtomicRmw { addr, val, .. } => {
-                f(addr);
-                f(val);
-            }
-            Inst::AtomicCmpxchg {
-                addr,
-                expected,
-                desired,
-                ..
-            } => {
-                f(addr);
-                f(expected);
-                f(desired);
-            }
-            Inst::Fence { .. } => {}
-            Inst::Call { args, .. } => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Inst::CallIndirect {
-                callee_ptr, args, ..
-            } => {
-                f(callee_ptr);
-                for a in args {
-                    f(a);
-                }
-            }
-            Inst::SoaAlloc {
-                count, allocator, ..
-            } => {
-                f(count);
-                if let Some(a) = allocator {
-                    f(a);
-                }
-            }
-            Inst::SoaFree { table, deallocator } => {
-                f(table);
-                if let Some(d) = deallocator {
-                    f(d);
-                }
-            }
-            Inst::SoaLoad { table, index, .. } => {
-                f(table);
-                f(index);
-            }
-            Inst::SoaStore {
-                table, index, val, ..
-            } => {
-                f(table);
-                f(index);
-                f(val);
-            }
-            Inst::StreamSlice { base, len, .. } => {
-                f(base);
-                f(len);
-            }
-            Inst::StreamSoa { table, len, .. } => {
-                f(table);
-                f(len);
-            }
-            Inst::StreamRange { start, end, .. } => {
-                f(start);
-                f(end);
-            }
-            Inst::StreamMap { stream, env, .. } | Inst::StreamFilter { stream, env, .. } => {
-                f(stream);
-                for e in env {
-                    f(e);
-                }
-            }
-            Inst::StreamReduce {
-                stream, init, env, ..
-            } => {
-                f(stream);
-                f(init);
-                for e in env {
-                    f(e);
-                }
-            }
-            Inst::StreamCountEq { stream, needle, .. }
-            | Inst::StreamFindEq { stream, needle, .. } => {
-                f(stream);
-                f(needle);
-            }
-            Inst::StreamFindAny {
-                stream, needles, ..
-            } => {
-                f(stream);
-                for n in needles {
-                    f(n);
-                }
-            }
-            Inst::RegionAlloc { region, size, .. } => {
-                f(region);
-                f(size);
-            }
-            Inst::RegionExit { region } => f(region),
-        }
+        visit_inst_uses_body!(self, f);
     }
 
     /// Mutably visits every SSA `ValueId` defined by this instruction.
     pub fn visit_defs_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Inst::IConst { dst, .. }
-            | Inst::FConst { dst, .. }
-            | Inst::IntBin { dst, .. }
-            | Inst::FloatUnary { dst, .. }
-            | Inst::FloatBin { dst, .. }
-            | Inst::Fma { dst, .. }
-            | Inst::Bf16Dot { dst, .. }
-            | Inst::VReduceAdd { dst, .. }
-            | Inst::HalfConvert { dst, .. }
-            | Inst::Icmp { dst, .. }
-            | Inst::Fcmp { dst, .. }
-            | Inst::Select { dst, .. }
-            | Inst::Zext { dst, .. }
-            | Inst::Sext { dst, .. }
-            | Inst::Trunc { dst, .. }
-            | Inst::IntToFloat { dst, .. }
-            | Inst::FloatToInt { dst, .. }
-            | Inst::FpExt { dst, .. }
-            | Inst::FpTrunc { dst, .. }
-            | Inst::Bitcast { dst, .. }
-            | Inst::PtrToInt { dst, .. }
-            | Inst::IntToPtr { dst, .. }
-            | Inst::Bswap { dst, .. }
-            | Inst::VSplat { dst, .. }
-            | Inst::VBitmask { dst, .. }
-            | Inst::VExtract { dst, .. }
-            | Inst::VInsert { dst, .. }
-            | Inst::VShuffle { dst, .. }
-            | Inst::VSelect { dst, .. }
-            | Inst::Popcnt { dst, .. }
-            | Inst::Ctz { dst, .. }
-            | Inst::Clz { dst, .. }
-            | Inst::StackAlloc { dst, .. }
-            | Inst::DataAddr { dst, .. }
-            | Inst::FuncAddr { dst, .. }
-            | Inst::TailFuncAddr { dst, .. }
-            | Inst::PtrAdd { dst, .. }
-            | Inst::Load { dst, .. }
-            | Inst::AtomicLoad { dst, .. }
-            | Inst::AtomicRmw { dst, .. }
-            | Inst::SoaAlloc { dst, .. }
-            | Inst::SoaLoad { dst, .. }
-            | Inst::StreamSlice { dst, .. }
-            | Inst::StreamSoa { dst, .. }
-            | Inst::StreamRange { dst, .. }
-            | Inst::StreamMap { dst, .. }
-            | Inst::StreamFilter { dst, .. }
-            | Inst::StreamReduce { dst, .. }
-            | Inst::Memcmp { dst, .. }
-            | Inst::Memeq { dst, .. }
-            | Inst::StreamCountEq { dst, .. }
-            | Inst::StreamFindEq { dst, .. }
-            | Inst::StreamFindAny { dst, .. }
-            | Inst::RegionEnter { dst, .. }
-            | Inst::RegionAlloc { dst, .. }
-            | Inst::VScale { dst, .. } => f(dst),
-            Inst::Store { .. }
-            | Inst::Memcpy { .. }
-            | Inst::Memmove { .. }
-            | Inst::Memset { .. }
-            | Inst::AtomicStore { .. }
-            | Inst::Fence { .. }
-            | Inst::SoaFree { .. }
-            | Inst::SoaStore { .. }
-            | Inst::RegionExit { .. }
-            | Inst::TrapIf { .. }
-            | Inst::Assume { .. } => {}
-            Inst::IntOverflow { dsts, .. } | Inst::AtomicCmpxchg { dsts, .. } => {
-                for d in dsts {
-                    f(d);
-                }
-            }
-            Inst::Call { dsts, .. }
-            | Inst::CallIndirect { dsts, .. }
-            | Inst::InlineAsm { dsts, .. } => {
-                for d in dsts {
-                    f(d);
-                }
-            }
+        for d in self.results_mut() {
+            f(d);
         }
     }
 }
@@ -2490,27 +2280,22 @@ pub enum Term {
     Unterminated,
 }
 
-impl Term {
-    pub fn is_terminated(&self) -> bool {
-        !matches!(self, Term::Unterminated)
-    }
-
-    /// Visits every successor `BlockId` of this terminator.
-    pub fn visit_successors(&self, mut f: impl FnMut(BlockId)) {
-        match self {
-            Term::Br(t) => f(t.block),
+macro_rules! visit_term_targets_body {
+    ($self:expr, $call:ident) => {
+        match $self {
+            Term::Br(t) => $call(t),
             Term::BrIf {
                 then_target,
                 else_target,
                 ..
             } => {
-                f(then_target.block);
-                f(else_target.block);
+                $call(then_target);
+                $call(else_target);
             }
             Term::Switch { default, cases, .. } => {
-                f(default.block);
+                $call(default);
                 for (_, t) in cases {
-                    f(t.block);
+                    $call(t);
                 }
             }
             Term::Ret(_)
@@ -2520,14 +2305,15 @@ impl Term {
             | Term::Unreachable
             | Term::Unterminated => {}
         }
-    }
+    };
+}
 
-    /// Visits every SSA `ValueId` read by this terminator.
-    pub fn visit_uses(&self, mut f: impl FnMut(ValueId)) {
-        match self {
+macro_rules! visit_term_uses_body {
+    ($self:expr, $call:ident) => {
+        match $self {
             Term::Br(t) => {
-                for &a in &t.args {
-                    f(a);
+                for a in &mut t.args {
+                    $call(a);
                 }
             }
             Term::BrIf {
@@ -2535,12 +2321,12 @@ impl Term {
                 then_target,
                 else_target,
             } => {
-                f(*cond);
-                for &a in &then_target.args {
-                    f(a);
+                $call(cond);
+                for a in &mut then_target.args {
+                    $call(a);
                 }
-                for &a in &else_target.args {
-                    f(a);
+                for a in &mut else_target.args {
+                    $call(a);
                 }
             }
             Term::Switch {
@@ -2548,24 +2334,77 @@ impl Term {
                 default,
                 cases,
             } => {
-                f(*scrutinee);
-                for &a in &default.args {
-                    f(a);
+                $call(scrutinee);
+                for a in &mut default.args {
+                    $call(a);
                 }
                 for (_, t) in cases {
-                    for &a in &t.args {
-                        f(a);
+                    for a in &mut t.args {
+                        $call(a);
                     }
                 }
             }
             Term::Ret(vals) => {
-                for &v in vals {
-                    f(v);
+                for v in vals {
+                    $call(v);
                 }
             }
             Term::TailCall { args, .. } => {
-                for &a in args {
-                    f(a);
+                for a in args {
+                    $call(a);
+                }
+            }
+            Term::TailCallIndirect {
+                callee_ptr, args, ..
+            } => {
+                $call(callee_ptr);
+                for a in args {
+                    $call(a);
+                }
+            }
+            Term::Trap { .. } | Term::Unreachable | Term::Unterminated => {}
+        }
+    };
+}
+
+impl Term {
+    pub fn is_terminated(&self) -> bool {
+        !matches!(self, Term::Unterminated)
+    }
+
+    /// Visits every outgoing `BranchTarget` of this terminator.
+    pub fn visit_targets(&self, mut f: impl FnMut(&BranchTarget)) {
+        visit_term_targets_body!(self, f);
+    }
+
+    /// Mutably visits every outgoing `BranchTarget` of this terminator.
+    pub fn visit_targets_mut(&mut self, mut f: impl FnMut(&mut BranchTarget)) {
+        visit_term_targets_body!(self, f);
+    }
+
+    /// Visits every successor `BlockId` of this terminator.
+    pub fn visit_successors(&self, mut f: impl FnMut(BlockId)) {
+        self.visit_targets(|t| f(t.block));
+    }
+
+    /// Visits every SSA `ValueId` read by this terminator.
+    pub fn visit_uses(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Term::Br(_) | Term::BrIf { .. } | Term::Switch { .. } => {
+                if let Term::BrIf { cond, .. } = self {
+                    f(*cond);
+                } else if let Term::Switch { scrutinee, .. } = self {
+                    f(*scrutinee);
+                }
+                self.visit_targets(|t| {
+                    for &a in &t.args {
+                        f(a);
+                    }
+                });
+            }
+            Term::Ret(vals) | Term::TailCall { args: vals, .. } => {
+                for &v in vals {
+                    f(v);
                 }
             }
             Term::TailCallIndirect {
@@ -2582,60 +2421,7 @@ impl Term {
 
     /// Mutably visits every SSA `ValueId` read by this terminator.
     pub fn visit_uses_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Term::Br(t) => {
-                for a in &mut t.args {
-                    f(a);
-                }
-            }
-            Term::BrIf {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                f(cond);
-                for a in &mut then_target.args {
-                    f(a);
-                }
-                for a in &mut else_target.args {
-                    f(a);
-                }
-            }
-            Term::Switch {
-                scrutinee,
-                default,
-                cases,
-            } => {
-                f(scrutinee);
-                for a in &mut default.args {
-                    f(a);
-                }
-                for (_, t) in cases {
-                    for a in &mut t.args {
-                        f(a);
-                    }
-                }
-            }
-            Term::Ret(vals) => {
-                for v in vals {
-                    f(v);
-                }
-            }
-            Term::TailCall { args, .. } => {
-                for a in args {
-                    f(a);
-                }
-            }
-            Term::TailCallIndirect {
-                callee_ptr, args, ..
-            } => {
-                f(callee_ptr);
-                for a in args {
-                    f(a);
-                }
-            }
-            Term::Trap { .. } | Term::Unreachable | Term::Unterminated => {}
-        }
+        visit_term_uses_body!(self, f);
     }
 }
 

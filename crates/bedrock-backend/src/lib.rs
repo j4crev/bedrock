@@ -89,13 +89,7 @@ pub fn sanitize_filename_component(s: &str) -> String {
 
 /// Validates that a symbol name is a strict ASCII C/linker identifier (`[A-Za-z_][A-Za-z0-9_]*`).
 pub fn validate_c_symbol(sym: &str) -> Result<(), BackendError> {
-    let bytes = sym.as_bytes();
-    let valid = !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
-    if !valid {
+    if !bedrock_ir::is_valid_c_ident(sym) {
         return Err(BackendError::Config(format!(
             "invalid linker symbol `{sym}` (must match `[A-Za-z_][A-Za-z0-9_]*`)"
         )));
@@ -234,25 +228,13 @@ impl TargetSpec {
             Some(t) => t.starts_with("x86_64") || t.starts_with("amd64"),
             None => cfg!(target_arch = "x86_64"),
         };
-        let is_aarch64 = match self.triple.as_deref() {
-            Some(t) => t.starts_with("aarch64") || t.starts_with("arm64"),
-            None => cfg!(target_arch = "aarch64"),
-        };
-        let is_macos = match self.triple.as_deref() {
-            Some(t) => t.contains("darwin") || t.contains("macos"),
-            None => cfg!(target_os = "macos"),
-        };
-        let is_linux = match self.triple.as_deref() {
-            Some(t) => t.contains("linux"),
-            None => cfg!(target_os = "linux"),
-        };
-        if is_x86_64 && is_linux {
+        if is_x86_64 && self.is_linux() {
             Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-        } else if is_x86_64 && is_macos {
+        } else if is_x86_64 && self.is_macos() {
             Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-        } else if is_aarch64 && is_linux {
+        } else if self.is_aarch64() && self.is_linux() {
             Some("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128")
-        } else if is_aarch64 && is_macos {
+        } else if self.is_aarch64() && self.is_macos() {
             Some("e-m:o-i64:64-i128:128-n32:64-S128")
         } else {
             None
@@ -270,6 +252,76 @@ impl TargetSpec {
             }
             None => cfg!(any(target_arch = "x86_64", target_arch = "x86")),
         }
+    }
+
+    /// Returns `true` if this spec targets an AArch64 / arm64 architecture.
+    pub fn is_aarch64(&self) -> bool {
+        match self.triple.as_deref() {
+            Some(t) => t.starts_with("aarch64") || t.starts_with("arm64"),
+            None => cfg!(target_arch = "aarch64"),
+        }
+    }
+
+    /// Returns `true` if this spec targets macOS / Darwin.
+    pub fn is_macos(&self) -> bool {
+        match self.triple.as_deref() {
+            Some(t) => t.contains("darwin") || t.contains("macos"),
+            None => cfg!(target_os = "macos"),
+        }
+    }
+
+    /// Returns `true` if this spec targets Linux.
+    pub fn is_linux(&self) -> bool {
+        match self.triple.as_deref() {
+            Some(t) => t.contains("linux"),
+            None => cfg!(target_os = "linux"),
+        }
+    }
+
+    /// Returns `true` if this spec targets Windows.
+    pub fn is_windows(&self) -> bool {
+        match self.triple.as_deref() {
+            Some(t) => t.contains("windows") || t.contains("msvc"),
+            None => cfg!(target_os = "windows"),
+        }
+    }
+
+    /// Returns `true` if this spec targets WebAssembly.
+    pub fn is_wasm(&self) -> bool {
+        self.triple.as_deref().is_some_and(|t| t.contains("wasm"))
+    }
+
+    /// Returns `true` if this spec targets an ELF platform (Linux/BSD/etc.).
+    pub fn is_elf(&self) -> bool {
+        match self.triple.as_deref() {
+            Some(_) => !self.is_macos() && !self.is_windows() && !self.is_wasm(),
+            None => cfg!(target_os = "linux") || cfg!(target_os = "freebsd"),
+        }
+    }
+
+    /// Returns the conventional shared library file extension for this target (`"dylib"`, `"dll"`, or `"so"`).
+    pub fn shared_lib_ext(&self) -> &'static str {
+        if self.is_macos() {
+            "dylib"
+        } else if self.is_windows() {
+            "dll"
+        } else {
+            "so"
+        }
+    }
+
+    /// Returns target features normalized with an explicit leading `+` or `-`.
+    pub fn normalized_features(&self) -> Vec<String> {
+        self.features
+            .iter()
+            .map(|f| {
+                if f.starts_with('+') || f.starts_with('-') {
+                    f.clone()
+                } else {
+                    format!("+{f}")
+                }
+            })
+            .collect()
     }
 }
 

@@ -17,18 +17,14 @@ const MAX_STACK_PROMOTE_REGION_BYTES: u64 = 4096;
 /// pure-IR O(1) bump-pointer arenas (1024-byte stack fast-path + chained overflow chunks backed
 /// by optional custom `(u64 /*align*/, u64 /*size*/) -> ptr` / `(ptr) -> void` hooks or libc
 /// `malloc`/`free`, with zero hidden Bedrock runtime).
+fn func_has_regions(func: &Function) -> bool {
+    func.blocks
+        .iter()
+        .any(|b| b.insts.iter().any(Inst::is_region_op))
+}
+
 pub fn lower_regions_module(module: &mut Module) {
-    let has_regions = module.functions.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    Inst::RegionEnter { .. } | Inst::RegionAlloc { .. } | Inst::RegionExit { .. }
-                )
-            })
-        })
-    });
-    if !has_regions {
+    if !module.functions.iter().any(func_has_regions) {
         return;
     }
 
@@ -38,17 +34,7 @@ pub fn lower_regions_module(module: &mut Module) {
         promote_small_regions_in_func(func);
     }
 
-    let still_has_regions = module.functions.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    Inst::RegionEnter { .. } | Inst::RegionAlloc { .. } | Inst::RegionExit { .. }
-                )
-            })
-        })
-    });
-    if !still_has_regions {
+    if !module.functions.iter().any(func_has_regions) {
         return;
     }
 
@@ -57,31 +43,20 @@ pub fn lower_regions_module(module: &mut Module) {
     let mut needs_libc_malloc = false;
     let mut needs_libc_free = false;
     for f in &module.functions {
-        let mut func_addr_vals = HashSet::new();
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::FuncAddr { dst, .. } = inst {
-                    func_addr_vals.insert(*dst);
-                }
-            }
-        }
+        let hooks = crate::HookInfo::scan_func(f);
         for b in &f.blocks {
             for inst in &b.insts {
                 if let Inst::RegionEnter {
                     allocator,
                     deallocator,
                     ..
-                } = inst
+                } = *inst
                 {
-                    match allocator {
-                        None => needs_libc_malloc = true,
-                        Some(a) if !func_addr_vals.contains(a) => needs_libc_malloc = true,
-                        Some(_) => {}
+                    if hooks.needs_libc(allocator) {
+                        needs_libc_malloc = true;
                     }
-                    match deallocator {
-                        None => needs_libc_free = true,
-                        Some(d) if !func_addr_vals.contains(d) => needs_libc_free = true,
-                        Some(_) => {}
+                    if hooks.needs_libc(deallocator) {
+                        needs_libc_free = true;
                     }
                 }
             }
@@ -285,57 +260,19 @@ fn promote_small_regions_in_func(func: &mut Function) {
     }
 }
 
-fn fresh_block_name(used: &mut HashSet<String>, base: String) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut n = 0u32;
-    loop {
-        let cand = format!("{base}_{n}");
-        if used.insert(cand.clone()) {
-            return cand;
-        }
-        n += 1;
-    }
-}
+use crate::{fresh_block_name, push_block_with_loc, HookInfo, HookKind};
 
 fn lower_regions_in_func(
     func: &mut Function,
     malloc_target: Option<&LibcTarget>,
     free_target: Option<&LibcTarget>,
 ) {
-    let has_regions = func.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::RegionEnter { .. } | Inst::RegionAlloc { .. } | Inst::RegionExit { .. }
-            )
-        })
-    });
-    if !has_regions {
+    if !func_has_regions(func) {
         return;
     }
 
     let mut used_names: HashSet<String> = func.blocks.iter().map(|b| b.name.clone()).collect();
-    let mut func_addr_vals: HashSet<ValueId> = HashSet::new();
-    let mut null_ptr_vals: HashSet<ValueId> = HashSet::new();
-    for b in &func.blocks {
-        for inst in &b.insts {
-            match inst {
-                Inst::FuncAddr { dst, .. } => {
-                    func_addr_vals.insert(*dst);
-                }
-                Inst::IConst {
-                    dst,
-                    ty: Type::Ptr,
-                    value: 0,
-                } => {
-                    null_ptr_vals.insert(*dst);
-                }
-                _ => {}
-            }
-        }
-    }
+    let hooks = HookInfo::scan_func(func);
 
     // 1. Rewrite every `RegionEnter { dst, allocator, deallocator }` in place to initialize a
     //    24-byte stack arena header `[chunk_head: ptr, cur: ptr, end: ptr]` backed initially by
@@ -477,9 +414,7 @@ fn lower_regions_in_func(
                     hdr,
                     size,
                     align,
-                    allocator,
-                    &func_addr_vals,
-                    &null_ptr_vals,
+                    hooks.classify(allocator),
                     malloc_target,
                     tag,
                 );
@@ -493,9 +428,7 @@ fn lower_regions_in_func(
                     bi,
                     ii,
                     hdr,
-                    deallocator,
-                    &func_addr_vals,
-                    &null_ptr_vals,
+                    hooks.classify(deallocator),
                     free_target,
                     tag,
                 );
@@ -564,9 +497,7 @@ fn lower_region_alloc(
     hdr: ValueId,
     size: ValueId,
     align: u32,
-    allocator: Option<ValueId>,
-    func_addr_vals: &HashSet<ValueId>,
-    null_ptr_vals: &HashSet<ValueId>,
+    allocator_kind: HookKind,
     malloc_target: Option<&LibcTarget>,
     tag: u32,
 ) {
@@ -1024,75 +955,38 @@ fn lower_region_alloc(
         ]
     };
 
-    match allocator {
-        None => {
-            emit_libc_call(
+    match allocator_kind {
+        HookKind::Libc | HookKind::Direct(_) => {
+            let final_sz = match allocator_kind {
+                HookKind::Libc => {
+                    emit_libc_call(
+                        func,
+                        malloc_target.unwrap(),
+                        vec![chunk_sz],
+                        Some(chunk),
+                        &mut slow_insts,
+                    );
+                    chunk_sz
+                }
+                HookKind::Direct(alloc_fn) => {
+                    emit_custom_chunk_alloc(func, alloc_fn, chunk_sz, chunk, &mut slow_insts)
+                }
+                HookKind::Dynamic(_) => unreachable!(),
+            };
+            slow_insts.extend(build_slow_tail(chunk, final_sz));
+            push_block_with_loc(
                 func,
-                malloc_target.unwrap(),
-                vec![chunk_sz],
-                Some(chunk),
-                &mut slow_insts,
+                slow_name,
+                vec![],
+                slow_insts,
+                Term::Br(BranchTarget {
+                    block: cont_id,
+                    args: vec![res_p],
+                }),
+                alloc_loc,
             );
-            slow_insts.extend(build_slow_tail(chunk, chunk_sz));
-            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
-            func.blocks.push(Block {
-                name: slow_name,
-                params: vec![],
-                insts: slow_insts,
-                inst_locs: slow_locs,
-                term: Term::Br(BranchTarget {
-                    block: cont_id,
-                    args: vec![res_p],
-                }),
-                term_loc: alloc_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
         }
-        Some(alloc_fn) if null_ptr_vals.contains(&alloc_fn) => {
-            emit_libc_call(
-                func,
-                malloc_target.unwrap(),
-                vec![chunk_sz],
-                Some(chunk),
-                &mut slow_insts,
-            );
-            slow_insts.extend(build_slow_tail(chunk, chunk_sz));
-            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
-            func.blocks.push(Block {
-                name: slow_name,
-                params: vec![],
-                insts: slow_insts,
-                inst_locs: slow_locs,
-                term: Term::Br(BranchTarget {
-                    block: cont_id,
-                    args: vec![res_p],
-                }),
-                term_loc: alloc_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
-        }
-        Some(alloc_fn) if func_addr_vals.contains(&alloc_fn) => {
-            let aligned_sz =
-                emit_custom_chunk_alloc(func, alloc_fn, chunk_sz, chunk, &mut slow_insts);
-            slow_insts.extend(build_slow_tail(chunk, aligned_sz));
-            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
-            func.blocks.push(Block {
-                name: slow_name,
-                params: vec![],
-                insts: slow_insts,
-                inst_locs: slow_locs,
-                term: Term::Br(BranchTarget {
-                    block: cont_id,
-                    args: vec![res_p],
-                }),
-                term_loc: alloc_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
-        }
-        Some(alloc_fn) => {
+        HookKind::Dynamic(alloc_fn) => {
             // Dynamic allocator pointer: fall back to libc `malloc` if null at runtime.
             let libc_id = BlockId(slow_id.0 + 1);
             let custom_id = BlockId(slow_id.0 + 2);
@@ -1116,13 +1010,12 @@ fn lower_region_alloc(
                     rhs: null_fn,
                 },
             ]);
-            let slow_locs = vec![alloc_loc.clone(); slow_insts.len()];
-            func.blocks.push(Block {
-                name: slow_name,
-                params: vec![],
-                insts: slow_insts,
-                inst_locs: slow_locs,
-                term: Term::BrIf {
+            push_block_with_loc(
+                func,
+                slow_name,
+                vec![],
+                slow_insts,
+                Term::BrIf {
                     cond: fn_is_null,
                     then_target: BranchTarget {
                         block: libc_id,
@@ -1133,10 +1026,8 @@ fn lower_region_alloc(
                         args: vec![],
                     },
                 },
-                term_loc: alloc_loc.clone(),
-                loop_hint: None,
-                branch_hint: None,
-            });
+                alloc_loc.clone(),
+            );
 
             let p_libc = func.alloc_value(Type::Ptr, None);
             let mut libc_insts = Vec::new();
@@ -1147,56 +1038,47 @@ fn lower_region_alloc(
                 Some(p_libc),
                 &mut libc_insts,
             );
-            let libc_locs = vec![alloc_loc.clone(); libc_insts.len()];
-            func.blocks.push(Block {
-                name: libc_name,
-                params: vec![],
-                insts: libc_insts,
-                inst_locs: libc_locs,
-                term: Term::Br(BranchTarget {
+            push_block_with_loc(
+                func,
+                libc_name,
+                vec![],
+                libc_insts,
+                Term::Br(BranchTarget {
                     block: merge_id,
                     args: vec![p_libc, chunk_sz],
                 }),
-                term_loc: alloc_loc.clone(),
-                loop_hint: None,
-                branch_hint: None,
-            });
+                alloc_loc.clone(),
+            );
 
             let p_custom = func.alloc_value(Type::Ptr, None);
             let mut custom_insts = Vec::new();
             let aligned_sz =
                 emit_custom_chunk_alloc(func, alloc_fn, chunk_sz, p_custom, &mut custom_insts);
-            let custom_locs = vec![alloc_loc.clone(); custom_insts.len()];
-            func.blocks.push(Block {
-                name: custom_name,
-                params: vec![],
-                insts: custom_insts,
-                inst_locs: custom_locs,
-                term: Term::Br(BranchTarget {
+            push_block_with_loc(
+                func,
+                custom_name,
+                vec![],
+                custom_insts,
+                Term::Br(BranchTarget {
                     block: merge_id,
                     args: vec![p_custom, aligned_sz],
                 }),
-                term_loc: alloc_loc.clone(),
-                loop_hint: None,
-                branch_hint: None,
-            });
+                alloc_loc.clone(),
+            );
 
             let merged_sz = func.alloc_value(Type::U64, None);
             let merge_insts = build_slow_tail(chunk, merged_sz);
-            let merge_locs = vec![alloc_loc.clone(); merge_insts.len()];
-            func.blocks.push(Block {
-                name: merge_name,
-                params: vec![chunk, merged_sz],
-                insts: merge_insts,
-                inst_locs: merge_locs,
-                term: Term::Br(BranchTarget {
+            push_block_with_loc(
+                func,
+                merge_name,
+                vec![chunk, merged_sz],
+                merge_insts,
+                Term::Br(BranchTarget {
                     block: cont_id,
                     args: vec![res_p],
                 }),
-                term_loc: alloc_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
+                alloc_loc,
+            );
         }
     }
 }
@@ -1208,9 +1090,7 @@ fn lower_region_exit(
     bi: usize,
     ii: usize,
     hdr: ValueId,
-    deallocator: Option<ValueId>,
-    func_addr_vals: &HashSet<ValueId>,
-    null_ptr_vals: &HashSet<ValueId>,
+    deallocator_kind: HookKind,
     free_target: Option<&LibcTarget>,
     tag: u32,
 ) {
@@ -1272,17 +1152,17 @@ fn lower_region_exit(
 
     let node = func.alloc_value(Type::Ptr, None);
     let is_null = func.alloc_value(Type::Bool, None);
-    func.blocks.push(Block {
-        name: loop_name,
-        params: vec![node],
-        insts: vec![Inst::Icmp {
+    push_block_with_loc(
+        func,
+        loop_name,
+        vec![node],
+        vec![Inst::Icmp {
             dst: is_null,
             op: IcmpOp::Eq,
             lhs: node,
             rhs: null_p,
         }],
-        inst_locs: vec![exit_loc.clone()],
-        term: Term::BrIf {
+        Term::BrIf {
             cond: is_null,
             then_target: BranchTarget {
                 block: cont_id,
@@ -1293,10 +1173,8 @@ fn lower_region_exit(
                 args: vec![],
             },
         },
-        term_loc: exit_loc.clone(),
-        loop_hint: None,
-        branch_hint: None,
-    });
+        exit_loc.clone(),
+    );
 
     let prev = func.alloc_value(Type::Ptr, None);
     let mut step_insts = vec![Inst::Load {
@@ -1305,78 +1183,37 @@ fn lower_region_exit(
         addr: node,
         attrs,
     }];
-    match deallocator {
-        None => {
-            emit_libc_call(
-                func,
-                free_target.unwrap(),
-                vec![node],
-                None,
-                &mut step_insts,
-            );
-            let step_locs = vec![exit_loc.clone(); step_insts.len()];
-            func.blocks.push(Block {
-                name: step_name,
-                params: vec![],
-                insts: step_insts,
-                inst_locs: step_locs,
-                term: Term::Br(BranchTarget {
-                    block: loop_id,
-                    args: vec![prev],
-                }),
-                term_loc: exit_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
+    let back_edge = Term::Br(BranchTarget {
+        block: loop_id,
+        args: vec![prev],
+    });
+    match deallocator_kind {
+        HookKind::Libc | HookKind::Direct(_) => {
+            match deallocator_kind {
+                HookKind::Libc => {
+                    emit_libc_call(
+                        func,
+                        free_target.unwrap(),
+                        vec![node],
+                        None,
+                        &mut step_insts,
+                    );
+                }
+                HookKind::Direct(free_fn) => {
+                    step_insts.push(Inst::CallIndirect {
+                        dsts: Vec::new(),
+                        callee_ptr: free_fn,
+                        param_tys: vec![Type::Ptr],
+                        param_attrs: Vec::new(),
+                        ret_tys: Vec::new(),
+                        args: vec![node],
+                    });
+                }
+                HookKind::Dynamic(_) => unreachable!(),
+            }
+            push_block_with_loc(func, step_name, vec![], step_insts, back_edge, exit_loc);
         }
-        Some(free_fn) if null_ptr_vals.contains(&free_fn) => {
-            emit_libc_call(
-                func,
-                free_target.unwrap(),
-                vec![node],
-                None,
-                &mut step_insts,
-            );
-            let step_locs = vec![exit_loc.clone(); step_insts.len()];
-            func.blocks.push(Block {
-                name: step_name,
-                params: vec![],
-                insts: step_insts,
-                inst_locs: step_locs,
-                term: Term::Br(BranchTarget {
-                    block: loop_id,
-                    args: vec![prev],
-                }),
-                term_loc: exit_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
-        }
-        Some(free_fn) if func_addr_vals.contains(&free_fn) => {
-            step_insts.push(Inst::CallIndirect {
-                dsts: Vec::new(),
-                callee_ptr: free_fn,
-                param_tys: vec![Type::Ptr],
-                param_attrs: Vec::new(),
-                ret_tys: Vec::new(),
-                args: vec![node],
-            });
-            let step_locs = vec![exit_loc.clone(); step_insts.len()];
-            func.blocks.push(Block {
-                name: step_name,
-                params: vec![],
-                insts: step_insts,
-                inst_locs: step_locs,
-                term: Term::Br(BranchTarget {
-                    block: loop_id,
-                    args: vec![prev],
-                }),
-                term_loc: exit_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
-        }
-        Some(free_fn) => {
+        HookKind::Dynamic(free_fn) => {
             // Dynamic deallocator pointer: fall back to libc `free` if null at runtime.
             let libc_id = BlockId(step_id.0 + 1);
             let custom_id = BlockId(step_id.0 + 2);
@@ -1390,13 +1227,12 @@ fn lower_region_exit(
                 lhs: free_fn,
                 rhs: null_p,
             });
-            let step_locs = vec![exit_loc.clone(); step_insts.len()];
-            func.blocks.push(Block {
-                name: step_name,
-                params: vec![],
-                insts: step_insts,
-                inst_locs: step_locs,
-                term: Term::BrIf {
+            push_block_with_loc(
+                func,
+                step_name,
+                vec![],
+                step_insts,
+                Term::BrIf {
                     cond: fn_is_null,
                     then_target: BranchTarget {
                         block: libc_id,
@@ -1407,10 +1243,8 @@ fn lower_region_exit(
                         args: vec![],
                     },
                 },
-                term_loc: exit_loc.clone(),
-                loop_hint: None,
-                branch_hint: None,
-            });
+                exit_loc.clone(),
+            );
 
             let mut libc_insts = Vec::new();
             emit_libc_call(
@@ -1420,43 +1254,30 @@ fn lower_region_exit(
                 None,
                 &mut libc_insts,
             );
-            let libc_locs = vec![exit_loc.clone(); libc_insts.len()];
-            func.blocks.push(Block {
-                name: libc_name,
-                params: vec![],
-                insts: libc_insts,
-                inst_locs: libc_locs,
-                term: Term::Br(BranchTarget {
-                    block: loop_id,
-                    args: vec![prev],
-                }),
-                term_loc: exit_loc.clone(),
-                loop_hint: None,
-                branch_hint: None,
-            });
+            push_block_with_loc(
+                func,
+                libc_name,
+                vec![],
+                libc_insts,
+                back_edge.clone(),
+                exit_loc.clone(),
+            );
 
-            let custom_insts = vec![Inst::CallIndirect {
-                dsts: Vec::new(),
-                callee_ptr: free_fn,
-                param_tys: vec![Type::Ptr],
-                param_attrs: Vec::new(),
-                ret_tys: Vec::new(),
-                args: vec![node],
-            }];
-            let custom_locs = vec![exit_loc.clone()];
-            func.blocks.push(Block {
-                name: custom_name,
-                params: vec![],
-                insts: custom_insts,
-                inst_locs: custom_locs,
-                term: Term::Br(BranchTarget {
-                    block: loop_id,
-                    args: vec![prev],
-                }),
-                term_loc: exit_loc,
-                loop_hint: None,
-                branch_hint: None,
-            });
+            push_block_with_loc(
+                func,
+                custom_name,
+                vec![],
+                vec![Inst::CallIndirect {
+                    dsts: Vec::new(),
+                    callee_ptr: free_fn,
+                    param_tys: vec![Type::Ptr],
+                    param_attrs: Vec::new(),
+                    ret_tys: Vec::new(),
+                    args: vec![node],
+                }],
+                back_edge,
+                exit_loc,
+            );
         }
     }
 }

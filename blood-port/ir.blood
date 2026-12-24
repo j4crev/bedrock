@@ -446,6 +446,11 @@ pub fn FastMathFlags.format_tokens(f: FastMathFlags) -> str {
     std.text.join(parts, " ")
 }
 
+pub fn FastMathFlags.prefix_space(f: FastMathFlags) -> str {
+    let s = f.format_tokens()
+    if s.is_empty() { "" } else { " $s" }
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub struct IntFlags {
     pub nsw: bool = false
@@ -607,6 +612,15 @@ pub fn HalfConvertOp.name(op: HalfConvertOp) -> str {
     }
 }
 
+pub fn HalfConvertOp.result_type(op: HalfConvertOp, sty: IrType) -> IrType {
+    match op {
+        .F16ToF32 => .F32
+        .F32ToF16 => .U16
+        .Bf16ToF32 => if sty is .V16U8 || sty is .V8U16 { .V8F32 } else if sty is .V32U8 { .V16F32 } else { .F32 }
+        .F32ToBf16 => if sty is .V8F32 { .V8U16 } else if sty is .V16F32 { .V32U8 } else { .U16 }
+    }
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub enum IcmpOp {
     Eq
@@ -692,13 +706,7 @@ pub fn MemOrder.name(o: MemOrder) -> str {
 }
 
 pub fn MemOrder.llvm_name(o: MemOrder) -> str {
-    match o {
-        .Relaxed => "monotonic"
-        .Acquire => "acquire"
-        .Release => "release"
-        .AcqRel => "acq_rel"
-        .SeqCst => "seq_cst"
-    }
+    if o is .Relaxed { "monotonic" } else { o.name() }
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -997,6 +1005,42 @@ pub fn Function.linker_symbol(f: Function) -> str {
     default_linker_symbol(f.name)
 }
 
+pub fn Module.callee_name(m: Module, callee: Callee) -> str {
+    match callee {
+        .Func { id } => m.functions[id.id.to_u64()].name.clone()
+        .Extern { id } => m.externs[id.id.to_u64()].name.clone()
+    }
+}
+
+pub fn Module.callee_symbol(m: Module, callee: Callee) -> str {
+    match callee {
+        .Func { id } => m.functions[id.id.to_u64()].linker_symbol()
+        .Extern { id } => m.externs[id.id.to_u64()].symbol.clone()
+    }
+}
+
+pub fn Module.ensure_extern(mut m: Module, name: str, params: Vec<IrType>, rets: Vec<IrType>) -> ExternId {
+    let sym = default_linker_symbol(name)
+    for i in 0..m.externs.len() {
+        if m.externs[i].symbol == sym && !m.externs[i].variadic {
+            return ExternId { id: i.to_u32() }
+        }
+    }
+    let pattrs: Vec<Option<ParamAttr>> = []
+    for _ in 0..params.len() { pattrs.push(.None) }
+    let id = ExternId { id: m.externs.len().to_u32() }
+    m.externs.push(ExternDecl {
+        name: name.clone(),
+        symbol: sym,
+        params: params.clone(),
+        param_attrs: move pattrs,
+        rets: rets.clone(),
+        variadic: false,
+        attrs: FnAttrs {},
+    })
+    id
+}
+
 pub fn Function.value_type(f: Function, v: ValueId) -> Option<IrType> {
     let idx = v.id.to_u64()
     if idx < f.value_types.len() { .Some(f.value_types[idx]) } else { .None }
@@ -1034,6 +1078,18 @@ pub fn Function.set_term(mut f: Function, block: BlockId, move term: Term) {
 
 pub fn is_power_of_two(n: u32) -> bool {
     n > 0 && (n & (n - 1)) == 0
+}
+
+/// Returns `true` if `inst` is a High-IR SoA, stream, or scoped-region instruction.
+pub fn Inst.is_high_ir(inst: Inst) -> bool {
+    match inst {
+        .SoaAlloc { .. } | .SoaFree { .. } | .SoaLoad { .. } | .SoaStore { .. }
+        | .StreamSlice { .. } | .StreamSoa { .. } | .StreamRange { .. }
+        | .StreamMap { .. } | .StreamFilter { .. } | .StreamReduce { .. }
+        | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. }
+        | .RegionEnter { .. } | .RegionAlloc { .. } | .RegionExit { .. } => true
+        _ => false
+    }
 }
 
 /// Returns every `ValueId` defined by `inst` (0, 1, 2, or N).
@@ -1171,18 +1227,25 @@ pub fn term_uses(term: Term) -> Vec<ValueId> {
     }
 }
 
-/// Returns successor `BlockId`s of `term`.
-pub fn term_successors(term: Term) -> Vec<BlockId> {
+/// Returns every `BranchTarget` of `term`.
+pub fn term_targets(term: Term) -> Vec<BranchTarget> {
     match term {
-        .Br { target, .. } => [target.block]
-        .BrIf { then_target, else_target, .. } => [then_target.block, else_target.block]
+        .Br { target, .. } => [target.clone()]
+        .BrIf { then_target, else_target, .. } => [then_target.clone(), else_target.clone()]
         .Switch { default_target, cases, .. } => {
-            let out: Vec<BlockId> = [default_target.block]
-            for c in cases { out.push(c.target.block) }
+            let out: Vec<BranchTarget> = [default_target.clone()]
+            for c in cases { out.push(c.target.clone()) }
             out
         }
         _ => []
     }
+}
+
+/// Returns successor `BlockId`s of `term`.
+pub fn term_successors(term: Term) -> Vec<BlockId> {
+    let out: Vec<BlockId> = []
+    for t in term_targets(term) { out.push(t.block) }
+    out
 }
 
 /// Structured parse or verification error carrying a code, message, and optional span.

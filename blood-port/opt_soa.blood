@@ -1,32 +1,93 @@
 namespace bedrock
 
-priv fn ensure_libc_extern(mut m: Module, sym: str, params: Vec<IrType>, rets: Vec<IrType>) -> Callee {
-    for i in 0..m.externs.len() {
-        if m.externs[i].symbol == sym && !m.externs[i].variadic {
-            return .Extern { id: ExternId { id: i.to_u32() } }
-        }
-    }
-    let pattrs: Vec<Option<ParamAttr>> = []
-    for _ in 0..params.len() { pattrs.push(.None) }
-    let id = ExternId { id: m.externs.len().to_u32() }
-    m.externs.push(ExternDecl {
-        name: sym.clone(),
-        symbol: sym.clone(),
-        params: params.clone(),
-        param_attrs: move pattrs,
-        rets: rets.clone(),
-        variadic: false,
-        attrs: FnAttrs {},
-    })
-    .Extern { id }
-}
-
 priv fn align_up_64(n: u64) -> u64 {
     (n + 63u64) & ~63u64
 }
 
 priv fn soa_field_key(schema: SoaId, field: u32) -> u64 {
     (schema.id.to_u64() << 32u64) | field.to_u64()
+}
+
+priv fn emit_hook_or_libc_call(
+    mut f: Function,
+    mut insts: Vec<Inst>,
+    mut locs: Vec<Option<SourceLoc>>,
+    iloc: Option<SourceLoc>,
+    hook: Option<ValueId>,
+    libc: Option<Callee>,
+    dsts: Vec<ValueId>,
+    param_tys: Vec<IrType>,
+    ret_tys: Vec<IrType>,
+    args: Vec<ValueId>,
+) {
+    let pattrs: Vec<Option<ParamAttr>> = []
+    for _ in 0..param_tys.len() { pattrs.push(.None) }
+    if hook is .Some(hook_fp) {
+        let callee_ptr = if libc is .Some(lc) {
+            let hook_null = f.alloc_value(.Ptr)
+            insts.push(.IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() }); locs.push(iloc.clone())
+            let is_null_hook = f.alloc_value(.Bool)
+            insts.push(.Icmp { dst: is_null_hook, op: .Eq, lhs: hook_fp, rhs: hook_null }); locs.push(iloc.clone())
+            let libc_fp = f.alloc_value(.Ptr)
+            insts.push(.FuncAddr { dst: libc_fp, callee: lc }); locs.push(iloc.clone())
+            let eff_fp = f.alloc_value(.Ptr)
+            insts.push(.Select { dst: eff_fp, cond: is_null_hook, on_true: libc_fp, on_false: hook_fp }); locs.push(iloc.clone())
+            eff_fp
+        } else { hook_fp }
+        insts.push(.CallIndirect {
+            dsts: dsts.clone(),
+            callee_ptr,
+            param_tys: param_tys.clone(),
+            param_attrs: move pattrs,
+            ret_tys: ret_tys.clone(),
+            args: args.clone(),
+        })
+        locs.push(iloc.clone())
+    } else if libc is .Some(lc) {
+        insts.push(.Call { dsts: dsts.clone(), callee: lc, args: args.clone(), arg_attrs: [] })
+        locs.push(iloc.clone())
+    }
+}
+
+priv fn emit_soa_col_base(
+    mut f: Function,
+    mut insts: Vec<Inst>,
+    mut locs: Vec<Option<SourceLoc>>,
+    iloc: Option<SourceLoc>,
+    table: ValueId,
+    slot: u64,
+    hdr_reg: u32,
+    block_cols: Map<u64, ValueId>,
+    entry_cols: Map<u64, ValueId>,
+) -> ValueId {
+    let ckey = (table.id.to_u64() << 32u64) | slot
+    if block_cols.get_cloned(ckey) is .Some(cp) { return cp }
+    if entry_cols.get_cloned(ckey) is .Some(cp) { return cp }
+    let slot_off = f.alloc_value(.U64)
+    insts.push(.IConst { dst: slot_off, ty: .U64, value: Int128.from_u64(slot * 8u64) }); locs.push(iloc.clone())
+    let slot_ptr = f.alloc_value(.Ptr)
+    insts.push(.PtrAdd { dst: slot_ptr, base: table, offset: slot_off, inbounds: true }); locs.push(iloc.clone())
+    let cb = f.alloc_value(.Ptr)
+    insts.push(.Load { dst: cb, ty: .Ptr, addr: slot_ptr, attrs: MemAttrs { align: 8, alias_region: .Some(hdr_reg) } }); locs.push(iloc.clone())
+    cb
+}
+
+priv fn emit_soa_elem_ptr(
+    mut f: Function,
+    mut insts: Vec<Inst>,
+    mut locs: Vec<Option<SourceLoc>>,
+    iloc: Option<SourceLoc>,
+    col_base: ValueId,
+    index: ValueId,
+    esz: u64,
+) -> ValueId {
+    let c_esz = f.alloc_value(.U64)
+    insts.push(.IConst { dst: c_esz, ty: .U64, value: Int128.from_u64(esz) }); locs.push(iloc.clone())
+    let byte_off = f.alloc_value(.U64)
+    insts.push(.IntBin { dst: byte_off, op: .Mul, lhs: index, rhs: c_esz, flags: IntFlags { nuw: true } }); locs.push(iloc.clone())
+    let elem_ptr = f.alloc_value(.Ptr)
+    insts.push(.PtrAdd { dst: elem_ptr, base: col_base, offset: byte_off, inbounds: true }); locs.push(iloc.clone())
+    elem_ptr
 }
 
 /// Lowers `soa_alloc`, `soa_free`, `soa_load`, `soa_store`, and `stream_soa` into 64B-aligned
@@ -168,10 +229,10 @@ pub fn lower_soa_module(mut m: Module) {
     }
 
     let aligned_alloc_callee: Option<Callee> = if has_alloc {
-        .Some(ensure_libc_extern(mut m, "aligned_alloc", [.U64, .U64], [.Ptr]))
+        .Some(.Extern { id: m.ensure_extern("aligned_alloc", [.U64, .U64], [.Ptr]) })
     } else { .None }
     let free_callee: Option<Callee> = if has_free {
-        .Some(ensure_libc_extern(mut m, "free", [.Ptr], []))
+        .Some(.Extern { id: m.ensure_extern("free", [.Ptr], []) })
     } else { .None }
 
     // Step 2: Lower SoA ops in each function.
@@ -247,41 +308,10 @@ pub fn lower_soa_module(mut m: Module) {
 
                         let c64 = m.functions[fi].alloc_value(.U64)
                         new_insts.push(.IConst { dst: c64, ty: .U64, value: Int128.from_u64(64u64) }); new_locs.push(iloc.clone())
-                        if allocator is .Some(alloc_fp) {
-                            // Runtime null-hook fallback: if `alloc_fp == null`, call libc `aligned_alloc`.
-                            if aligned_alloc_callee is .Some(ac) {
-                                let hook_null = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() }); new_locs.push(iloc.clone())
-                                let is_null_hook = m.functions[fi].alloc_value(.Bool)
-                                new_insts.push(.Icmp { dst: is_null_hook, op: .Eq, lhs: alloc_fp, rhs: hook_null }); new_locs.push(iloc.clone())
-                                let libc_fp = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.FuncAddr { dst: libc_fp, callee: ac }); new_locs.push(iloc.clone())
-                                let eff_fp = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.Select { dst: eff_fp, cond: is_null_hook, on_true: libc_fp, on_false: alloc_fp }); new_locs.push(iloc.clone())
-                                new_insts.push(.CallIndirect {
-                                    dsts: [dst],
-                                    callee_ptr: eff_fp,
-                                    param_tys: [.U64, .U64],
-                                    param_attrs: [.None, .None],
-                                    ret_tys: [.Ptr],
-                                    args: [c64, total],
-                                })
-                                new_locs.push(iloc.clone())
-                            } else {
-                                new_insts.push(.CallIndirect {
-                                    dsts: [dst],
-                                    callee_ptr: alloc_fp,
-                                    param_tys: [.U64, .U64],
-                                    param_attrs: [.None, .None],
-                                    ret_tys: [.Ptr],
-                                    args: [c64, total],
-                                })
-                                new_locs.push(iloc.clone())
-                            }
-                        } else if aligned_alloc_callee is .Some(ac) {
-                            new_insts.push(.Call { dsts: [dst], callee: ac, args: [c64, total], arg_attrs: [] })
-                            new_locs.push(iloc.clone())
-                        }
+                        emit_hook_or_libc_call(
+                            mut m.functions[fi], mut new_insts, mut new_locs, iloc,
+                            allocator, aligned_alloc_callee, [dst], [.U64, .U64], [.Ptr], [c64, total],
+                        )
                         let null_p = m.functions[fi].alloc_value(.Ptr)
                         new_insts.push(.IConst { dst: null_p, ty: .Ptr, value: Int128.zero() }); new_locs.push(iloc.clone())
                         let is_null = m.functions[fi].alloc_value(.Bool)
@@ -302,40 +332,10 @@ pub fn lower_soa_module(mut m: Module) {
                         }
                     }
                     .SoaFree { table, deallocator } => {
-                        if deallocator is .Some(free_fp) {
-                            if free_callee is .Some(fc) {
-                                let hook_null = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() }); new_locs.push(iloc.clone())
-                                let is_null_hook = m.functions[fi].alloc_value(.Bool)
-                                new_insts.push(.Icmp { dst: is_null_hook, op: .Eq, lhs: free_fp, rhs: hook_null }); new_locs.push(iloc.clone())
-                                let libc_fp = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.FuncAddr { dst: libc_fp, callee: fc }); new_locs.push(iloc.clone())
-                                let eff_fp = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.Select { dst: eff_fp, cond: is_null_hook, on_true: libc_fp, on_false: free_fp }); new_locs.push(iloc.clone())
-                                new_insts.push(.CallIndirect {
-                                    dsts: [],
-                                    callee_ptr: eff_fp,
-                                    param_tys: [.Ptr],
-                                    param_attrs: [.None],
-                                    ret_tys: [],
-                                    args: [table],
-                                })
-                                new_locs.push(iloc.clone())
-                            } else {
-                                new_insts.push(.CallIndirect {
-                                    dsts: [],
-                                    callee_ptr: free_fp,
-                                    param_tys: [.Ptr],
-                                    param_attrs: [.None],
-                                    ret_tys: [],
-                                    args: [table],
-                                })
-                                new_locs.push(iloc.clone())
-                            }
-                        } else if free_callee is .Some(fc) {
-                            new_insts.push(.Call { dsts: [], callee: fc, args: [table], arg_attrs: [] })
-                            new_locs.push(iloc.clone())
-                        }
+                        emit_hook_or_libc_call(
+                            mut m.functions[fi], mut new_insts, mut new_locs, iloc,
+                            deallocator, free_callee, [], [.Ptr], [], [table],
+                        )
                     }
                     .SoaLoad { dst, schema, field, table, index } => {
                         let key = soa_field_key(schema, field)
@@ -344,26 +344,8 @@ pub fn lower_soa_module(mut m: Module) {
                         let hdr_reg = header_regions[schema.id.to_u64()]
                         let fty = m.soas[schema.id.to_u64()].fields[field.to_u64()].ty
                         let esz = (fty.byte_size() ?? 8u32).to_u64()
-                        let ckey = (table.id.to_u64() << 32u64) | slot
-                        let col_base: ValueId = if block_cols.get_cloned(ckey) is .Some(cp) {
-                            cp
-                        } else if entry_cols.get_cloned(ckey) is .Some(cp) {
-                            cp
-                        } else {
-                            let slot_off = m.functions[fi].alloc_value(.U64)
-                            new_insts.push(.IConst { dst: slot_off, ty: .U64, value: Int128.from_u64(slot * 8u64) }); new_locs.push(iloc.clone())
-                            let slot_ptr = m.functions[fi].alloc_value(.Ptr)
-                            new_insts.push(.PtrAdd { dst: slot_ptr, base: table, offset: slot_off, inbounds: true }); new_locs.push(iloc.clone())
-                            let cb = m.functions[fi].alloc_value(.Ptr)
-                            new_insts.push(.Load { dst: cb, ty: .Ptr, addr: slot_ptr, attrs: MemAttrs { align: 8, alias_region: .Some(hdr_reg) } }); new_locs.push(iloc.clone())
-                            cb
-                        }
-                        let c_esz = m.functions[fi].alloc_value(.U64)
-                        new_insts.push(.IConst { dst: c_esz, ty: .U64, value: Int128.from_u64(esz) }); new_locs.push(iloc.clone())
-                        let byte_off = m.functions[fi].alloc_value(.U64)
-                        new_insts.push(.IntBin { dst: byte_off, op: .Mul, lhs: index, rhs: c_esz, flags: IntFlags { nuw: true } }); new_locs.push(iloc.clone())
-                        let elem_ptr = m.functions[fi].alloc_value(.Ptr)
-                        new_insts.push(.PtrAdd { dst: elem_ptr, base: col_base, offset: byte_off, inbounds: true }); new_locs.push(iloc.clone())
+                        let col_base = emit_soa_col_base(mut m.functions[fi], mut new_insts, mut new_locs, iloc, table, slot, hdr_reg, block_cols, entry_cols)
+                        let elem_ptr = emit_soa_elem_ptr(mut m.functions[fi], mut new_insts, mut new_locs, iloc, col_base, index, esz)
                         let nat_align = fty.byte_size() ?? 1u32
                         new_insts.push(.Load { dst, ty: fty, addr: elem_ptr, attrs: MemAttrs { align: nat_align, alias_region: .Some(region_id) } }); new_locs.push(iloc.clone())
                     }
@@ -374,26 +356,8 @@ pub fn lower_soa_module(mut m: Module) {
                             let hdr_reg = header_regions[schema.id.to_u64()]
                             let fty = m.soas[schema.id.to_u64()].fields[field.to_u64()].ty
                             let esz = (fty.byte_size() ?? 8u32).to_u64()
-                            let ckey = (table.id.to_u64() << 32u64) | slot
-                            let col_base: ValueId = if block_cols.get_cloned(ckey) is .Some(cp) {
-                                cp
-                            } else if entry_cols.get_cloned(ckey) is .Some(cp) {
-                                cp
-                            } else {
-                                let slot_off = m.functions[fi].alloc_value(.U64)
-                                new_insts.push(.IConst { dst: slot_off, ty: .U64, value: Int128.from_u64(slot * 8u64) }); new_locs.push(iloc.clone())
-                                let slot_ptr = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.PtrAdd { dst: slot_ptr, base: table, offset: slot_off, inbounds: true }); new_locs.push(iloc.clone())
-                                let cb = m.functions[fi].alloc_value(.Ptr)
-                                new_insts.push(.Load { dst: cb, ty: .Ptr, addr: slot_ptr, attrs: MemAttrs { align: 8, alias_region: .Some(hdr_reg) } }); new_locs.push(iloc.clone())
-                                cb
-                            }
-                            let c_esz = m.functions[fi].alloc_value(.U64)
-                            new_insts.push(.IConst { dst: c_esz, ty: .U64, value: Int128.from_u64(esz) }); new_locs.push(iloc.clone())
-                            let byte_off = m.functions[fi].alloc_value(.U64)
-                            new_insts.push(.IntBin { dst: byte_off, op: .Mul, lhs: index, rhs: c_esz, flags: IntFlags { nuw: true } }); new_locs.push(iloc.clone())
-                            let elem_ptr = m.functions[fi].alloc_value(.Ptr)
-                            new_insts.push(.PtrAdd { dst: elem_ptr, base: col_base, offset: byte_off, inbounds: true }); new_locs.push(iloc.clone())
+                            let col_base = emit_soa_col_base(mut m.functions[fi], mut new_insts, mut new_locs, iloc, table, slot, hdr_reg, block_cols, entry_cols)
+                            let elem_ptr = emit_soa_elem_ptr(mut m.functions[fi], mut new_insts, mut new_locs, iloc, col_base, index, esz)
                             let nat_align = fty.byte_size() ?? 1u32
                             new_insts.push(.Store { ty: fty, addr: elem_ptr, val, attrs: MemAttrs { align: nat_align, alias_region: .Some(region_id) } }); new_locs.push(iloc.clone())
                         }
@@ -406,20 +370,7 @@ pub fn lower_soa_module(mut m: Module) {
                         let hdr_reg = header_regions[schema.id.to_u64()]
                         let fty = m.soas[schema.id.to_u64()].fields[field.to_u64()].ty
                         let elem = StreamElem.from_type(fty) ?? .U64
-                        let ckey = (table.id.to_u64() << 32u64) | slot
-                        let col_base: ValueId = if block_cols.get_cloned(ckey) is .Some(cp) {
-                            cp
-                        } else if entry_cols.get_cloned(ckey) is .Some(cp) {
-                            cp
-                        } else {
-                            let slot_off = m.functions[fi].alloc_value(.U64)
-                            new_insts.push(.IConst { dst: slot_off, ty: .U64, value: Int128.from_u64(slot * 8u64) }); new_locs.push(iloc.clone())
-                            let slot_ptr = m.functions[fi].alloc_value(.Ptr)
-                            new_insts.push(.PtrAdd { dst: slot_ptr, base: table, offset: slot_off, inbounds: true }); new_locs.push(iloc.clone())
-                            let cb = m.functions[fi].alloc_value(.Ptr)
-                            new_insts.push(.Load { dst: cb, ty: .Ptr, addr: slot_ptr, attrs: MemAttrs { align: 8, alias_region: .Some(hdr_reg) } }); new_locs.push(iloc.clone())
-                            cb
-                        }
+                        let col_base = emit_soa_col_base(mut m.functions[fi], mut new_insts, mut new_locs, iloc, table, slot, hdr_reg, block_cols, entry_cols)
                         new_insts.push(.StreamSlice { dst, elem, base: col_base, len, alias_region: .Some(region_id), align: .Some(64u32) }); new_locs.push(iloc.clone())
                     }
                     other => {
@@ -537,30 +488,146 @@ priv fn emit_ctz_u64(mut f: Function, bb: BlockId, mask: ValueId, mask_ty: IrTyp
     }
 }
 
-priv fn emit_vec_eq_any(mut f: Function, bb: BlockId, v: ValueId, vneedles: Vec<ValueId>, vec_ty: IrType) -> ValueId {
-    let acc = f.alloc_value(vec_ty)
-    f.push_inst(bb, .Icmp { dst: acc, op: .Eq, lhs: v, rhs: vneedles[0] })
-    for k in 1..vneedles.len() {
-        let eq = f.alloc_value(vec_ty)
-        f.push_inst(bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: vneedles[k] })
-        let merged = f.alloc_value(vec_ty)
+priv fn emit_eq_any(mut f: Function, bb: BlockId, v: ValueId, needles: Vec<ValueId>, res_ty: IrType) -> ValueId {
+    let acc = f.alloc_value(res_ty)
+    f.push_inst(bb, .Icmp { dst: acc, op: .Eq, lhs: v, rhs: needles[0] })
+    for k in 1..needles.len() {
+        let eq = f.alloc_value(res_ty)
+        f.push_inst(bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: needles[k] })
+        let merged = f.alloc_value(res_ty)
         f.push_inst(bb, .IntBin { dst: merged, op: .Or, lhs: acc, rhs: eq, flags: IntFlags {} })
         acc = merged
     }
     acc
 }
 
-priv fn emit_scalar_eq_any(mut f: Function, bb: BlockId, v: ValueId, needles: Vec<ValueId>) -> ValueId {
-    let acc = f.alloc_value(.Bool)
-    f.push_inst(bb, .Icmp { dst: acc, op: .Eq, lhs: v, rhs: needles[0] })
-    for k in 1..needles.len() {
-        let eq = f.alloc_value(.Bool)
-        f.push_inst(bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: needles[k] })
-        let merged = f.alloc_value(.Bool)
-        f.push_inst(bb, .IntBin { dst: merged, op: .Or, lhs: acc, rhs: eq, flags: IntFlags {} })
-        acc = merged
+priv fn emit_find_hit_block(
+    mut f: Function,
+    bb: BlockId,
+    cont_bb: BlockId,
+    wi: ValueId,
+    lane_off: u64,
+    mask_opt: Option<ValueId>,
+    eq_vec: ValueId,
+    mask_ty: IrType,
+) {
+    let m = if mask_opt is .Some(mv) { mv } else {
+        let mv = f.alloc_value(mask_ty)
+        f.push_inst(bb, .VBitmask { dst: mv, val: eq_vec })
+        mv
     }
-    acc
+    let tz = emit_ctz_u64(mut f, bb, m, mask_ty)
+    let base_idx = if lane_off == 0u64 {
+        wi
+    } else {
+        let c_off = f.alloc_value(.U64)
+        f.push_inst(bb, .IConst { dst: c_off, ty: .U64, value: Int128.from_u64(lane_off) })
+        let b_idx = f.alloc_value(.U64)
+        f.push_inst(bb, .IntBin { dst: b_idx, op: .Add, lhs: wi, rhs: c_off, flags: IntFlags { nuw: true } })
+        b_idx
+    }
+    let res = f.alloc_value(.U64)
+    f.push_inst(bb, .IntBin { dst: res, op: .Add, lhs: base_idx, rhs: tz, flags: IntFlags { nuw: true } })
+    f.set_term(bb, .Br { target: BranchTarget { block: cont_bb, args: [res] }, loop_hint: LoopHint {} })
+}
+
+priv fn emit_find_vec_stage(
+    mut f: Function,
+    loop_bb: BlockId,
+    body_bb: BlockId,
+    hit_bb: BlockId,
+    next_stage: BlockId,
+    cont_bb: BlockId,
+    base: ValueId,
+    len: ValueId,
+    elem_bytes: u64,
+    stride_const: Option<ValueId>,
+    vec_ty: IrType,
+    mask_ty: IrType,
+    c_lanes: ValueId,
+    c_zero_mask: ValueId,
+    vneedles: Vec<ValueId>,
+    load_attrs: MemAttrs,
+) {
+    let idx = f.alloc_value(.U64)
+    f.blocks[loop_bb.id.to_u64()].params = [idx]
+    let rem = f.alloc_value(.U64)
+    f.push_inst(loop_bb, .IntBin { dst: rem, op: .Sub, lhs: len, rhs: idx, flags: IntFlags { nuw: true } })
+    let in_l = f.alloc_value(.Bool)
+    f.push_inst(loop_bb, .Icmp { dst: in_l, op: .Uge, lhs: rem, rhs: c_lanes })
+    f.set_term(loop_bb, .BrIf {
+        cond: in_l,
+        then_target: BranchTarget { block: body_bb, args: [] },
+        else_target: BranchTarget { block: next_stage, args: [idx] },
+        loop_hint: LoopHint {},
+    })
+
+    let p = emit_scaled_ptr(mut f, body_bb, base, idx, elem_bytes, stride_const)
+    let v = f.alloc_value(vec_ty)
+    f.push_inst(body_bb, .Load { dst: v, ty: vec_ty, addr: p, attrs: load_attrs })
+    let eq = emit_eq_any(mut f, body_bb, v, vneedles, vec_ty)
+    let mask = f.alloc_value(mask_ty)
+    f.push_inst(body_bb, .VBitmask { dst: mask, val: eq })
+    let found = f.alloc_value(.Bool)
+    f.push_inst(body_bb, .Icmp { dst: found, op: .Ne, lhs: mask, rhs: c_zero_mask })
+    let idx_next = f.alloc_value(.U64)
+    f.push_inst(body_bb, .IntBin { dst: idx_next, op: .Add, lhs: idx, rhs: c_lanes, flags: IntFlags { nuw: true } })
+    f.set_term(body_bb, .BrIf {
+        cond: found,
+        then_target: BranchTarget { block: hit_bb, args: [] },
+        else_target: BranchTarget { block: loop_bb, args: [idx_next] },
+        loop_hint: LoopHint {},
+    })
+    emit_find_hit_block(mut f, hit_bb, cont_bb, idx, 0u64, .Some(mask), eq, mask_ty)
+}
+
+priv fn emit_count_vec_stage(
+    mut f: Function,
+    loop_bb: BlockId,
+    body_bb: BlockId,
+    next_stage: BlockId,
+    base: ValueId,
+    len: ValueId,
+    c_step: ValueId,
+    vec_ty: IrType,
+    mask_ty: IrType,
+    vneedle: ValueId,
+    load_attrs: MemAttrs,
+) {
+    let idx = f.alloc_value(.U64); let acc = f.alloc_value(.U64)
+    f.blocks[loop_bb.id.to_u64()].params = [idx, acc]
+    let rem = f.alloc_value(.U64)
+    f.push_inst(loop_bb, .IntBin { dst: rem, op: .Sub, lhs: len, rhs: idx, flags: IntFlags { nuw: true } })
+    let in_l = f.alloc_value(.Bool)
+    f.push_inst(loop_bb, .Icmp { dst: in_l, op: .Uge, lhs: rem, rhs: c_step })
+    f.set_term(loop_bb, .BrIf {
+        cond: in_l,
+        then_target: BranchTarget { block: body_bb, args: [] },
+        else_target: BranchTarget { block: next_stage, args: [idx, acc] },
+        loop_hint: LoopHint {},
+    })
+    let p = f.alloc_value(.Ptr)
+    f.push_inst(body_bb, .PtrAdd { dst: p, base, offset: idx, inbounds: true })
+    let v = f.alloc_value(vec_ty)
+    f.push_inst(body_bb, .Load { dst: v, ty: vec_ty, addr: p, attrs: load_attrs })
+    let eq = f.alloc_value(vec_ty)
+    f.push_inst(body_bb, .Icmp { dst: eq, op: .Eq, lhs: v, rhs: vneedle })
+    let mask = f.alloc_value(mask_ty)
+    f.push_inst(body_bb, .VBitmask { dst: mask, val: eq })
+    let pop = f.alloc_value(mask_ty)
+    f.push_inst(body_bb, .Popcnt { dst: pop, src: mask })
+    let pop64 = if mask_ty is .U64 {
+        pop
+    } else {
+        let z = f.alloc_value(.U64)
+        f.push_inst(body_bb, .IntCast { dst: z, op: .ZExt, dst_ty: .U64, src: pop })
+        z
+    }
+    let acc_n = f.alloc_value(.U64)
+    f.push_inst(body_bb, .IntBin { dst: acc_n, op: .Add, lhs: acc, rhs: pop64, flags: IntFlags { nuw: true } })
+    let idx_n = f.alloc_value(.U64)
+    f.push_inst(body_bb, .IntBin { dst: idx_n, op: .Add, lhs: idx, rhs: c_step, flags: IntFlags { nuw: true } })
+    f.set_term(body_bb, .Br { target: BranchTarget { block: loop_bb, args: [idx_n, acc_n] }, loop_hint: LoopHint {} })
 }
 
 /// Lowers raw `stream_slice` + `stream_find_eq` / `stream_find_any` (1..=4 needles) into pure-IR
@@ -704,7 +771,7 @@ priv fn lower_simd_find_eq(
         }
         let v = f.alloc_value(spec.wide_vec)
         f.push_inst(u_body, .Load { dst: v, ty: spec.wide_vec, addr: cur_p, attrs: wide_load_attrs })
-        let eq = emit_vec_eq_any(mut f, u_body, v, vneedles_wide, spec.wide_vec)
+        let eq = emit_eq_any(mut f, u_body, v, vneedles_wide, spec.wide_vec)
         eqs.push(eq)
     }
     let or01 = f.alloc_value(spec.wide_vec)
@@ -745,19 +812,8 @@ priv fn lower_simd_find_eq(
             else_target: BranchTarget { block: hit1, args: [] },
             loop_hint: LoopHint {},
         })
-        let tz0 = emit_ctz_u64(mut f, hit0, m0, spec.wide_mask_ty)
-        let r0 = f.alloc_value(.U64)
-        f.push_inst(hit0, .IntBin { dst: r0, op: .Add, lhs: wi, rhs: tz0, flags: IntFlags { nuw: true } })
-        f.set_term(hit0, .Br { target: BranchTarget { block: cont_bb, args: [r0] }, loop_hint: LoopHint {} })
-
-        let m1 = f.alloc_value(spec.wide_mask_ty)
-        f.push_inst(hit1, .VBitmask { dst: m1, val: eqs[1] })
-        let tz1 = emit_ctz_u64(mut f, hit1, m1, spec.wide_mask_ty)
-        let wi1 = f.alloc_value(.U64)
-        f.push_inst(hit1, .IntBin { dst: wi1, op: .Add, lhs: wi, rhs: c_wide_lanes, flags: IntFlags { nuw: true } })
-        let r1 = f.alloc_value(.U64)
-        f.push_inst(hit1, .IntBin { dst: r1, op: .Add, lhs: wi1, rhs: tz1, flags: IntFlags { nuw: true } })
-        f.set_term(hit1, .Br { target: BranchTarget { block: cont_bb, args: [r1] }, loop_hint: LoopHint {} })
+        emit_find_hit_block(mut f, hit0, cont_bb, wi, 0u64, .Some(m0), eqs[0], spec.wide_mask_ty)
+        emit_find_hit_block(mut f, hit1, cont_bb, wi, spec.wide_lanes, .None, eqs[1], spec.wide_mask_ty)
     } else {
         let hit01 = f.add_block("find${tag}_hit01")
         let hit23 = f.add_block("find${tag}_hit23")
@@ -799,104 +855,26 @@ priv fn lower_simd_find_eq(
             loop_hint: LoopHint {},
         })
 
-        let tz0 = emit_ctz_u64(mut f, hit0, m0, spec.wide_mask_ty)
-        let r0 = f.alloc_value(.U64)
-        f.push_inst(hit0, .IntBin { dst: r0, op: .Add, lhs: wi, rhs: tz0, flags: IntFlags { nuw: true } })
-        f.set_term(hit0, .Br { target: BranchTarget { block: cont_bb, args: [r0] }, loop_hint: LoopHint {} })
-
-        let m1 = f.alloc_value(spec.wide_mask_ty)
-        f.push_inst(hit1, .VBitmask { dst: m1, val: eqs[1] })
-        let tz1 = emit_ctz_u64(mut f, hit1, m1, spec.wide_mask_ty)
-        let c1 = f.alloc_value(.U64); f.push_inst(hit1, .IConst { dst: c1, ty: .U64, value: Int128.from_u64(spec.wide_lanes) })
-        let b1 = f.alloc_value(.U64); f.push_inst(hit1, .IntBin { dst: b1, op: .Add, lhs: wi, rhs: c1, flags: IntFlags { nuw: true } })
-        let r1 = f.alloc_value(.U64); f.push_inst(hit1, .IntBin { dst: r1, op: .Add, lhs: b1, rhs: tz1, flags: IntFlags { nuw: true } })
-        f.set_term(hit1, .Br { target: BranchTarget { block: cont_bb, args: [r1] }, loop_hint: LoopHint {} })
-
-        let tz2 = emit_ctz_u64(mut f, hit2, m2, spec.wide_mask_ty)
-        let c2 = f.alloc_value(.U64); f.push_inst(hit2, .IConst { dst: c2, ty: .U64, value: Int128.from_u64(spec.wide_lanes * 2u64) })
-        let b2 = f.alloc_value(.U64); f.push_inst(hit2, .IntBin { dst: b2, op: .Add, lhs: wi, rhs: c2, flags: IntFlags { nuw: true } })
-        let r2 = f.alloc_value(.U64); f.push_inst(hit2, .IntBin { dst: r2, op: .Add, lhs: b2, rhs: tz2, flags: IntFlags { nuw: true } })
-        f.set_term(hit2, .Br { target: BranchTarget { block: cont_bb, args: [r2] }, loop_hint: LoopHint {} })
-
-        let m3 = f.alloc_value(spec.wide_mask_ty)
-        f.push_inst(hit3, .VBitmask { dst: m3, val: eqs[3] })
-        let tz3 = emit_ctz_u64(mut f, hit3, m3, spec.wide_mask_ty)
-        let c3 = f.alloc_value(.U64); f.push_inst(hit3, .IConst { dst: c3, ty: .U64, value: Int128.from_u64(spec.wide_lanes * 3u64) })
-        let b3 = f.alloc_value(.U64); f.push_inst(hit3, .IntBin { dst: b3, op: .Add, lhs: wi, rhs: c3, flags: IntFlags { nuw: true } })
-        let r3 = f.alloc_value(.U64); f.push_inst(hit3, .IntBin { dst: r3, op: .Add, lhs: b3, rhs: tz3, flags: IntFlags { nuw: true } })
-        f.set_term(hit3, .Br { target: BranchTarget { block: cont_bb, args: [r3] }, loop_hint: LoopHint {} })
+        emit_find_hit_block(mut f, hit0, cont_bb, wi, 0u64, .Some(m0), eqs[0], spec.wide_mask_ty)
+        emit_find_hit_block(mut f, hit1, cont_bb, wi, spec.wide_lanes, .None, eqs[1], spec.wide_mask_ty)
+        emit_find_hit_block(mut f, hit2, cont_bb, wi, spec.wide_lanes * 2u64, .Some(m2), eqs[2], spec.wide_mask_ty)
+        emit_find_hit_block(mut f, hit3, cont_bb, wi, spec.wide_lanes * 3u64, .None, eqs[3], spec.wide_mask_ty)
     }
 
     // 4. Single wide vector loop
-    let si = f.alloc_value(.U64)
-    f.blocks[s_loop.id.to_u64()].params = [si]
-    let s_rem = f.alloc_value(.U64)
-    f.push_inst(s_loop, .IntBin { dst: s_rem, op: .Sub, lhs: len, rhs: si, flags: IntFlags { nuw: true } })
-    let in_s = f.alloc_value(.Bool)
-    f.push_inst(s_loop, .Icmp { dst: in_s, op: .Uge, lhs: s_rem, rhs: c_wide_lanes })
-    f.set_term(s_loop, .BrIf {
-        cond: in_s,
-        then_target: BranchTarget { block: s_body, args: [] },
-        else_target: BranchTarget { block: after_s, args: [si] },
-        loop_hint: LoopHint {},
-    })
-
-    let sp = emit_scaled_ptr(mut f, s_body, base, si, spec.elem_bytes, stride_const)
-    let sv = f.alloc_value(spec.wide_vec)
-    f.push_inst(s_body, .Load { dst: sv, ty: spec.wide_vec, addr: sp, attrs: wide_load_attrs })
-    let seq = emit_vec_eq_any(mut f, s_body, sv, vneedles_wide, spec.wide_vec)
-    let smask = f.alloc_value(spec.wide_mask_ty)
-    f.push_inst(s_body, .VBitmask { dst: smask, val: seq })
-    let sfound = f.alloc_value(.Bool)
-    f.push_inst(s_body, .Icmp { dst: sfound, op: .Ne, lhs: smask, rhs: c_wide_zero_mask })
-    let si_next = f.alloc_value(.U64)
-    f.push_inst(s_body, .IntBin { dst: si_next, op: .Add, lhs: si, rhs: c_wide_lanes, flags: IntFlags { nuw: true } })
-    f.set_term(s_body, .BrIf {
-        cond: sfound,
-        then_target: BranchTarget { block: s_hit, args: [] },
-        else_target: BranchTarget { block: s_loop, args: [si_next] },
-        loop_hint: LoopHint {},
-    })
-    let stz = emit_ctz_u64(mut f, s_hit, smask, spec.wide_mask_ty)
-    let sres = f.alloc_value(.U64)
-    f.push_inst(s_hit, .IntBin { dst: sres, op: .Add, lhs: si, rhs: stz, flags: IntFlags { nuw: true } })
-    f.set_term(s_hit, .Br { target: BranchTarget { block: cont_bb, args: [sres] }, loop_hint: LoopHint {} })
+    emit_find_vec_stage(
+        mut f, s_loop, s_body, s_hit, after_s, cont_bb, base, len,
+        spec.elem_bytes, stride_const, spec.wide_vec, spec.wide_mask_ty,
+        c_wide_lanes, c_wide_zero_mask, vneedles_wide, wide_load_attrs,
+    )
 
     // 5. Optional narrow vector loop
     if spec.has_narrow {
-        let ni = f.alloc_value(.U64)
-        f.blocks[n_loop.id.to_u64()].params = [ni]
-        let n_rem = f.alloc_value(.U64)
-        f.push_inst(n_loop, .IntBin { dst: n_rem, op: .Sub, lhs: len, rhs: ni, flags: IntFlags { nuw: true } })
-        let in_n = f.alloc_value(.Bool)
-        f.push_inst(n_loop, .Icmp { dst: in_n, op: .Uge, lhs: n_rem, rhs: c_nlanes })
-        f.set_term(n_loop, .BrIf {
-            cond: in_n,
-            then_target: BranchTarget { block: n_body, args: [] },
-            else_target: BranchTarget { block: t_loop, args: [ni] },
-            loop_hint: LoopHint {},
-        })
-
-        let np = emit_scaled_ptr(mut f, n_body, base, ni, spec.elem_bytes, stride_const)
-        let nv = f.alloc_value(spec.narrow_vec)
-        f.push_inst(n_body, .Load { dst: nv, ty: spec.narrow_vec, addr: np, attrs: narrow_load_attrs })
-        let neq = emit_vec_eq_any(mut f, n_body, nv, vneedles_narrow, spec.narrow_vec)
-        let nmask = f.alloc_value(spec.narrow_mask_ty)
-        f.push_inst(n_body, .VBitmask { dst: nmask, val: neq })
-        let nfound = f.alloc_value(.Bool)
-        f.push_inst(n_body, .Icmp { dst: nfound, op: .Ne, lhs: nmask, rhs: c_nzero })
-        let ni_next = f.alloc_value(.U64)
-        f.push_inst(n_body, .IntBin { dst: ni_next, op: .Add, lhs: ni, rhs: c_nlanes, flags: IntFlags { nuw: true } })
-        f.set_term(n_body, .BrIf {
-            cond: nfound,
-            then_target: BranchTarget { block: n_hit, args: [] },
-            else_target: BranchTarget { block: n_loop, args: [ni_next] },
-            loop_hint: LoopHint {},
-        })
-        let ntz = emit_ctz_u64(mut f, n_hit, nmask, spec.narrow_mask_ty)
-        let nres = f.alloc_value(.U64)
-        f.push_inst(n_hit, .IntBin { dst: nres, op: .Add, lhs: ni, rhs: ntz, flags: IntFlags { nuw: true } })
-        f.set_term(n_hit, .Br { target: BranchTarget { block: cont_bb, args: [nres] }, loop_hint: LoopHint {} })
+        emit_find_vec_stage(
+            mut f, n_loop, n_body, n_hit, t_loop, cont_bb, base, len,
+            spec.elem_bytes, stride_const, spec.narrow_vec, spec.narrow_mask_ty,
+            c_nlanes, c_nzero, vneedles_narrow, narrow_load_attrs,
+        )
     }
 
     // 6. Scalar tail loop
@@ -913,7 +891,7 @@ priv fn lower_simd_find_eq(
     let tp = emit_scaled_ptr(mut f, t_body, base, ti, spec.elem_bytes, stride_const)
     let tv = f.alloc_value(spec.elem_ty)
     f.push_inst(t_body, .Load { dst: tv, ty: spec.elem_ty, addr: tp, attrs: scalar_load_attrs })
-    let teq = emit_scalar_eq_any(mut f, t_body, tv, needles)
+    let teq = emit_eq_any(mut f, t_body, tv, needles, .Bool)
     let ti_next = f.alloc_value(.U64)
     f.push_inst(t_body, .IntBin { dst: ti_next, op: .Add, lhs: ti, rhs: one, flags: IntFlags { nuw: true } })
     f.set_term(t_body, .BrIf {
@@ -1009,27 +987,24 @@ priv fn lower_simd_count_u8(
     })
 
     let qp0 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp0, base, offset: w256i, inbounds: true })
-    let qp1 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp1, base: qp0, offset: c64, inbounds: true })
-    let qp2 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp2, base: qp0, offset: c128, inbounds: true })
-    let qp3 = f.alloc_value(.Ptr); f.push_inst(w256_body, .PtrAdd { dst: qp3, base: qp0, offset: c192, inbounds: true })
-    let qv0 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv0, ty: .V64U8, addr: qp0, attrs: w_attrs })
-    let qv1 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv1, ty: .V64U8, addr: qp1, attrs: w_attrs })
-    let qv2 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv2, ty: .V64U8, addr: qp2, attrs: w_attrs })
-    let qv3 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv3, ty: .V64U8, addr: qp3, attrs: w_attrs })
-    let qc0 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc0, op: .Eq, lhs: qv0, rhs: vn64 })
-    let qc1 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc1, op: .Eq, lhs: qv1, rhs: vn64 })
-    let qc2 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc2, op: .Eq, lhs: qv2, rhs: vn64 })
-    let qc3 = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc3, op: .Eq, lhs: qv3, rhs: vn64 })
-    let qm0 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm0, val: qc0 })
-    let qm1 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm1, val: qc1 })
-    let qm2 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm2, val: qc2 })
-    let qm3 = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm3, val: qc3 })
-    let qpc0 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc0, src: qm0 })
-    let qpc1 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc1, src: qm1 })
-    let qpc2 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc2, src: qm2 })
-    let qpc3 = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc3, src: qm3 })
-    let qs01 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs01, op: .Add, lhs: qpc0, rhs: qpc1, flags: IntFlags { nuw: true } })
-    let qs23 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs23, op: .Add, lhs: qpc2, rhs: qpc3, flags: IntFlags { nuw: true } })
+    let qoffs: Vec<ValueId> = [c64, c128, c192]
+    let qpcs: Vec<ValueId> = []
+    for qi in 0..4u64 {
+        let qp = if qi == 0u64 {
+            qp0
+        } else {
+            let p = f.alloc_value(.Ptr)
+            f.push_inst(w256_body, .PtrAdd { dst: p, base: qp0, offset: qoffs[qi - 1u64], inbounds: true })
+            p
+        }
+        let qv = f.alloc_value(.V64U8); f.push_inst(w256_body, .Load { dst: qv, ty: .V64U8, addr: qp, attrs: w_attrs })
+        let qc = f.alloc_value(.V64U8); f.push_inst(w256_body, .Icmp { dst: qc, op: .Eq, lhs: qv, rhs: vn64 })
+        let qm = f.alloc_value(.U64); f.push_inst(w256_body, .VBitmask { dst: qm, val: qc })
+        let qpc = f.alloc_value(.U64); f.push_inst(w256_body, .Popcnt { dst: qpc, src: qm })
+        qpcs.push(qpc)
+    }
+    let qs01 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs01, op: .Add, lhs: qpcs[0], rhs: qpcs[1], flags: IntFlags { nuw: true } })
+    let qs23 = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qs23, op: .Add, lhs: qpcs[2], rhs: qpcs[3], flags: IntFlags { nuw: true } })
     let qsall = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: qsall, op: .Add, lhs: qs01, rhs: qs23, flags: IntFlags { nuw: true } })
     let w256acc_n = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: w256acc_n, op: .Add, lhs: w256acc, rhs: qsall, flags: IntFlags { nuw: true } })
     let w256i_n = f.alloc_value(.U64); f.push_inst(w256_body, .IntBin { dst: w256i_n, op: .Add, lhs: w256i, rhs: c256, flags: IntFlags { nuw: true } })
@@ -1038,65 +1013,9 @@ priv fn lower_simd_count_u8(
         loop_hint: LoopHint { unroll: .Some(.Disable) },
     })
 
-    // Wide 64-byte loop: v64u8 load -> icmp eq -> vbitmask u64 -> popcnt u64 -> add
-    let wi = f.alloc_value(.U64); let wacc = f.alloc_value(.U64)
-    f.blocks[w_loop.id.to_u64()].params = [wi, wacc]
-    let wrem = f.alloc_value(.U64)
-    f.push_inst(w_loop, .IntBin { dst: wrem, op: .Sub, lhs: len, rhs: wi, flags: IntFlags { nuw: true } })
-    let win = f.alloc_value(.Bool)
-    f.push_inst(w_loop, .Icmp { dst: win, op: .Uge, lhs: wrem, rhs: c64 })
-    f.set_term(w_loop, .BrIf {
-        cond: win,
-        then_target: BranchTarget { block: w_body, args: [] },
-        else_target: BranchTarget { block: n_loop, args: [wi, wacc] },
-        loop_hint: LoopHint {},
-    })
-    let wp = f.alloc_value(.Ptr)
-    f.push_inst(w_body, .PtrAdd { dst: wp, base, offset: wi, inbounds: true })
-    let wv = f.alloc_value(.V64U8)
-    f.push_inst(w_body, .Load { dst: wv, ty: .V64U8, addr: wp, attrs: w_attrs })
-    let weq = f.alloc_value(.V64U8)
-    f.push_inst(w_body, .Icmp { dst: weq, op: .Eq, lhs: wv, rhs: vn64 })
-    let wmask = f.alloc_value(.U64)
-    f.push_inst(w_body, .VBitmask { dst: wmask, val: weq })
-    let wpop = f.alloc_value(.U64)
-    f.push_inst(w_body, .Popcnt { dst: wpop, src: wmask })
-    let wacc_n = f.alloc_value(.U64)
-    f.push_inst(w_body, .IntBin { dst: wacc_n, op: .Add, lhs: wacc, rhs: wpop, flags: IntFlags { nuw: true } })
-    let wi_n = f.alloc_value(.U64)
-    f.push_inst(w_body, .IntBin { dst: wi_n, op: .Add, lhs: wi, rhs: c64, flags: IntFlags { nuw: true } })
-    f.set_term(w_body, .Br { target: BranchTarget { block: w_loop, args: [wi_n, wacc_n] }, loop_hint: LoopHint {} })
-
-    // Narrow 16-byte loop
-    let ni = f.alloc_value(.U64); let nacc = f.alloc_value(.U64)
-    f.blocks[n_loop.id.to_u64()].params = [ni, nacc]
-    let nrem = f.alloc_value(.U64)
-    f.push_inst(n_loop, .IntBin { dst: nrem, op: .Sub, lhs: len, rhs: ni, flags: IntFlags { nuw: true } })
-    let nin = f.alloc_value(.Bool)
-    f.push_inst(n_loop, .Icmp { dst: nin, op: .Uge, lhs: nrem, rhs: c16 })
-    f.set_term(n_loop, .BrIf {
-        cond: nin,
-        then_target: BranchTarget { block: n_body, args: [] },
-        else_target: BranchTarget { block: t_loop, args: [ni, nacc] },
-        loop_hint: LoopHint {},
-    })
-    let np = f.alloc_value(.Ptr)
-    f.push_inst(n_body, .PtrAdd { dst: np, base, offset: ni, inbounds: true })
-    let nv = f.alloc_value(.V16U8)
-    f.push_inst(n_body, .Load { dst: nv, ty: .V16U8, addr: np, attrs: n_attrs })
-    let neq = f.alloc_value(.V16U8)
-    f.push_inst(n_body, .Icmp { dst: neq, op: .Eq, lhs: nv, rhs: vn16 })
-    let nmask = f.alloc_value(.U16)
-    f.push_inst(n_body, .VBitmask { dst: nmask, val: neq })
-    let npop16 = f.alloc_value(.U16)
-    f.push_inst(n_body, .Popcnt { dst: npop16, src: nmask })
-    let npop64 = f.alloc_value(.U64)
-    f.push_inst(n_body, .IntCast { dst: npop64, op: .ZExt, dst_ty: .U64, src: npop16 })
-    let nacc_n = f.alloc_value(.U64)
-    f.push_inst(n_body, .IntBin { dst: nacc_n, op: .Add, lhs: nacc, rhs: npop64, flags: IntFlags { nuw: true } })
-    let ni_n = f.alloc_value(.U64)
-    f.push_inst(n_body, .IntBin { dst: ni_n, op: .Add, lhs: ni, rhs: c16, flags: IntFlags { nuw: true } })
-    f.set_term(n_body, .Br { target: BranchTarget { block: n_loop, args: [ni_n, nacc_n] }, loop_hint: LoopHint {} })
+    // Wide 64-byte and narrow 16-byte vector count loops
+    emit_count_vec_stage(mut f, w_loop, w_body, n_loop, base, len, c64, .V64U8, .U64, vn64, w_attrs)
+    emit_count_vec_stage(mut f, n_loop, n_body, t_loop, base, len, c16, .V16U8, .U16, vn16, n_attrs)
 
     // Scalar tail loop
     let ti = f.alloc_value(.U64); let tacc = f.alloc_value(.U64)
@@ -1204,69 +1123,26 @@ pub fn lower_streams_module(mut m: Module) {
             let .Some(root) = root_opt else { bi += 1; continue }
             rev_stages.reverse()
 
-            let prefix_insts: Vec<Inst> = []
-            let prefix_locs: Vec<Option<SourceLoc>> = []
-            let suffix_insts: Vec<Inst> = []
-            let suffix_locs: Vec<Option<SourceLoc>> = []
-            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
-                let iloc: Option<SourceLoc> = if ii < m.functions[fi].blocks[bi].inst_locs.len() { m.functions[fi].blocks[bi].inst_locs[ii].clone() } else { .None }
-                if ii < si {
-                    prefix_insts.push(m.functions[fi].blocks[bi].insts[ii].clone()); prefix_locs.push(iloc)
-                } else if ii > si {
-                    suffix_insts.push(m.functions[fi].blocks[bi].insts[ii].clone()); suffix_locs.push(iloc)
-                }
-            }
-            let orig_term = m.functions[fi].blocks[bi].term.clone()
-            let orig_tloc = m.functions[fi].blocks[bi].term_loc.clone()
+            let split = split_block_at(mut m.functions[fi], bi, si, "stream_done_${seq}", [sink_dst])
+            let cont_bb = split.cont_bb
+            let prefix_insts = split.prefix_insts
+            let prefix_locs = split.prefix_locs
 
-            let cont_bb = m.functions[fi].add_block("stream_done_${seq}")
-            m.functions[fi].blocks[cont_bb.id.to_u64()].params = [sink_dst]
-            m.functions[fi].blocks[cont_bb.id.to_u64()].insts = move suffix_insts
-            m.functions[fi].blocks[cont_bb.id.to_u64()].inst_locs = move suffix_locs
-            m.functions[fi].blocks[cont_bb.id.to_u64()].term = move orig_term
-            m.functions[fi].blocks[cont_bb.id.to_u64()].term_loc = move orig_tloc
-
-            // Auto-SIMD fast paths for raw `stream_slice` + `stream_find_eq` / `u8` `stream_count_eq`.
+            // Auto-SIMD fast paths for raw `stream_slice` + `stream_find_eq`/`stream_find_any` or `u8` `stream_count_eq`.
             if rev_stages.is_empty() {
                 if root is .Slice { elem, base, len, alias_region, align } {
-                    if sink is .StreamFindEq { needle, .. } {
+                    let find_needles: Option<Vec<ValueId>> = match sink {
+                        .StreamFindEq { needle, .. } => .Some([needle])
+                        .StreamFindAny { needles, .. } => .Some(needles.clone())
+                        _ => .None
+                    }
+                    if find_needles is .Some(ns) {
                         if find_simd_spec(elem) is .Some(spec) {
                             let tag = seq
                             seq += 1
                             lower_simd_find_eq(
-                                mut m.functions[fi],
-                                bi,
-                                move prefix_insts,
-                                move prefix_locs,
-                                cont_bb,
-                                base,
-                                len,
-                                [needle],
-                                spec,
-                                alias_region,
-                                align,
-                                tag,
-                            )
-                            bi += 1
-                            continue
-                        }
-                    } else if sink is .StreamFindAny { needles, .. } {
-                        if find_simd_spec(elem) is .Some(spec) {
-                            let tag = seq
-                            seq += 1
-                            lower_simd_find_eq(
-                                mut m.functions[fi],
-                                bi,
-                                move prefix_insts,
-                                move prefix_locs,
-                                cont_bb,
-                                base,
-                                len,
-                                needles.clone(),
-                                spec,
-                                alias_region,
-                                align,
-                                tag,
+                                mut m.functions[fi], bi, move prefix_insts, move prefix_locs,
+                                cont_bb, base, len, ns, spec, alias_region, align, tag,
                             )
                             bi += 1
                             continue
@@ -1276,18 +1152,8 @@ pub fn lower_streams_module(mut m: Module) {
                             let tag = seq
                             seq += 1
                             lower_simd_count_u8(
-                                mut m.functions[fi],
-                                bi,
-                                move prefix_insts,
-                                move prefix_locs,
-                                cont_bb,
-                                elem.to_type(),
-                                base,
-                                len,
-                                needle,
-                                alias_region,
-                                align,
-                                tag,
+                                mut m.functions[fi], bi, move prefix_insts, move prefix_locs,
+                                cont_bb, elem.to_type(), base, len, needle, alias_region, align, tag,
                             )
                             bi += 1
                             continue
@@ -1425,7 +1291,7 @@ pub fn lower_streams_module(mut m: Module) {
                     })
                 }
                 .StreamFindAny { needles, .. } => {
-                    let any_eq = emit_scalar_eq_any(mut m.functions[fi], cur_bb, elem_val, needles.clone())
+                    let any_eq = emit_eq_any(mut m.functions[fi], cur_bb, elem_val, needles.clone(), .Bool)
                     m.functions[fi].set_term(cur_bb, .BrIf {
                         cond: any_eq,
                         then_target: BranchTarget { block: cont_bb, args: [idx_param] },

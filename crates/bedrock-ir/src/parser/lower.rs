@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Block, BlockId, BranchTarget, Callee, DataId, DebugVar, FuncId, Function, HalfConvertOp, Inst,
-    SoaId, SoaSchema, StreamElem, Term, Type, ValueId,
+    Block, BlockId, BranchTarget, Callee, DataId, DebugVar, FuncId, Function, Inst, SoaId,
+    SoaSchema, StreamElem, Term, Type, ValueId,
 };
 
 use super::lexer::{locate_symbol_in_line, suggest_closest, DISCARD_DST};
@@ -205,20 +205,7 @@ pub(super) fn lower_raw_func_recovering(
                        line: usize,
                        col: usize|
      -> Result<ValueId, ResolveErr> {
-        if let Some(&id) = vals.get(name) {
-            return Ok(id);
-        }
-        if poisoned.contains(name) {
-            return Err(ResolveErr::Poisoned);
-        }
-        let needle = format!("%{name}");
-        let (scol, slen) = locate_symbol_in_line(src_lines, line, col, &needle);
-        let mut err =
-            ParseError::new(line, scol, format!("undefined SSA value `%{name}`")).with_len(slen);
-        if let Some(sug) = suggest_closest(name, vals.keys().map(String::as_str)) {
-            err = err.with_hint(format!("did you mean `%{sug}`?"));
-        }
-        Err(ResolveErr::Err(err))
+        resolve_val_ref(vals, poisoned, src_lines, name, line, col)
     };
 
     let mut raw_slots: Vec<Option<RawBlock>> = raw.blocks.into_iter().map(Some).collect();
@@ -423,14 +410,9 @@ pub(super) fn lower_raw_func_recovering(
                     } => {
                         let val_id = resolve_val(&vals, &val, line, col)?;
                         let vty = func.value_type(val_id).unwrap();
-                        let out_ty = match (op, vty) {
-                            (HalfConvertOp::Bf16ToF32, Type::V16U8 | Type::V8U16) => Type::V8F32,
-                            (HalfConvertOp::Bf16ToF32, Type::V32U8) => Type::V16F32,
-                            (HalfConvertOp::F32ToBf16, Type::V8F32) => Type::V8U16,
-                            (HalfConvertOp::F32ToBf16, Type::V16F32) => Type::V32U8,
-                            (HalfConvertOp::F16ToF32 | HalfConvertOp::Bf16ToF32, _) => Type::F32,
-                            (HalfConvertOp::F32ToF16 | HalfConvertOp::F32ToBf16, _) => Type::U16,
-                        };
+                        let out_ty = op
+                            .result_type(vty)
+                            .unwrap_or_else(|| op.default_result_type());
                         let id = define_val(&mut func, &mut vals, dst, out_ty, line, col)?;
                         insts.push(Inst::HalfConvert {
                             dst: id,
@@ -1858,6 +1840,30 @@ fn define_val(
     Ok(id)
 }
 
+fn resolve_val_ref(
+    vals: &HashMap<String, ValueId>,
+    poisoned: &HashSet<String>,
+    src_lines: &[&str],
+    name: &str,
+    line: usize,
+    col: usize,
+) -> Result<ValueId, ResolveErr> {
+    if let Some(&id) = vals.get(name) {
+        return Ok(id);
+    }
+    if poisoned.contains(name) {
+        return Err(ResolveErr::Poisoned);
+    }
+    let needle = format!("%{name}");
+    let (scol, slen) = locate_symbol_in_line(src_lines, line, col, &needle);
+    let mut err =
+        ParseError::new(line, scol, format!("undefined SSA value `%{name}`")).with_len(slen);
+    if let Some(sug) = suggest_closest(name, vals.keys().map(String::as_str)) {
+        err = err.with_hint(format!("did you mean `%{sug}`?"));
+    }
+    Err(ResolveErr::Err(err))
+}
+
 fn lower_target(
     block_map: &HashMap<String, BlockId>,
     vals: &HashMap<String, ValueId>,
@@ -1875,19 +1881,9 @@ fn lower_target(
     })?;
     let mut args = Vec::with_capacity(t.args.len());
     for a in t.args {
-        if let Some(&id) = vals.get(&a) {
-            args.push(id);
-        } else if poisoned.contains(&a) {
-            return Err(ResolveErr::Poisoned);
-        } else {
-            let (scol, slen) = locate_symbol_in_line(src_lines, t.line, t.col, &format!("%{a}"));
-            let mut err =
-                ParseError::new(t.line, scol, format!("undefined SSA value `%{a}`")).with_len(slen);
-            if let Some(sug) = suggest_closest(&a, vals.keys().map(String::as_str)) {
-                err = err.with_hint(format!("did you mean `%{sug}`?"));
-            }
-            return Err(ResolveErr::Err(err));
-        }
+        args.push(resolve_val_ref(
+            vals, poisoned, src_lines, &a, t.line, t.col,
+        )?);
     }
     Ok(BranchTarget { block, args })
 }

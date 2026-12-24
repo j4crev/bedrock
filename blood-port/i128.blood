@@ -233,15 +233,8 @@ pub fn Int128.parse_unsigned(text: str) -> Int128 fails { std.Malformed, std.Ove
             pos += 1
             continue
         }
-        let d: u64 = if ch >= '0' && ch <= '9' {
-            (ch - '0').to_u64()
-        } else if ch >= 'a' && ch <= 'f' {
-            (ch - 'a').to_u64() + 10
-        } else if ch >= 'A' && ch <= 'F' {
-            (ch - 'A').to_u64() + 10
-        } else {
-            fail std.Malformed { at: pos }
-        }
+        if !is_hex(ch) { fail std.Malformed { at: pos } }
+        let d: u64 = hex_val(ch).to_u64()
         if d >= radix { fail std.Malformed { at: pos } }
         acc = u128_mul_add_checked(acc, radix, d)?
         saw_digit = true

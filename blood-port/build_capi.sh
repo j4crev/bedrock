@@ -63,24 +63,24 @@ echo "==> Verifying exported symbol tables (must match exact 12 bedrock.h symbol
 EXPECTED_SORTED="${TMP_DIR}/expected.txt"
 sort bedrock.syms > "$EXPECTED_SORTED"
 
-ACTUAL_STATIC="${TMP_DIR}/actual_static.txt"
-ACTUAL_SHARED="${TMP_DIR}/actual_shared.txt"
+verify_exported_syms() {
+    lib_path="$1"
+    is_shared="$2"
+    actual_file="$3"
+    if [ "$OS" = "Darwin" ]; then
+        nm -g --defined-only "$lib_path" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ { sub(/^_/, "", $3); print $3 }' | sort -u > "$actual_file"
+    elif [ "$is_shared" = "1" ]; then
+        nm -D --defined-only "$lib_path" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ && $3 !~ /^BEDROCK_/ { sub(/@@.*$/, "", $3); print $3 }' | sort -u > "$actual_file"
+    else
+        nm -g --defined-only "$lib_path" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ { print $3 }' | sort -u > "$actual_file"
+    fi
+    if ! diff -u "$EXPECTED_SORTED" "$actual_file"; then
+        echo "error: ${lib_path} exported symbols do not match bedrock.syms!" >&2
+        exit 1
+    fi
+}
 
-if [ "$OS" = "Darwin" ]; then
-    nm -g --defined-only "$REL_STATIC" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ { sub(/^_/, "", $3); print $3 }' | sort -u > "$ACTUAL_STATIC"
-    nm -g --defined-only "$REL_SHARED" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ { sub(/^_/, "", $3); print $3 }' | sort -u > "$ACTUAL_SHARED"
-else
-    nm -g --defined-only "$REL_STATIC" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ { print $3 }' | sort -u > "$ACTUAL_STATIC"
-    nm -D --defined-only "$REL_SHARED" | awk 'NF == 3 && $2 ~ /^[A-Z]$/ && $3 !~ /^BEDROCK_/ { sub(/@@.*$/, "", $3); print $3 }' | sort -u > "$ACTUAL_SHARED"
-fi
-
-if ! diff -u "$EXPECTED_SORTED" "$ACTUAL_STATIC"; then
-    echo "error: ${REL_STATIC} exported symbols do not match bedrock.syms!" >&2
-    exit 1
-fi
-if ! diff -u "$EXPECTED_SORTED" "$ACTUAL_SHARED"; then
-    echo "error: ${REL_SHARED} exported symbols do not match bedrock.syms!" >&2
-    exit 1
-fi
+verify_exported_syms "$REL_STATIC" 0 "${TMP_DIR}/actual_static.txt"
+verify_exported_syms "$REL_SHARED" 1 "${TMP_DIR}/actual_shared.txt"
 
 echo "ok: built and verified ${REL_STATIC} and ${REL_SHARED} (exactly 12 canonical bedrock_* symbols exported)"

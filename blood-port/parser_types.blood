@@ -218,36 +218,33 @@ pub fn Parser.expect_str(mut p: Parser) -> str fails { IrError } {
     }
 }
 
-pub fn Parser.expect_lparen(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .LParen { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `(`", span: .Some(p.peek_span()) } }
+pub fn Parser.expect_tok(mut p: Parser, want: TokKind, label: str) fails { IrError } {
+    if p.tokens[p.pos].kind == want {
+        p.pos += 1
+    } else {
+        fail IrError { code: "E_PARSE", message: "expected `$label`", span: .Some(p.peek_span()) }
+    }
 }
-pub fn Parser.expect_rparen(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .RParen { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `)`", span: .Some(p.peek_span()) } }
+
+pub fn Parser.eat_tok(mut p: Parser, want: TokKind) -> bool {
+    if p.tokens[p.pos].kind == want {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
 }
-pub fn Parser.expect_lbrace(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .LBrace { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `{`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_rbrace(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .RBrace { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `}`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_lbracket(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .LBracket { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `[`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_rbracket(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .RBracket { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `]`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_comma(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `,`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_colon(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .Colon { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `:`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_eq(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .Eq { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `=`", span: .Some(p.peek_span()) } }
-}
-pub fn Parser.expect_arrow(mut p: Parser) fails { IrError } {
-    if p.tokens[p.pos].kind is .Arrow { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `->`", span: .Some(p.peek_span()) } }
-}
+
+pub fn Parser.expect_lparen(mut p: Parser) fails { IrError } { p.expect_tok(.LParen, "(")? }
+pub fn Parser.expect_rparen(mut p: Parser) fails { IrError } { p.expect_tok(.RParen, ")")? }
+pub fn Parser.expect_lbrace(mut p: Parser) fails { IrError } { p.expect_tok(.LBrace, "{")? }
+pub fn Parser.expect_rbrace(mut p: Parser) fails { IrError } { p.expect_tok(.RBrace, "}")? }
+pub fn Parser.expect_lbracket(mut p: Parser) fails { IrError } { p.expect_tok(.LBracket, "[")? }
+pub fn Parser.expect_rbracket(mut p: Parser) fails { IrError } { p.expect_tok(.RBracket, "]")? }
+pub fn Parser.expect_comma(mut p: Parser) fails { IrError } { p.expect_tok(.Comma, ",")? }
+pub fn Parser.expect_colon(mut p: Parser) fails { IrError } { p.expect_tok(.Colon, ":")? }
+pub fn Parser.expect_eq(mut p: Parser) fails { IrError } { p.expect_tok(.Eq, "=")? }
+pub fn Parser.expect_arrow(mut p: Parser) fails { IrError } { p.expect_tok(.Arrow, "->")? }
 
 pub fn Parser.parse_u64_lit(mut p: Parser) -> u64 fails { IrError } {
     let sp = p.peek_span()
@@ -285,22 +282,18 @@ pub fn Parser.parse_type(mut p: Parser) -> IrType fails { IrError } {
     let sp = p.peek_span()
     let name = p.expect_ident("type name")?
     if name == "soa" {
-        if !(p.tokens[p.pos].kind is .LAngle) { fail IrError { code: "E_PARSE", message: "expected `<` after `soa`", span: .Some(p.peek_span()) } }
-        p.pos += 1
+        p.expect_tok(.LAngle, "<")?
         let sname = p.expect_global()?
-        if !(p.tokens[p.pos].kind is .RAngle) { fail IrError { code: "E_PARSE", message: "expected `>` after `soa<@...`", span: .Some(p.peek_span()) } }
-        p.pos += 1
+        p.expect_tok(.RAngle, ">")?
         let .Some(sid) = p.soa_map.get_cloned(sname) else {
             fail IrError { code: "E_PARSE", message: "unknown soa schema `@$sname`", span: .Some(sp) }
         }
         return .Soa { id: sid }
     }
     if name == "stream" {
-        if !(p.tokens[p.pos].kind is .LAngle) { fail IrError { code: "E_PARSE", message: "expected `<` after `stream`", span: .Some(p.peek_span()) } }
-        p.pos += 1
+        p.expect_tok(.LAngle, "<")?
         let et = p.parse_type()?
-        if !(p.tokens[p.pos].kind is .RAngle) { fail IrError { code: "E_PARSE", message: "expected `>` after `stream<...`", span: .Some(p.peek_span()) } }
-        p.pos += 1
+        p.expect_tok(.RAngle, ">")?
         let .Some(se) = StreamElem.from_type(et) else {
             fail IrError { code: "E_PARSE", message: "invalid stream element type `${et.name()}`", span: .Some(sp) }
         }
@@ -542,8 +535,7 @@ pub fn Parser.parse_mem_attrs(mut p: Parser) -> MemAttrs fails { IrError } {
         else if key == "range" {
             p.expect_eq()?
             let lo = p.parse_i128_lit()?
-            if !(p.tokens[p.pos].kind is .DotDot) { fail IrError { code: "E_PARSE", message: "expected `..` in range attribute", span: .Some(p.peek_span()) } }
-            p.pos += 1
+            p.expect_tok(.DotDot, "..")?
             let hi = p.parse_i128_lit()?
             attrs.range_lo = .Some(lo)
             attrs.range_hi = .Some(hi)

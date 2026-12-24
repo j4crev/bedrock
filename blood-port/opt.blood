@@ -1,5 +1,145 @@
 namespace bedrock
 
+priv fn block_inst_loc(b: Block, ii: u64) -> Option<SourceLoc> {
+    if ii < b.inst_locs.len() { b.inst_locs[ii].clone() } else { .None }
+}
+
+priv fn is_non_clonable_inst(inst: Inst) -> bool {
+    (inst is .StackAlloc) || (inst is .InlineAsm) || inst.is_high_ir()
+}
+
+priv fn fresh_block_name(mut existing: Set<str>, base: str) -> str {
+    if existing.insert(base.clone()) { return base.clone() }
+    let i = 1u64
+    loop {
+        let cand = "${base}_$i"
+        if existing.insert(cand.clone()) { return cand }
+        i += 1u64
+    }
+}
+
+priv struct SplitBlock {
+    prefix_insts: Vec<Inst>
+    prefix_locs: Vec<Option<SourceLoc>>
+    cont_bb: BlockId
+}
+
+/// Splits `f.blocks[bi]` at instruction index `idx` (dropping `idx` itself), moving the suffix
+/// instructions, locations, and terminator into a freshly allocated continuation block with
+/// `cont_params`.
+priv fn split_block_at(
+    mut f: Function,
+    bi: u64,
+    idx: u64,
+    cont_name: str,
+    cont_params: Vec<ValueId>,
+) -> SplitBlock {
+    let prefix_insts: Vec<Inst> = []
+    let prefix_locs: Vec<Option<SourceLoc>> = []
+    let suffix_insts: Vec<Inst> = []
+    let suffix_locs: Vec<Option<SourceLoc>> = []
+    let ninsts = f.blocks[bi].insts.len()
+    for ii in 0..ninsts {
+        let iloc = block_inst_loc(f.blocks[bi], ii)
+        if ii < idx {
+            prefix_insts.push(f.blocks[bi].insts[ii].clone())
+            prefix_locs.push(iloc)
+        } else if ii > idx {
+            suffix_insts.push(f.blocks[bi].insts[ii].clone())
+            suffix_locs.push(iloc)
+        }
+    }
+    let orig_term = f.blocks[bi].term.clone()
+    let orig_tloc = f.blocks[bi].term_loc.clone()
+    let cont_bb = f.add_block(cont_name)
+    let cbi = cont_bb.id.to_u64()
+    f.blocks[cbi].params = cont_params.clone()
+    f.blocks[cbi].insts = move suffix_insts
+    f.blocks[cbi].inst_locs = move suffix_locs
+    f.blocks[cbi].term = move orig_term
+    f.blocks[cbi].term_loc = move orig_tloc
+    SplitBlock { prefix_insts: move prefix_insts, prefix_locs: move prefix_locs, cont_bb }
+}
+
+priv enum TargetRewrite {
+    Identity
+    MapBlocks { bmap: Map<BlockId, BlockId> }
+    TceEntry { loop_bb: BlockId, loop_params: Vec<ValueId> }
+    Redirect { from_blk: BlockId, to_blk: BlockId }
+    AppendOn { exit_id: BlockId, extra: Vec<ValueId> }
+    FastLoop { bmap: Map<BlockId, BlockId>, exit_block: u64, live_outs: Vec<ValueId> }
+}
+
+priv fn rewrite_branch_target(rw: TargetRewrite, vmap: Map<ValueId, ValueId>, t: BranchTarget) -> BranchTarget {
+    match rw {
+        .Identity => BranchTarget { block: t.block, args: remap_vals(vmap, t.args) }
+        .MapBlocks { bmap } => BranchTarget { block: bmap.get_cloned(t.block) ?? t.block, args: remap_vals(vmap, t.args) }
+        .TceEntry { loop_bb, loop_params } => {
+            if t.block.id == 0u32 {
+                BranchTarget { block: loop_bb, args: loop_params.clone() }
+            } else {
+                BranchTarget { block: t.block, args: remap_vals(vmap, t.args) }
+            }
+        }
+        .Redirect { from_blk, to_blk } => {
+            let nb = if t.block == from_blk { to_blk } else { t.block }
+            BranchTarget { block: nb, args: t.args.clone() }
+        }
+        .AppendOn { exit_id, extra } => {
+            let args = t.args.clone()
+            if t.block == exit_id {
+                for v in extra { args.push(v) }
+            }
+            BranchTarget { block: t.block, args: move args }
+        }
+        .FastLoop { bmap, exit_block, live_outs } => {
+            let args = remap_vals(vmap, t.args)
+            if bmap.get_cloned(t.block) is .Some(mapped) {
+                BranchTarget { block: mapped, args: move args }
+            } else {
+                if exit_block != NO_BLOCK && t.block.id.to_u64() == exit_block {
+                    for lv in live_outs { args.push(remap_val(vmap, lv)) }
+                }
+                BranchTarget { block: t.block, args: move args }
+            }
+        }
+    }
+}
+
+priv fn rewrite_term(rw: TargetRewrite, vmap: Map<ValueId, ValueId>, term: Term) -> Term {
+    let remap_v = !(rw is .Redirect) && !(rw is .AppendOn)
+    match term {
+        .Ret { values } => .Ret { values: if remap_v { remap_vals(vmap, values) } else { values.clone() } }
+        .Br { target, loop_hint } => .Br { target: rewrite_branch_target(rw, vmap, target), loop_hint }
+        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+            cond: if remap_v { remap_val(vmap, cond) } else { cond },
+            then_target: rewrite_branch_target(rw, vmap, then_target),
+            else_target: rewrite_branch_target(rw, vmap, else_target),
+            loop_hint,
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                ncases.push(SwitchCase { value: c.value, target: rewrite_branch_target(rw, vmap, c.target) })
+            }
+            .Switch {
+                scrutinee: if remap_v { remap_val(vmap, scrutinee) } else { scrutinee },
+                default_target: rewrite_branch_target(rw, vmap, default_target),
+                cases: move ncases,
+            }
+        }
+        .TailCall { callee, args } => .TailCall { callee, args: if remap_v { remap_vals(vmap, args) } else { args.clone() } }
+        .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => .TailCallIndirect {
+            callee_ptr: if remap_v { remap_val(vmap, callee_ptr) } else { callee_ptr },
+            param_tys: param_tys.clone(),
+            ret_tys: ret_tys.clone(),
+            args: if remap_v { remap_vals(vmap, args) } else { args.clone() },
+        }
+        .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+        .Unreachable => .Unreachable
+    }
+}
+
 priv fn eval_int_bin(op: IntBinOp, ty: IrType, a: Int128, b: Int128) -> Option<Int128> {
     if !ty.is_int() && !(ty is .Bool) { return .None }
     let bits = ty.bit_width()

@@ -28,8 +28,8 @@ pub use parser::{
 pub use printer::format_module;
 pub use ssa::{SsaBuilder, SsaError, VarId};
 pub use verify::{
-    verify_module, verify_module_all, verify_modules_link, LocatedVerifyError, VerifyError,
-    VerifySite,
+    is_valid_c_ident, is_valid_ir_symbol, verify_module, verify_module_all, verify_modules_link,
+    LocatedVerifyError, VerifyError, VerifySite,
 };
 
 #[cfg(test)]

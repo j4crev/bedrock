@@ -73,22 +73,22 @@ pub struct DriverError {
     pub message: str
 }
 
-/// Discovers `clang` via `BEDROCK_CLANG` env var or `PATH`.
-pub fn find_clang() -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
-    if std.sys.Env.var("BEDROCK_CLANG") is .Some(p) {
+priv fn find_tool(env_var: str, bin_name: str, err: DriverError) -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
+    if std.sys.Env.var(env_var) is .Some(p) {
         if !p.is_empty() { return p }
     }
-    if std.sys.which("clang", .AllowScripts) is .Some(found) { return found }
-    fail DriverError { code: "E_NO_CLANG", message: "could not locate `clang` on PATH (or set BEDROCK_CLANG)" }
+    if std.sys.which(bin_name, .AllowScripts) is .Some(found) { return found }
+    fail err.clone()
+}
+
+/// Discovers `clang` via `BEDROCK_CLANG` env var or `PATH`.
+pub fn find_clang() -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
+    find_tool("BEDROCK_CLANG", "clang", DriverError { code: "E_NO_CLANG", message: "could not locate `clang` on PATH (or set BEDROCK_CLANG)" })?
 }
 
 /// Discovers `llvm-profdata` for PGO profile merging.
 pub fn find_llvm_profdata() -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
-    if std.sys.Env.var("BEDROCK_LLVM_PROFDATA") is .Some(p) {
-        if !p.is_empty() { return p }
-    }
-    if std.sys.which("llvm-profdata", .AllowScripts) is .Some(found) { return found }
-    fail DriverError { code: "E_NO_PROFDATA", message: "could not locate `llvm-profdata` on PATH" }
+    find_tool("BEDROCK_LLVM_PROFDATA", "llvm-profdata", DriverError { code: "E_NO_PROFDATA", message: "could not locate `llvm-profdata` on PATH" })?
 }
 
 priv fn safe_tool_path(p: str) -> str {
@@ -120,6 +120,60 @@ pub fn merge_pgo_profiles(inputs: Vec<str>, output_profdata: str) needs { std.sy
     run_tool(cmd, "llvm-profdata")?
 }
 
+priv struct CheckFailure {
+    file: str
+    errs: Vec<IrError>
+    is_parse: bool
+}
+
+/// Parses, verifies every module, and runs cross-module link verification.
+priv fn check_modules_sources(inputs: Vec<(str, str)>) -> Vec<Module> fails { CheckFailure } {
+    let mods: Vec<Module> = []
+    for pair in inputs {
+        let (name, src) = pair
+        let m = try { parse_module(src)? } catch {
+            IrError { code, message, span } => fail CheckFailure { file: name.clone(), errs: [IrError { code, message, span }], is_parse: true }
+        }
+        let verrs = verify_module_all(m)
+        if !verrs.is_empty() {
+            fail CheckFailure { file: name.clone(), errs: move verrs, is_parse: false }
+        }
+        mods.push(move m)
+    }
+    if mods.len() > 1 {
+        let lerrs = verify_modules_link(mods)
+        if !lerrs.is_empty() {
+            fail CheckFailure { file: "<link>", errs: move lerrs, is_parse: false }
+        }
+    }
+    mods
+}
+
+priv fn lower_and_emit_llvm_mod(
+    mut m: Module,
+    opts: BuildOptions,
+    mod_name: str,
+    x86_bf16_dot: bool,
+    x86_bf16_dot_vl: bool,
+    arm_bf16_dot: bool,
+) -> str fails { IrError } {
+    if opts.optimize {
+        optimize_module(mut m)
+    } else {
+        lower_high_ir_module(mut m)
+    }
+    verify_module(m)?
+    emit_llvm_ir_with_options(m, LlvmEmitOptions {
+        module_name: mod_name.clone(),
+        target_triple: opts.target_triple.clone(),
+        debug_info: opts.debug_info,
+        dso_local: opts.output_kind is .Executable,
+        x86_bf16_dot,
+        x86_bf16_dot_vl,
+        arm_bf16_dot,
+    })?
+}
+
 /// Parses, verifies, optionally optimizes, and returns canonical `.brir` text.
 pub fn pipeline_emit_ir(src: str, optimize: bool) -> str fails { IrError } {
     let m = parse_module(src)?
@@ -136,18 +190,9 @@ pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fail
     validate_build_options(opts)?
     let m = parse_module(src)?
     verify_module(m)?
-    if opts.optimize {
-        optimize_module(mut m)
-    } else {
-        lower_high_ir_module(mut m)
-    }
-    verify_module(m)?
-    emit_llvm_ir_with_options(m, LlvmEmitOptions {
-        module_name: opts.module_name.clone(),
-        target_triple: opts.target_triple.clone(),
-        debug_info: opts.debug_info,
-        dso_local: opts.output_kind is .Executable,
-    })?
+    let host_is_arm64 = std.os.target() is .MacOs
+    let (x86_bf16, x86_vl, arm_bf16) = resolve_bf16_dot_caps_pure(opts, host_is_arm64)
+    lower_and_emit_llvm_mod(mut m, opts, opts.module_name, x86_bf16, x86_vl, arm_bf16)?
 }
 
 pub fn pipeline_emit_llvm(src: str, module_name: str, optimize: bool) -> str fails { IrError } {
@@ -166,11 +211,7 @@ priv fn sha256_hex(data: [u8]) -> str {
     let digest = std.crypto.sha256(data)
     let out = std.bytes.Bytes.new()
     for i in 0..32u64 {
-        let b = digest[i]
-        let hi = (b >> 4u8) & 15u8
-        let lo = b & 15u8
-        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10u8) })
-        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10u8) })
+        push_hex_byte(mut out, digest[i])
     }
     out.to_str() ?? "0"
 }
@@ -195,7 +236,7 @@ priv fn pgo_tag(pgo: PgoMode) -> str {
     }
 }
 
-priv fn probe_clang_info(clang: str) -> (str, bool) needs { std.sys.Process } {
+priv fn probe_clang_version_line(clang: str) -> Option<(str, bool)> needs { std.sys.Process } {
     let cmd = std.sys.command(clang)
     cmd.args.push("--version")
     let out_opt: Option<str> = try {
@@ -208,10 +249,14 @@ priv fn probe_clang_info(clang: str) -> (str, bool) needs { std.sys.Process } {
     if out_opt is .Some(txt) {
         let is_arm64 = txt.contains("Target: aarch64") || txt.contains("Target: arm64")
         let first = txt.lines().get_cloned(0) ?? txt
-        (first, is_arm64)
+        .Some((first, is_arm64))
     } else {
-        ("unknown", std.os.target() is .MacOs)
+        .None
     }
+}
+
+priv fn probe_clang_info(clang: str) -> (str, bool) needs { std.sys.Process } {
+    probe_clang_version_line(clang) ?? ("unknown", std.os.target() is .MacOs)
 }
 
 priv fn find_archiver(lto: LtoMode) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -225,14 +270,30 @@ priv fn find_archiver(lto: LtoMode) -> str needs { std.sys.Env, std.sys.Fs } {
     "ar"
 }
 
-priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
-    let is_arm64 = if opts.target_triple is .Some(tr) {
+priv fn target_is_arm64(opts: BuildOptions, host_is_arm64: bool) -> bool {
+    if opts.target_triple is .Some(tr) {
         tr.contains("aarch64") || tr.contains("arm64")
     } else {
         host_is_arm64
     }
+}
+
+priv fn push_pgo_flags(mut args: Vec<str>, opts: BuildOptions) {
+    match opts.pgo_mode {
+        .Generate => {
+            if opts.pgo_path is .Some(p) { args.push("-fprofile-generate=$p") }
+            else { args.push("-fprofile-generate") }
+        }
+        .Use => {
+            if opts.pgo_path is .Some(p) { args.push("-fprofile-use=$p") }
+        }
+        .None => {}
+    }
+}
+
+priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
     if opts.cpu is .Some(cpu) {
-        if is_arm64 { args.push("-mcpu=$cpu") }
+        if target_is_arm64(opts, host_is_arm64) { args.push("-mcpu=$cpu") }
         else { args.push("-march=$cpu") }
     }
     for feat in opts.features {
@@ -280,33 +341,34 @@ priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64
         .Full => args.push("-flto=full")
         .None => {}
     }
-    match opts.pgo_mode {
-        .Generate => {
-            if opts.pgo_path is .Some(p) { args.push("-fprofile-generate=$p") }
-            else { args.push("-fprofile-generate") }
-        }
-        .Use => {
-            if opts.pgo_path is .Some(p) { args.push("-fprofile-use=$p") }
-        }
-        .None => {}
-    }
+    push_pgo_flags(mut args, opts)
 }
 
-/// Compiles one or more `(module_name, brir_source)` modules with cross-module verification,
-/// optional content-hashed incremental `.o` caching, LTO/PGO/linker flags, and parallel `clang`.
-priv fn resolve_bf16_dot_caps(opts: BuildOptions, host_is_arm64: bool) -> (bool, bool, bool) needs { std.sys.Fs } {
-    let is_arm64 = if opts.target_triple is .Some(tr) {
-        tr.contains("aarch64") || tr.contains("arm64")
-    } else {
-        host_is_arm64
-    }
-    if is_arm64 {
+priv fn resolve_bf16_dot_caps_pure(opts: BuildOptions, host_is_arm64: bool) -> (bool, bool, bool) {
+    if target_is_arm64(opts, host_is_arm64) {
         let arm_bf16 = false
         for feat in opts.features {
             if feat == "bf16" || feat == "+bf16" { arm_bf16 = true }
             else if feat == "-bf16" { arm_bf16 = false }
         }
         return (false, false, arm_bf16)
+    }
+    let exp_bf16 = false
+    let exp_vl = false
+    for feat in opts.features {
+        if feat == "avx512bf16" || feat == "+avx512bf16" { exp_bf16 = true }
+        else if feat == "-avx512bf16" { exp_bf16 = false }
+        else if feat == "avx512vl" || feat == "+avx512vl" { exp_vl = true }
+        else if feat == "-avx512vl" { exp_vl = false }
+    }
+    (exp_bf16, exp_vl, false)
+}
+
+/// Compiles one or more `(module_name, brir_source)` modules with cross-module verification,
+/// optional content-hashed incremental `.o` caching, LTO/PGO/linker flags, and parallel `clang`.
+priv fn resolve_bf16_dot_caps(opts: BuildOptions, host_is_arm64: bool) -> (bool, bool, bool) needs { std.sys.Fs } {
+    if target_is_arm64(opts, host_is_arm64) {
+        return resolve_bf16_dot_caps_pure(opts, host_is_arm64)
     }
     let exp_bf16: Option<bool> = .None
     let exp_vl: Option<bool> = .None
@@ -340,16 +402,8 @@ pub fn build_modules_native(
     validate_build_options(opts)?
 
     // 1. Parse and verify every module, then run cross-module link verification.
-    let parsed_mods: Vec<Module> = []
-    for pair in inputs {
-        let (_, src) = pair
-        let m = parse_module(src)?
-        verify_module(m)?
-        parsed_mods.push(move m)
-    }
-    if parsed_mods.len() > 1 {
-        let lerrs = verify_modules_link(parsed_mods)
-        if !lerrs.is_empty() { fail lerrs[0].clone() }
+    let parsed_mods = try { check_modules_sources(inputs)? } catch {
+        CheckFailure { errs, .. } => fail errs[0].clone()
     }
 
     let clang = find_clang()?
@@ -361,17 +415,7 @@ pub fn build_modules_native(
     for i in 0..parsed_mods.len() {
         let (mname, _) = inputs[i]
         let m = parsed_mods[i]
-        if opts.optimize { optimize_module(mut m) } else { lower_high_ir_module(mut m) }
-        verify_module(m)?
-        let ll = emit_llvm_ir_with_options(m, LlvmEmitOptions {
-            module_name: mname.clone(),
-            target_triple: opts.target_triple.clone(),
-            debug_info: opts.debug_info,
-            dso_local: opts.output_kind is .Executable,
-            x86_bf16_dot,
-            x86_bf16_dot_vl,
-            arm_bf16_dot,
-        })?
+        let ll = lower_and_emit_llvm_mod(mut m, opts, mname, x86_bf16_dot, x86_bf16_dot_vl, arm_bf16_dot)?
         ll_texts.push((mname.clone(), ll))
     }
 
@@ -567,16 +611,7 @@ pub fn build_modules_native(
                 }
                 .None => {}
             }
-            match opts.pgo_mode {
-                .Generate => {
-                    if opts.pgo_path is .Some(p) { ld.args.push("-fprofile-generate=$p") }
-                    else { ld.args.push("-fprofile-generate") }
-                }
-                .Use => {
-                    if opts.pgo_path is .Some(p) { ld.args.push("-fprofile-use=$p") }
-                }
-                .None => {}
-            }
+            push_pgo_flags(mut ld.args, opts)
             if (opts.output_kind is .Executable) && opts.optimize {
                 if target_is_macos(opts) {
                     ld.args.push("-Wl,-dead_strip")

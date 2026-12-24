@@ -106,18 +106,22 @@ priv fn Parser.parse_iconst_val(mut p: Parser, ty: IrType) -> Int128 fails { IrE
     }
 }
 
-priv fn Parser.parse_branch_target(mut p: Parser) -> RawBranchTarget fails { IrError } {
-    let sp = p.peek_span()
-    let label = p.expect_ident("block label")?
-    let args: Vec<str> = []
-    if p.tokens[p.pos].kind is .LParen {
-        p.pos += 1
+priv fn Parser.parse_opt_local_list(mut p: Parser) -> Vec<str> fails { IrError } {
+    let vals: Vec<str> = []
+    if p.eat_tok(.LParen) {
         while !(p.tokens[p.pos].kind is .RParen) {
-            args.push(p.expect_local()?)
-            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+            vals.push(p.expect_local()?)
+            if !p.eat_tok(.Comma) { break }
         }
         p.expect_rparen()?
     }
+    vals
+}
+
+priv fn Parser.parse_branch_target(mut p: Parser) -> RawBranchTarget fails { IrError } {
+    let sp = p.peek_span()
+    let label = p.expect_ident("block label")?
+    let args = p.parse_opt_local_list()?
     RawBranchTarget { label, args, span: sp }
 }
 
@@ -131,23 +135,43 @@ priv fn Parser.parse_call_args_with_attrs(mut p: Parser) -> (Vec<str>, Vec<Optio
         let a = p.parse_opt_param_attr()?
         if a is .Some(_) { any_attr = true }
         attrs.push(a)
-        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        if !p.eat_tok(.Comma) { break }
     }
     p.expect_rparen()?
     if !any_attr { (move args, []) } else { (move args, move attrs) }
 }
 
 priv fn Parser.parse_opt_env_args(mut p: Parser) -> Vec<str> fails { IrError } {
-    let env: Vec<str> = []
-    if p.tokens[p.pos].kind is .LParen {
-        p.pos += 1
-        while !(p.tokens[p.pos].kind is .RParen) {
-            env.push(p.expect_local()?)
-            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
-        }
-        p.expect_rparen()?
+    p.parse_opt_local_list()?
+}
+
+priv fn Parser.parse_call_inst(mut p: Parser, move dsts: Vec<Option<str>>, sp: Span) -> RawInst fails { IrError } {
+    let callee = p.expect_global()?
+    let (args, arg_attrs) = p.parse_call_args_with_attrs()?
+    .Call { dsts: move dsts, callee, args: move args, arg_attrs: move arg_attrs, span: sp }
+}
+
+priv fn Parser.parse_call_indirect_inst(mut p: Parser, move dsts: Vec<Option<str>>, sp: Span) -> RawInst fails { IrError } {
+    let fp = p.expect_local()?
+    let (args, _) = p.parse_call_args_with_attrs()?
+    p.expect_colon()?
+    let (ptys, pattrs, rtys) = p.parse_sig_params_and_rets()?
+    .CallIndirect { dsts: move dsts, callee_ptr: fp, param_tys: move ptys, param_attrs: move pattrs, ret_tys: move rtys, args: move args, span: sp }
+}
+
+priv fn Parser.parse_asm_inst(mut p: Parser, move dsts: Vec<Option<str>>, sp: Span) -> RawInst fails { IrError } {
+    let se = false; let al = false; let intel = false
+    loop {
+        if p.eat_ident("sideeffect") { se = true; continue }
+        if p.eat_ident("alignstack") { al = true; continue }
+        if p.eat_ident("inteldialect") { intel = true; continue }
+        break
     }
-    env
+    let tpl = p.expect_str()?; p.expect_comma()?
+    let cons = p.expect_str()?
+    let (args, _) = p.parse_call_args_with_attrs()?
+    let rtys: Vec<IrType> = if p.eat_tok(.Arrow) { p.parse_ret_types()? } else { [] }
+    .InlineAsm { dsts: move dsts, template: tpl, constraints: cons, args: move args, ret_tys: move rtys, side_effects: se, align_stack: al, intel_dialect: intel, span: sp }
 }
 
 priv fn Parser.parse_sig_params_and_rets(mut p: Parser) -> (Vec<IrType>, Vec<Option<ParamAttr>>, Vec<IrType>) fails { IrError } {
@@ -248,8 +272,7 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
             let cases: Vec<RawSwitchCase> = []
             while !(p.tokens[p.pos].kind is .RBracket) {
                 let cv = p.parse_i128_lit()?
-                if !(p.tokens[p.pos].kind is .FatArrow) { fail IrError { code: "E_PARSE", message: "expected `=>` in switch case", span: .Some(p.peek_span()) } }
-                p.pos += 1
+                p.expect_tok(.FatArrow, "=>")?
                 let ct = p.parse_branch_target()?
                 cases.push(RawSwitchCase { value: cv, target: ct })
                 if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
@@ -350,36 +373,13 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
             insts.push(.RegionExit { reg: r, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
         }
         if p.eat_ident("call") {
-            let callee = p.expect_global()?
-            let (args, arg_attrs) = p.parse_call_args_with_attrs()?
-            insts.push(.Call { dsts: [], callee, args: move args, arg_attrs: move arg_attrs, span: isp })
-            inst_locs.push(p.parse_opt_loc()?)
-            continue
+            insts.push(p.parse_call_inst([], isp)?); inst_locs.push(p.parse_opt_loc()?); continue
         }
         if p.eat_ident("call_indirect") {
-            let fp = p.expect_local()?
-            let (args, _) = p.parse_call_args_with_attrs()?
-            p.expect_colon()?
-            let (ptys, pattrs, rtys) = p.parse_sig_params_and_rets()?
-            insts.push(.CallIndirect { dsts: [], callee_ptr: fp, param_tys: move ptys, param_attrs: move pattrs, ret_tys: move rtys, args: move args, span: isp })
-            inst_locs.push(p.parse_opt_loc()?)
-            continue
+            insts.push(p.parse_call_indirect_inst([], isp)?); inst_locs.push(p.parse_opt_loc()?); continue
         }
         if p.eat_ident("asm") {
-            let se = false; let al = false; let intel = false
-            loop {
-                if p.eat_ident("sideeffect") { se = true; continue }
-                if p.eat_ident("alignstack") { al = true; continue }
-                if p.eat_ident("inteldialect") { intel = true; continue }
-                break
-            }
-            let tpl = p.expect_str()?; p.expect_comma()?
-            let cons = p.expect_str()?
-            let (args, _) = p.parse_call_args_with_attrs()?
-            let rtys: Vec<IrType> = if p.tokens[p.pos].kind is .Arrow { p.pos += 1; p.parse_ret_types()? } else { [] }
-            insts.push(.InlineAsm { dsts: [], template: tpl, constraints: cons, args: move args, ret_tys: move rtys, side_effects: se, align_stack: al, intel_dialect: intel, span: isp })
-            inst_locs.push(p.parse_opt_loc()?)
-            continue
+            insts.push(p.parse_asm_inst([], isp)?); inst_locs.push(p.parse_opt_loc()?); continue
         }
 
         // Value-producing instruction(s): `%d0[, %d1...] = op ...` or `_, %ok = ...`
@@ -389,36 +389,13 @@ priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
             let op = p.expect_ident("instruction opcode")?
 
             if op == "call" {
-                let callee = p.expect_global()?
-                let (args, arg_attrs) = p.parse_call_args_with_attrs()?
-                insts.push(.Call { dsts: move dsts, callee, args: move args, arg_attrs: move arg_attrs, span: isp })
-                inst_locs.push(p.parse_opt_loc()?)
-                continue
+                insts.push(p.parse_call_inst(move dsts, isp)?); inst_locs.push(p.parse_opt_loc()?); continue
             }
             if op == "call_indirect" {
-                let fp = p.expect_local()?
-                let (args, _) = p.parse_call_args_with_attrs()?
-                p.expect_colon()?
-                let (ptys, pattrs, rtys) = p.parse_sig_params_and_rets()?
-                insts.push(.CallIndirect { dsts: move dsts, callee_ptr: fp, param_tys: move ptys, param_attrs: move pattrs, ret_tys: move rtys, args: move args, span: isp })
-                inst_locs.push(p.parse_opt_loc()?)
-                continue
+                insts.push(p.parse_call_indirect_inst(move dsts, isp)?); inst_locs.push(p.parse_opt_loc()?); continue
             }
             if op == "asm" {
-                let se = false; let al = false; let intel = false
-                loop {
-                    if p.eat_ident("sideeffect") { se = true; continue }
-                    if p.eat_ident("alignstack") { al = true; continue }
-                    if p.eat_ident("inteldialect") { intel = true; continue }
-                    break
-                }
-                let tpl = p.expect_str()?; p.expect_comma()?
-                let cons = p.expect_str()?
-                let (args, _) = p.parse_call_args_with_attrs()?
-                let rtys: Vec<IrType> = if p.tokens[p.pos].kind is .Arrow { p.pos += 1; p.parse_ret_types()? } else { [] }
-                insts.push(.InlineAsm { dsts: move dsts, template: tpl, constraints: cons, args: move args, ret_tys: move rtys, side_effects: se, align_stack: al, intel_dialect: intel, span: isp })
-                inst_locs.push(p.parse_opt_loc()?)
-                continue
+                insts.push(p.parse_asm_inst(move dsts, isp)?); inst_locs.push(p.parse_opt_loc()?); continue
             }
             if parse_overflow_op(op) is .Some(ovf_op) {
                 if dsts.len() != 2 { fail IrError { code: "E_PARSE", message: "`$op` requires 2 destination bindings", span: .Some(isp) } }
@@ -885,12 +862,21 @@ priv fn resolve_val(vals: Map<str, ValueId>, name: str, sp: Span) -> ValueId fai
     else { fail IrError { code: "E_PARSE", message: "undefined SSA value `%$name`", span: .Some(sp) } }
 }
 
+priv fn resolve_vals(vals: Map<str, ValueId>, names: Vec<str>, sp: Span) -> Vec<ValueId> fails { IrError } {
+    let out: Vec<ValueId> = []
+    for n in names { out.push(resolve_val(vals, n, sp)?) }
+    out
+}
+
+priv fn resolve_opt_val(vals: Map<str, ValueId>, name: Option<str>, sp: Span) -> Option<ValueId> fails { IrError } {
+    if name is .Some(n) { .Some(resolve_val(vals, n, sp)?) } else { .None }
+}
+
 priv fn resolve_branch(raw: RawBranchTarget, block_map: Map<str, BlockId>, val_map: Map<str, ValueId>) -> BranchTarget fails { IrError } {
     let .Some(bid) = block_map.get_cloned(raw.label) else {
         fail IrError { code: "E_PARSE", message: "undefined block label `${raw.label}`", span: .Some(raw.span) }
     }
-    let args: Vec<ValueId> = []
-    for a in raw.args { args.push(resolve_val(val_map, a, raw.span)?) }
+    let args = resolve_vals(val_map, raw.args, raw.span)?
     BranchTarget { block: bid, args: move args }
 }
 
@@ -1024,19 +1010,15 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
             if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.Extern)?) }
             else if p.eat_ident("fn") { externs.push(p.parse_extern_fn()?) }
             else { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `extern`", span: .Some(p.peek_span()) } }
-        } else if p.eat_ident("export") {
-            if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.Export)?) }
-            else {
+        } else if p.is_ident("export") || p.is_ident("linkonce") {
+            let kw = p.expect_ident("linkage")?
+            let is_export = kw == "export"
+            if p.eat_ident("data") {
+                raw_data.push(p.parse_data_decl(if is_export { .Export } else { .LinkOnce })?)
+            } else {
                 let is_tail = p.eat_ident("tail")
-                if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `export`", span: .Some(p.peek_span()) } }
-                raw_funcs.push(p.parse_function(.Export, is_tail)?)
-            }
-        } else if p.eat_ident("linkonce") {
-            if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.LinkOnce)?) }
-            else {
-                let is_tail = p.eat_ident("tail")
-                if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `linkonce`", span: .Some(p.peek_span()) } }
-                raw_funcs.push(p.parse_function(.LinkOnce, is_tail)?)
+                if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `$kw`", span: .Some(p.peek_span()) } }
+                raw_funcs.push(p.parse_function(if is_export { .Export } else { .LinkOnce }, is_tail)?)
             }
         } else if p.eat_ident("tail") {
             if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` after `tail`", span: .Some(p.peek_span()) } }
@@ -1208,13 +1190,7 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     }
                     .HalfConvert { dst, op, val, span } => {
                         let vv = resolve_val(val_map, val, span)?
-                        let sty = value_types[vv.id.to_u64()]
-                        let dty: IrType = match op {
-                            .F16ToF32 => .F32
-                            .F32ToF16 => .U16
-                            .Bf16ToF32 => if sty is .V16U8 || sty is .V8U16 { .V8F32 } else if sty is .V32U8 { .V16F32 } else { .F32 }
-                            .F32ToBf16 => if sty is .V8F32 { .V8U16 } else if sty is .V16F32 { .V32U8 } else { .U16 }
-                        }
+                        let dty = op.result_type(value_types[vv.id.to_u64()])
                         let d = define_val(mut val_map, mut value_types, dst, dty, span)?
                         insts.push(.HalfConvert { dst: d, op, val: vv })
                     }
@@ -1412,15 +1388,13 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     .Call { dsts, callee, args, arg_attrs, span } => {
                         let .Some(cal) = callee_map.get_cloned(callee) else { fail IrError { code: "E_PARSE", message: "undefined callee `@$callee`", span: .Some(span) } }
                         let rtys = callee_rets.get_cloned(callee) ?? []
-                        let rargs: Vec<ValueId> = []
-                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rargs = resolve_vals(val_map, args, span)?
                         let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, rtys, span)?
                         insts.push(.Call { dsts: move rdsts, callee: cal, args: move rargs, arg_attrs: arg_attrs.clone() })
                     }
                     .CallIndirect { dsts, callee_ptr, param_tys, param_attrs, ret_tys, args, span } => {
                         let fp = resolve_val(val_map, callee_ptr, span)?
-                        let rargs: Vec<ValueId> = []
-                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rargs = resolve_vals(val_map, args, span)?
                         let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, ret_tys, span)?
                         insts.push(.CallIndirect { dsts: move rdsts, callee_ptr: fp, param_tys: param_tys.clone(), param_attrs: param_attrs.clone(), ret_tys: ret_tys.clone(), args: move rargs })
                     }
@@ -1429,21 +1403,20 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     }
                     .Assume { cond, span } => insts.push(.Assume { cond: resolve_val(val_map, cond, span)? })
                     .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect, span } => {
-                        let rargs: Vec<ValueId> = []
-                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rargs = resolve_vals(val_map, args, span)?
                         let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, ret_tys, span)?
                         insts.push(.InlineAsm { dsts: move rdsts, template: template.clone(), constraints: constraints.clone(), args: move rargs, ret_tys: ret_tys.clone(), side_effects, align_stack, intel_dialect })
                     }
                     .SoaAlloc { dst, schema, count, allocator, span } => {
                         let .Some(sid) = p.soa_map.get_cloned(schema) else { fail IrError { code: "E_PARSE", message: "unknown soa `@$schema`", span: .Some(span) } }
                         let cv = resolve_val(val_map, count, span)?
-                        let al: Option<ValueId> = if allocator is .Some(a) { .Some(resolve_val(val_map, a, span)?) } else { .None }
+                        let al = resolve_opt_val(val_map, allocator, span)?
                         let d = define_val(mut val_map, mut value_types, dst, .Soa { id: sid }, span)?
                         insts.push(.SoaAlloc { dst: d, schema: sid, count: cv, allocator: al })
                     }
                     .SoaFree { table, deallocator, span } => {
                         let tv = resolve_val(val_map, table, span)?
-                        let dl: Option<ValueId> = if deallocator is .Some(d) { .Some(resolve_val(val_map, d, span)?) } else { .None }
+                        let dl = resolve_opt_val(val_map, deallocator, span)?
                         insts.push(.SoaFree { table: tv, deallocator: dl })
                     }
                     .SoaLoad { dst, schema_field, table, index, span } => {
@@ -1476,8 +1449,7 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     .StreamMap { dst, stream, func, env, span } => {
                         let .Some(fid) = func_map.get_cloned(func) else { fail IrError { code: "E_PARSE", message: "undefined stream_map fn `@$func`", span: .Some(span) } }
                         let sv = resolve_val(val_map, stream, span)?
-                        let renv: Vec<ValueId> = []
-                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let renv = resolve_vals(val_map, env, span)?
                         let out_ty: IrType = if !raw_funcs[fid.id.to_u64()].rets.is_empty() { raw_funcs[fid.id.to_u64()].rets[0] } else { .Void }
                         let elem = StreamElem.from_type(out_ty) ?? .U64
                         let d = define_val(mut val_map, mut value_types, dst, .Stream { elem }, span)?
@@ -1486,16 +1458,14 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     .StreamFilter { dst, stream, pred, env, span } => {
                         let .Some(fid) = func_map.get_cloned(pred) else { fail IrError { code: "E_PARSE", message: "undefined stream_filter fn `@$pred`", span: .Some(span) } }
                         let sv = resolve_val(val_map, stream, span)?
-                        let renv: Vec<ValueId> = []
-                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let renv = resolve_vals(val_map, env, span)?
                         let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
                         insts.push(.StreamFilter { dst: d, stream: sv, pred: fid, env: move renv })
                     }
                     .StreamReduce { dst, stream, init, func, env, span } => {
                         let .Some(fid) = func_map.get_cloned(func) else { fail IrError { code: "E_PARSE", message: "undefined stream_reduce fn `@$func`", span: .Some(span) } }
                         let sv = resolve_val(val_map, stream, span)?; let iv = resolve_val(val_map, init, span)?
-                        let renv: Vec<ValueId> = []
-                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let renv = resolve_vals(val_map, env, span)?
                         let d = define_val(mut val_map, mut value_types, dst, value_types[iv.id.to_u64()], span)?
                         insts.push(.StreamReduce { dst: d, stream: sv, init: iv, func: fid, env: move renv })
                     }
@@ -1511,14 +1481,13 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                     }
                     .StreamFindAny { dst, stream, needles, span } => {
                         let sv = resolve_val(val_map, stream, span)?
-                        let nvs: Vec<ValueId> = []
-                        for n in needles { nvs.push(resolve_val(val_map, n, span)?) }
+                        let nvs = resolve_vals(val_map, needles, span)?
                         let d = define_val(mut val_map, mut value_types, dst, .U64, span)?
                         insts.push(.StreamFindAny { dst: d, stream: sv, needles: move nvs })
                     }
                     .RegionEnter { dst, allocator, deallocator, span } => {
-                        let al: Option<ValueId> = if allocator is .Some(a) { .Some(resolve_val(val_map, a, span)?) } else { .None }
-                        let dl: Option<ValueId> = if deallocator is .Some(d) { .Some(resolve_val(val_map, d, span)?) } else { .None }
+                        let al = resolve_opt_val(val_map, allocator, span)?
+                        let dl = resolve_opt_val(val_map, deallocator, span)?
                         let d = define_val(mut val_map, mut value_types, dst, .Region, span)?
                         insts.push(.RegionEnter { dst: d, allocator: al, deallocator: dl })
                     }
@@ -1534,11 +1503,7 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
             }
 
             let term: Term = match rb.term {
-                .Ret { values, span } => {
-                    let rvals: Vec<ValueId> = []
-                    for vn in values { rvals.push(resolve_val(val_map, vn, span)?) }
-                    .Ret { values: move rvals }
-                }
+                .Ret { values, span } => .Ret { values: resolve_vals(val_map, values, span)? }
                 .Br { target, loop_hint } => .Br { target: resolve_branch(target, block_map, val_map)?, loop_hint }
                 .BrIf { cond, then_target, else_target, loop_hint, span } => {
                     .BrIf {
@@ -1559,15 +1524,11 @@ pub fn parse_module(src: str) -> Module fails { IrError } {
                 }
                 .TailCall { callee, args, span } => {
                     let .Some(cal) = callee_map.get_cloned(callee) else { fail IrError { code: "E_PARSE", message: "undefined tail_call `@$callee`", span: .Some(span) } }
-                    let rargs: Vec<ValueId> = []
-                    for a in args { rargs.push(resolve_val(val_map, a, span)?) }
-                    .TailCall { callee: cal, args: move rargs }
+                    .TailCall { callee: cal, args: resolve_vals(val_map, args, span)? }
                 }
                 .TailCallIndirect { callee_ptr, param_tys, ret_tys, args, span } => {
                     let fp = resolve_val(val_map, callee_ptr, span)?
-                    let rargs: Vec<ValueId> = []
-                    for a in args { rargs.push(resolve_val(val_map, a, span)?) }
-                    .TailCallIndirect { callee_ptr: fp, param_tys: param_tys.clone(), ret_tys: ret_tys.clone(), args: move rargs }
+                    .TailCallIndirect { callee_ptr: fp, param_tys: param_tys.clone(), ret_tys: ret_tys.clone(), args: resolve_vals(val_map, args, span)? }
                 }
                 .Trap { msg, loc, .. } => .Trap { msg: msg.clone(), loc: loc.clone() }
                 .Unreachable { .. } => .Unreachable

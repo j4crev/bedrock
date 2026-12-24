@@ -5,11 +5,166 @@ pub mod pipeline;
 pub mod region;
 pub mod soa;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bedrock_ir::{
-    format_module, verify_module, Callee, FuncId, Function, Inst, IntBinOp, Module, Type, ValueId,
+    format_module, verify_module, Block, BlockId, Callee, FuncId, Function, Inst, IntBinOp,
+    IntFlags, Module, SourceLoc, Term, Type, ValueId,
 };
+
+/// Generates a unique block name not present in `used`, inserting and returning it.
+pub(crate) fn fresh_block_name(used: &mut HashSet<String>, base: impl Into<String>) -> String {
+    let base = base.into();
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let cand = format!("{base}_{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Pushes a basic block where every instruction and the terminator share `loc`.
+pub(crate) fn push_block_with_loc(
+    func: &mut Function,
+    name: String,
+    params: Vec<ValueId>,
+    insts: Vec<Inst>,
+    term: Term,
+    loc: Option<SourceLoc>,
+) -> BlockId {
+    let id = BlockId(func.blocks.len() as u32);
+    let mut blk = Block::with_parts(name, params, Vec::new(), term);
+    let locs = vec![loc.clone(); insts.len()];
+    blk.set_insts_with_locs(insts, locs);
+    blk.term_loc = loc;
+    func.blocks.push(blk);
+    id
+}
+
+/// Rewrites every SSA operand use in `block` (all instructions + terminator).
+pub(crate) fn remap_block_uses(block: &mut Block, mut f: impl FnMut(ValueId) -> ValueId) {
+    for inst in &mut block.insts {
+        inst.visit_uses_mut(|v| *v = f(*v));
+    }
+    block.term.visit_uses_mut(|v| *v = f(*v));
+}
+
+/// Rewrites every SSA operand use in `func` (all blocks + `debug_vars`).
+pub(crate) fn remap_func_uses(func: &mut Function, mut f: impl FnMut(ValueId) -> ValueId) {
+    for block in &mut func.blocks {
+        remap_block_uses(block, &mut f);
+    }
+    for dv in &mut func.debug_vars {
+        dv.value = f(dv.value);
+    }
+}
+
+/// Emits `base + index * elem_bytes` (`ptr_add inbounds`), reusing `stride_const` if provided.
+pub(crate) fn emit_elem_addr(
+    func: &mut Function,
+    base: ValueId,
+    index: ValueId,
+    elem_bytes: i64,
+    stride_const: Option<ValueId>,
+    out: &mut Vec<Inst>,
+) -> ValueId {
+    let byte_off = if elem_bytes == 1 {
+        index
+    } else {
+        let stride = match stride_const {
+            Some(s) => s,
+            None => {
+                let s = func.alloc_value(Type::U64, None);
+                out.push(Inst::IConst {
+                    dst: s,
+                    ty: Type::U64,
+                    value: elem_bytes as i128,
+                });
+                s
+            }
+        };
+        let prod = func.alloc_value(Type::U64, None);
+        out.push(Inst::IntBin {
+            dst: prod,
+            op: IntBinOp::Mul,
+            lhs: index,
+            rhs: stride,
+            flags: IntFlags::NUW,
+        });
+        prod
+    };
+    let addr = func.alloc_value(Type::Ptr, None);
+    out.push(Inst::PtrAdd {
+        dst: addr,
+        base,
+        offset: byte_off,
+        inbounds: true,
+    });
+    addr
+}
+
+/// Static classification of an optional custom allocator/deallocator function-pointer hook.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HookKind {
+    /// Statically absent (`None`) or constant null pointer -> call libc directly.
+    Libc,
+    /// Statically non-null `func_addr` -> call indirectly with no null check.
+    Direct(ValueId),
+    /// Dynamic function pointer -> runtime null check falling back to libc.
+    Dynamic(ValueId),
+}
+
+/// Per-function facts for classifying custom allocator/deallocator hooks (`soa`, `region`).
+pub(crate) struct HookInfo {
+    func_addr_vals: HashSet<ValueId>,
+    null_ptr_vals: HashSet<ValueId>,
+}
+
+impl HookInfo {
+    pub(crate) fn scan_func(func: &Function) -> Self {
+        let mut func_addr_vals = HashSet::new();
+        let mut null_ptr_vals = HashSet::new();
+        for b in &func.blocks {
+            for inst in &b.insts {
+                match inst {
+                    Inst::FuncAddr { dst, .. } => {
+                        func_addr_vals.insert(*dst);
+                    }
+                    Inst::IConst {
+                        dst,
+                        ty: Type::Ptr,
+                        value: 0,
+                    } => {
+                        null_ptr_vals.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            func_addr_vals,
+            null_ptr_vals,
+        }
+    }
+
+    pub(crate) fn classify(&self, hook: Option<ValueId>) -> HookKind {
+        match hook {
+            None => HookKind::Libc,
+            Some(v) if self.null_ptr_vals.contains(&v) => HookKind::Libc,
+            Some(v) if self.func_addr_vals.contains(&v) => HookKind::Direct(v),
+            Some(v) => HookKind::Dynamic(v),
+        }
+    }
+
+    pub(crate) fn needs_libc(&self, hook: Option<ValueId>) -> bool {
+        !matches!(self.classify(hook), HookKind::Direct(_))
+    }
+}
 
 /// Resolved libc (or user-overridden) helper target for lowering passes (`soa`, `region`),
 /// avoiding `DuplicateLinkerSymbol` collisions when user IR already declares the same C symbol
@@ -218,46 +373,59 @@ fn check_pass_invariant(module: &Module, pass: &str, enabled: bool) {
     }
 }
 
-/// Runs the optimization and High-IR → Low-IR lowering pipeline over a verified `Module`.
-pub fn optimize_module(module: &mut Module, cfg: &OptConfig) {
+fn run_pipeline(module: &mut Module, cfg: &OptConfig, mut trace: Option<&mut Vec<PassSnapshot>>) {
+    let mut run_pass = |enabled: bool, name: &'static str, f: fn(&mut Module)| {
+        if enabled {
+            f(module);
+            check_pass_invariant(module, name, cfg.verify_each_pass);
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PassSnapshot {
+                    pass: name,
+                    ir: format_module(module),
+                });
+            }
+        }
+    };
+
     // Lower SoA first so `stream_soa` columns become contiguous `stream_slice`s and
     // automatically inherit pipeline fusion + widened auto-SIMD fast paths.
-    if cfg.lower_soa {
-        soa::lower_soa_module(module);
-        check_pass_invariant(module, "soa_lowering", cfg.verify_each_pass);
-    }
-    if cfg.lower_pipelines {
-        pipeline::lower_pipelines_module(module);
-        check_pass_invariant(module, "pipeline_fusion", cfg.verify_each_pass);
-    }
-    if cfg.lower_regions {
-        region::lower_regions_module(module);
-        check_pass_invariant(module, "region_lowering", cfg.verify_each_pass);
-    }
-    if cfg.inline {
-        inline::inline_small_functions(module);
-        check_pass_invariant(module, "inline_and_tce", cfg.verify_each_pass);
-    }
-    if cfg.const_fold {
-        for func in &mut module.functions {
+    run_pass(cfg.lower_soa, "soa_lowering", soa::lower_soa_module);
+    run_pass(
+        cfg.lower_pipelines,
+        "pipeline_fusion",
+        pipeline::lower_pipelines_module,
+    );
+    run_pass(
+        cfg.lower_regions,
+        "region_lowering",
+        region::lower_regions_module,
+    );
+    run_pass(cfg.inline, "inline_and_tce", inline::inline_small_functions);
+    run_pass(cfg.const_fold, "const_fold", |m| {
+        for func in &mut m.functions {
             const_fold_func(func);
         }
-        check_pass_invariant(module, "const_fold", cfg.verify_each_pass);
-    }
-    if cfg.elim_bounds_checks {
-        bounds::eliminate_bounds_checks_module(module);
-        check_pass_invariant(module, "bounds_check_elim", cfg.verify_each_pass);
-    }
-    if cfg.const_fold {
-        div_opt::strength_reduce_div_module(module);
-        check_pass_invariant(module, "div_strength_reduce", cfg.verify_each_pass);
-    }
-    if cfg.dce {
-        for func in &mut module.functions {
+    });
+    run_pass(
+        cfg.elim_bounds_checks,
+        "bounds_check_elim",
+        bounds::eliminate_bounds_checks_module,
+    );
+    run_pass(
+        cfg.const_fold,
+        "div_strength_reduce",
+        div_opt::strength_reduce_div_module,
+    );
+    run_pass(cfg.dce, "dce", |m| {
+        for func in &mut m.functions {
             dce_func(func);
         }
-        check_pass_invariant(module, "dce", cfg.verify_each_pass);
-    }
+    });
+}
+
+/// Runs the optimization and High-IR → Low-IR lowering pipeline over a verified `Module`.
+pub fn optimize_module(module: &mut Module, cfg: &OptConfig) {
+    run_pipeline(module, cfg, None);
 }
 
 /// Runs the optimization pipeline while capturing canonical `.brir` snapshots after each pass.
@@ -267,111 +435,8 @@ pub fn optimize_module_with_trace(module: &mut Module, cfg: &OptConfig) -> Vec<P
         pass: "input",
         ir: format_module(module),
     }];
-    if cfg.lower_soa {
-        soa::lower_soa_module(module);
-        check_pass_invariant(module, "soa_lowering", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "soa_lowering",
-            ir: format_module(module),
-        });
-    }
-    if cfg.lower_pipelines {
-        pipeline::lower_pipelines_module(module);
-        check_pass_invariant(module, "pipeline_fusion", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "pipeline_fusion",
-            ir: format_module(module),
-        });
-    }
-    if cfg.lower_regions {
-        region::lower_regions_module(module);
-        check_pass_invariant(module, "region_lowering", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "region_lowering",
-            ir: format_module(module),
-        });
-    }
-    if cfg.inline {
-        inline::inline_small_functions(module);
-        check_pass_invariant(module, "inline_and_tce", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "inline_and_tce",
-            ir: format_module(module),
-        });
-    }
-    if cfg.const_fold {
-        for func in &mut module.functions {
-            const_fold_func(func);
-        }
-        check_pass_invariant(module, "const_fold", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "const_fold",
-            ir: format_module(module),
-        });
-    }
-    if cfg.elim_bounds_checks {
-        bounds::eliminate_bounds_checks_module(module);
-        check_pass_invariant(module, "bounds_check_elim", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "bounds_check_elim",
-            ir: format_module(module),
-        });
-    }
-    if cfg.const_fold {
-        div_opt::strength_reduce_div_module(module);
-        check_pass_invariant(module, "div_strength_reduce", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "div_strength_reduce",
-            ir: format_module(module),
-        });
-    }
-    if cfg.dce {
-        for func in &mut module.functions {
-            dce_func(func);
-        }
-        check_pass_invariant(module, "dce", cfg.verify_each_pass);
-        trace.push(PassSnapshot {
-            pass: "dce",
-            ir: format_module(module),
-        });
-    }
+    run_pipeline(module, cfg, Some(&mut trace));
     trace
-}
-
-fn compute_rpo(func: &Function) -> Vec<usize> {
-    let n = func.blocks.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut visited = vec![false; n];
-    let mut postorder = Vec::with_capacity(n);
-    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
-    let mut succs: Vec<usize> = Vec::with_capacity(4);
-
-    while let Some((b, expanded)) = stack.pop() {
-        if expanded {
-            postorder.push(b);
-            continue;
-        }
-        if b >= n || visited[b] {
-            continue;
-        }
-        visited[b] = true;
-        stack.push((b, true));
-
-        succs.clear();
-        func.blocks[b].term.visit_successors(|s| {
-            let si = s.0 as usize;
-            if si < n && !visited[si] {
-                succs.push(si);
-            }
-        });
-        for &s in succs.iter().rev() {
-            stack.push((s, false));
-        }
-    }
-    postorder.reverse();
-    postorder
 }
 
 fn const_fold_func(func: &mut Function) {
@@ -384,7 +449,7 @@ fn const_fold_func(func: &mut Function) {
     }
 
     let mut consts: HashMap<ValueId, (Type, i128)> = HashMap::new();
-    let rpo = compute_rpo(func);
+    let (_, rpo) = bedrock_ir::cfg::compute_rpo(func);
 
     for bi in rpo {
         for inst in &mut func.blocks[bi].insts {
@@ -424,115 +489,66 @@ fn eval_int_bin(ty: Type, op: IntBinOp, lhs: i128, rhs: i128) -> Option<i128> {
             _ => None,
         };
     }
-    let bits: u32 = match ty {
-        Type::I8 | Type::U8 => 8,
-        Type::I16 | Type::U16 => 16,
-        Type::I32 | Type::U32 => 32,
-        Type::I64 | Type::U64 => 64,
-        Type::I128 | Type::U128 => 128,
-        _ => return None,
+    if !ty.is_int() {
+        return None;
+    }
+    let bits = ty.bit_width()?;
+    let mask_u128 = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let lhs_u = (lhs as u128) & mask_u128;
+    let rhs_u = (rhs as u128) & mask_u128;
+    let sext = |v: u128| -> i128 {
+        let shift = 128 - bits;
+        ((v << shift) as i128) >> shift
     };
 
-    let masked_shift: u32 = if matches!(op, IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr) {
-        let masked_rhs = match ty {
-            Type::I8 | Type::U8 => (rhs as u8) as u128,
-            Type::I16 | Type::U16 => (rhs as u16) as u128,
-            Type::I32 | Type::U32 => (rhs as u32) as u128,
-            Type::I64 | Type::U64 => (rhs as u64) as u128,
-            Type::I128 | Type::U128 => rhs as u128,
-            _ => return None,
-        };
-        if masked_rhs >= bits as u128 {
+    let masked_shift = if matches!(op, IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr) {
+        if rhs_u >= bits as u128 {
             return None;
         }
-        masked_rhs as u32
+        rhs_u as u32
     } else {
         0
     };
 
-    let raw = match op {
-        IntBinOp::Add => lhs.wrapping_add(rhs),
-        IntBinOp::Sub => lhs.wrapping_sub(rhs),
-        IntBinOp::Mul => lhs.wrapping_mul(rhs),
-        IntBinOp::And => lhs & rhs,
-        IntBinOp::Or => lhs | rhs,
-        IntBinOp::Xor => lhs ^ rhs,
-        IntBinOp::Shl => lhs.wrapping_shl(masked_shift),
-        IntBinOp::Ushr => {
-            let sh = masked_shift;
-            match ty {
-                Type::I8 => (((lhs as u8) >> sh) as i8) as i128,
-                Type::U8 => ((lhs as u8) >> sh) as i128,
-                Type::I16 => (((lhs as u16) >> sh) as i16) as i128,
-                Type::U16 => ((lhs as u16) >> sh) as i128,
-                Type::I32 => (((lhs as u32) >> sh) as i32) as i128,
-                Type::U32 => ((lhs as u32) >> sh) as i128,
-                Type::I64 => (((lhs as u64) >> sh) as i64) as i128,
-                Type::U64 => ((lhs as u64) >> sh) as i128,
-                Type::I128 | Type::U128 => ((lhs as u128) >> sh) as i128,
-                _ => return None,
-            }
-        }
-        IntBinOp::Sshr => {
-            let sh = masked_shift;
-            match ty {
-                Type::I8 => ((lhs as i8) >> sh) as i128,
-                Type::U8 => (((lhs as i8) >> sh) as u8) as i128,
-                Type::I16 => ((lhs as i16) >> sh) as i128,
-                Type::U16 => (((lhs as i16) >> sh) as u16) as i128,
-                Type::I32 => ((lhs as i32) >> sh) as i128,
-                Type::U32 => (((lhs as i32) >> sh) as u32) as i128,
-                Type::I64 => ((lhs as i64) >> sh) as i128,
-                Type::U64 => (((lhs as i64) >> sh) as u64) as i128,
-                Type::I128 | Type::U128 => lhs >> sh,
-                _ => return None,
-            }
-        }
+    let raw_u: u128 = match op {
+        IntBinOp::Add => lhs_u.wrapping_add(rhs_u),
+        IntBinOp::Sub => lhs_u.wrapping_sub(rhs_u),
+        IntBinOp::Mul => lhs_u.wrapping_mul(rhs_u),
+        IntBinOp::And => lhs_u & rhs_u,
+        IntBinOp::Or => lhs_u | rhs_u,
+        IntBinOp::Xor => lhs_u ^ rhs_u,
+        IntBinOp::Shl => lhs_u.wrapping_shl(masked_shift),
+        IntBinOp::Ushr => lhs_u >> masked_shift,
+        IntBinOp::Sshr => (sext(lhs_u) >> masked_shift) as u128,
         IntBinOp::Rotl => {
             let sh = (rhs as u32) % bits;
-            match ty {
-                Type::I8 => ((lhs as u8).rotate_left(sh) as i8) as i128,
-                Type::U8 => (lhs as u8).rotate_left(sh) as i128,
-                Type::I16 => ((lhs as u16).rotate_left(sh) as i16) as i128,
-                Type::U16 => (lhs as u16).rotate_left(sh) as i128,
-                Type::I32 => ((lhs as u32).rotate_left(sh) as i32) as i128,
-                Type::U32 => (lhs as u32).rotate_left(sh) as i128,
-                Type::I64 => ((lhs as u64).rotate_left(sh) as i64) as i128,
-                Type::U64 => (lhs as u64).rotate_left(sh) as i128,
-                Type::I128 | Type::U128 => (lhs as u128).rotate_left(sh) as i128,
-                _ => return None,
+            if sh == 0 {
+                lhs_u
+            } else {
+                (lhs_u << sh) | (lhs_u >> (bits - sh))
             }
         }
         IntBinOp::Rotr => {
             let sh = (rhs as u32) % bits;
-            match ty {
-                Type::I8 => ((lhs as u8).rotate_right(sh) as i8) as i128,
-                Type::U8 => (lhs as u8).rotate_right(sh) as i128,
-                Type::I16 => ((lhs as u16).rotate_right(sh) as i16) as i128,
-                Type::U16 => (lhs as u16).rotate_right(sh) as i128,
-                Type::I32 => ((lhs as u32).rotate_right(sh) as i32) as i128,
-                Type::U32 => (lhs as u32).rotate_right(sh) as i128,
-                Type::I64 => ((lhs as u64).rotate_right(sh) as i64) as i128,
-                Type::U64 => (lhs as u64).rotate_right(sh) as i128,
-                Type::I128 | Type::U128 => (lhs as u128).rotate_right(sh) as i128,
-                _ => return None,
+            if sh == 0 {
+                lhs_u
+            } else {
+                (lhs_u >> sh) | (lhs_u << (bits - sh))
             }
         }
         IntBinOp::Sdiv | IntBinOp::Udiv | IntBinOp::Srem | IntBinOp::Urem => return None,
-    };
-    let masked = match ty {
-        Type::I8 => (raw as i8) as i128,
-        Type::U8 => (raw as u8) as i128,
-        Type::I16 => (raw as i16) as i128,
-        Type::U16 => (raw as u16) as i128,
-        Type::I32 => (raw as i32) as i128,
-        Type::U32 => (raw as u32) as i128,
-        Type::I64 => (raw as i64) as i128,
-        Type::U64 => (raw as u64) as i128,
-        Type::I128 | Type::U128 => raw,
+    } & mask_u128;
+
+    let res = match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => sext(raw_u),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => raw_u as i128,
         _ => return None,
     };
-    Some(masked)
+    Some(res)
 }
 
 fn dce_func(func: &mut Function) {
@@ -652,22 +668,19 @@ fn is_side_effecting(inst: &Inst) -> bool {
                 side_effects: true,
                 ..
             }
-            | Inst::SoaAlloc { .. }
-            | Inst::SoaFree { .. }
-            | Inst::SoaStore { .. }
-            | Inst::SoaLoad { .. }
-            | Inst::StreamReduce { .. }
-            | Inst::StreamCountEq { .. }
-            | Inst::StreamFindEq { .. }
-            | Inst::StreamFindAny { .. }
-            | Inst::RegionEnter { .. }
-            | Inst::RegionAlloc { .. }
-            | Inst::RegionExit { .. }
             | Inst::IntBin {
                 op: IntBinOp::Sdiv | IntBinOp::Udiv | IntBinOp::Srem | IntBinOp::Urem,
                 ..
             }
-    )
+    ) || inst.is_soa_op()
+        || inst.is_region_op()
+        || matches!(
+            inst,
+            Inst::StreamReduce { .. }
+                | Inst::StreamCountEq { .. }
+                | Inst::StreamFindEq { .. }
+                | Inst::StreamFindAny { .. }
+        )
 }
 
 #[cfg(test)]

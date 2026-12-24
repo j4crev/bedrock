@@ -1,12 +1,14 @@
 namespace bedrock
 
-priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+priv fn push_hex_byte_case(mut out: std.bytes.Bytes, b: u8, alpha_base: u8) {
     let hi = (b >> 4u8) & 15u8
     let lo = b & 15u8
-    let hch: u8 = if hi < 10 { '0' + hi } else { 'a' + (hi - 10u8) }
-    let lch: u8 = if lo < 10 { '0' + lo } else { 'a' + (lo - 10u8) }
-    out.push_byte(hch)
-    out.push_byte(lch)
+    out.push_byte(if hi < 10 { '0' + hi } else { alpha_base + (hi - 10u8) })
+    out.push_byte(if lo < 10 { '0' + lo } else { alpha_base + (lo - 10u8) })
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    push_hex_byte_case(mut out, b, 'a')
 }
 
 priv fn push_escaped_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
@@ -28,6 +30,36 @@ priv fn push_escaped_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
 priv fn push_val(mut out: std.bytes.Bytes, v: ValueId) {
     out.push_str("%v")
     out.push_u64(v.id.to_u64())
+}
+
+priv fn push_val_list(mut out: std.bytes.Bytes, vals: Vec<ValueId>) {
+    for i in 0..vals.len() {
+        if i > 0 { out.push_str(", ") }
+        push_val(mut out, vals[i])
+    }
+}
+
+priv fn push_dsts_prefix(mut out: std.bytes.Bytes, dsts: Vec<ValueId>) {
+    if !dsts.is_empty() {
+        push_val_list(mut out, dsts)
+        out.push_str(" = ")
+    }
+}
+
+priv fn push_opt_env(mut out: std.bytes.Bytes, env: Vec<ValueId>) {
+    if !env.is_empty() {
+        out.push_byte('(')
+        push_val_list(mut out, env)
+        out.push_byte(')')
+    }
+}
+
+priv fn push_soa_field(mut out: std.bytes.Bytes, m: Module, schema: SoaId, field: u32) {
+    let sc = m.soas[schema.id.to_u64()]
+    out.push_byte('@')
+    out.push_str(sc.name)
+    out.push_byte('.')
+    out.push_str(sc.fields[field.to_u64()].name)
 }
 
 priv fn push_type(mut out: std.bytes.Bytes, m: Module, t: IrType) {
@@ -57,6 +89,36 @@ priv fn push_ret_types(mut out: std.bytes.Bytes, m: Module, rets: Vec<IrType>) {
     }
 }
 
+priv fn push_ptr_attr_mods(mut out: std.bytes.Bytes, head: str, readonly: bool, writeonly: bool, nocapture: bool, nonnull: bool, deref: Option<u32>) {
+    out.push_str(head)
+    if readonly || writeonly || nocapture || nonnull || (deref is .Some(_)) {
+        out.push_byte('(')
+        let first = true
+        if readonly { out.push_str("readonly"); first = false }
+        if writeonly {
+            if !first { out.push_str(", ") }
+            out.push_str("writeonly")
+            first = false
+        }
+        if nocapture {
+            if !first { out.push_str(", ") }
+            out.push_str("nocapture")
+            first = false
+        }
+        if nonnull {
+            if !first { out.push_str(", ") }
+            out.push_str("nonnull")
+            first = false
+        }
+        if deref is .Some(d) {
+            if !first { out.push_str(", ") }
+            out.push_str("deref=")
+            out.push_u64(d.to_u64())
+        }
+        out.push_byte(')')
+    }
+}
+
 priv fn push_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
     match attr {
         .ByVal { size, align } => {
@@ -74,57 +136,10 @@ priv fn push_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
             out.push_byte(')')
         }
         .NoAlias { readonly, writeonly, nocapture, nonnull, deref } => {
-            out.push_str(" noalias")
-            if readonly || writeonly || nocapture || nonnull || (deref is .Some(_)) {
-                out.push_byte('(')
-                let first = true
-                if readonly { out.push_str("readonly"); first = false }
-                if writeonly {
-                    if !first { out.push_str(", ") }
-                    out.push_str("writeonly")
-                    first = false
-                }
-                if nocapture {
-                    if !first { out.push_str(", ") }
-                    out.push_str("nocapture")
-                    first = false
-                }
-                if nonnull {
-                    if !first { out.push_str(", ") }
-                    out.push_str("nonnull")
-                    first = false
-                }
-                if deref is .Some(d) {
-                    if !first { out.push_str(", ") }
-                    out.push_str("deref=")
-                    out.push_u64(d.to_u64())
-                }
-                out.push_byte(')')
-            }
+            push_ptr_attr_mods(mut out, " noalias", readonly, writeonly, nocapture, nonnull, deref)
         }
         .NoCapture { readonly, writeonly, nonnull, deref } => {
-            out.push_str(" nocapture")
-            if readonly || writeonly || nonnull || (deref is .Some(_)) {
-                out.push_byte('(')
-                let first = true
-                if readonly { out.push_str("readonly"); first = false }
-                if writeonly {
-                    if !first { out.push_str(", ") }
-                    out.push_str("writeonly")
-                    first = false
-                }
-                if nonnull {
-                    if !first { out.push_str(", ") }
-                    out.push_str("nonnull")
-                    first = false
-                }
-                if deref is .Some(d) {
-                    if !first { out.push_str(", ") }
-                    out.push_str("deref=")
-                    out.push_u64(d.to_u64())
-                }
-                out.push_byte(')')
-            }
+            push_ptr_attr_mods(mut out, " nocapture", readonly, writeonly, false, nonnull, deref)
         }
         .NoUndef => out.push_str(" noundef")
     }
@@ -166,11 +181,7 @@ priv fn push_opt_loc(mut out: std.bytes.Bytes, loc: Option<SourceLoc>) {
 }
 
 priv fn push_fmf(mut out: std.bytes.Bytes, fmf: FastMathFlags) {
-    let s = fmf.format_tokens()
-    if !s.is_empty() {
-        out.push_byte(' ')
-        out.push_str(s)
-    }
+    out.push_str(fmf.prefix_space())
 }
 
 priv fn push_mem_attrs(mut out: std.bytes.Bytes, m: Module, attrs: MemAttrs) {
@@ -242,14 +253,7 @@ priv fn push_loop_hint(mut out: std.bytes.Bytes, h: LoopHint) {
 
 priv fn push_branch_target(mut out: std.bytes.Bytes, f: Function, target: BranchTarget) {
     out.push_str(f.blocks[target.block.id.to_u64()].name)
-    if !target.args.is_empty() {
-        out.push_byte('(')
-        for i in 0..target.args.len() {
-            if i > 0 { out.push_str(", ") }
-            push_val(mut out, target.args[i])
-        }
-        out.push_byte(')')
-    }
+    push_opt_env(mut out, target.args)
 }
 
 priv fn push_fconst_lit(mut out: std.bytes.Bytes, ty: IrType, bits: u64) {
@@ -367,19 +371,9 @@ pub fn format_module(m: Module) -> str {
     for dt in m.debug_types {
         out.push_str("dbg_type @"); out.push_str(dt.name); out.push_str(" = ")
         match dt.kind {
-            .Struct { size_bytes, align_bytes, fields } => {
-                out.push_str("struct size "); out.push_u64(size_bytes.to_u64())
-                out.push_str(" align "); out.push_u64(align_bytes.to_u64()); out.push_str(" { ")
-                for i in 0..fields.len() {
-                    if i > 0 { out.push_str(", ") }
-                    out.push_str(fields[i].name); out.push_str(": ")
-                    push_dbg_ty_ref(mut out, m, fields[i].ty)
-                    out.push_str(" offset "); out.push_u64(fields[i].offset_bytes.to_u64())
-                }
-                out.push_str(" }\n")
-            }
-            .Union { size_bytes, align_bytes, fields } => {
-                out.push_str("union size "); out.push_u64(size_bytes.to_u64())
+            .Struct { size_bytes, align_bytes, fields } | .Union { size_bytes, align_bytes, fields } => {
+                out.push_str(if dt.kind is .Struct { "struct size " } else { "union size " })
+                out.push_u64(size_bytes.to_u64())
                 out.push_str(" align "); out.push_u64(align_bytes.to_u64()); out.push_str(" { ")
                 for i in 0..fields.len() {
                     if i > 0 { out.push_str(", ") }
@@ -442,10 +436,7 @@ pub fn format_module(m: Module) -> str {
     // 6. Trap handler
     if m.trap_handler is .Some(th) {
         out.push_str("trap_handler @")
-        match th {
-            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
-            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
-        }
+        out.push_str(m.callee_name(th))
         out.push_str("\n\n")
     }
 
@@ -636,11 +627,7 @@ pub fn format_module(m: Module) -> str {
                         push_val(mut out, dst); out.push_str(" = data_addr @"); out.push_str(m.data[data.id.to_u64()].name)
                     }
                     .FuncAddr { dst, callee } => {
-                        push_val(mut out, dst); out.push_str(" = func_addr @")
-                        match callee {
-                            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
-                            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
-                        }
+                        push_val(mut out, dst); out.push_str(" = func_addr @"); out.push_str(m.callee_name(callee))
                     }
                     .TailFuncAddr { dst, func } => {
                         push_val(mut out, dst); out.push_str(" = tail_func_addr @"); out.push_str(m.functions[func.id.to_u64()].name)
@@ -692,18 +679,9 @@ pub fn format_module(m: Module) -> str {
                     }
                     .Fence { order } => { out.push_str("fence "); out.push_str(order.name()) }
                     .Call { dsts, callee, args, arg_attrs } => {
-                        if !dsts.is_empty() {
-                            for di in 0..dsts.len() {
-                                if di > 0 { out.push_str(", ") }
-                                push_val(mut out, dsts[di])
-                            }
-                            out.push_str(" = ")
-                        }
+                        push_dsts_prefix(mut out, dsts)
                         out.push_str("call @")
-                        match callee {
-                            .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
-                            .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
-                        }
+                        out.push_str(m.callee_name(callee))
                         out.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { out.push_str(", ") }
@@ -715,18 +693,9 @@ pub fn format_module(m: Module) -> str {
                         out.push_byte(')')
                     }
                     .CallIndirect { dsts, callee_ptr, param_tys, param_attrs, ret_tys, args } => {
-                        if !dsts.is_empty() {
-                            for di in 0..dsts.len() {
-                                if di > 0 { out.push_str(", ") }
-                                push_val(mut out, dsts[di])
-                            }
-                            out.push_str(" = ")
-                        }
+                        push_dsts_prefix(mut out, dsts)
                         out.push_str("call_indirect "); push_val(mut out, callee_ptr); out.push_byte('(')
-                        for ai in 0..args.len() {
-                            if ai > 0 { out.push_str(", ") }
-                            push_val(mut out, args[ai])
-                        }
+                        push_val_list(mut out, args)
                         out.push_str(") : (")
                         for pi in 0..param_tys.len() {
                             if pi > 0 { out.push_str(", ") }
@@ -743,23 +712,14 @@ pub fn format_module(m: Module) -> str {
                     }
                     .Assume { cond } => { out.push_str("assume "); push_val(mut out, cond) }
                     .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect } => {
-                        if !dsts.is_empty() {
-                            for di in 0..dsts.len() {
-                                if di > 0 { out.push_str(", ") }
-                                push_val(mut out, dsts[di])
-                            }
-                            out.push_str(" = ")
-                        }
+                        push_dsts_prefix(mut out, dsts)
                         out.push_str("asm")
                         if side_effects { out.push_str(" sideeffect") }
                         if align_stack { out.push_str(" alignstack") }
                         if intel_dialect { out.push_str(" inteldialect") }
                         out.push_byte(' '); push_escaped_bytes(mut out, template)
                         out.push_str(", "); push_escaped_bytes(mut out, constraints); out.push_str(" (")
-                        for ai in 0..args.len() {
-                            if ai > 0 { out.push_str(", ") }
-                            push_val(mut out, args[ai])
-                        }
+                        push_val_list(mut out, args)
                         out.push_byte(')')
                         if !ret_tys.is_empty() { out.push_str(" -> "); push_ret_types(mut out, m, ret_tys) }
                     }
@@ -773,15 +733,13 @@ pub fn format_module(m: Module) -> str {
                         if deallocator is .Some(dl) { out.push_str(", "); push_val(mut out, dl) }
                     }
                     .SoaLoad { dst, schema, field, table, index } => {
-                        let sc = m.soas[schema.id.to_u64()]
-                        push_val(mut out, dst); out.push_str(" = soa_load @"); out.push_str(sc.name)
-                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        push_val(mut out, dst); out.push_str(" = soa_load ")
+                        push_soa_field(mut out, m, schema, field)
                         out.push_byte(' '); push_val(mut out, table); out.push_str(", "); push_val(mut out, index)
                     }
                     .SoaStore { schema, field, table, index, val } => {
-                        let sc = m.soas[schema.id.to_u64()]
-                        out.push_str("soa_store @"); out.push_str(sc.name)
-                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        out.push_str("soa_store ")
+                        push_soa_field(mut out, m, schema, field)
                         out.push_byte(' '); push_val(mut out, table); out.push_str(", ")
                         push_val(mut out, index); out.push_str(", "); push_val(mut out, val)
                     }
@@ -802,9 +760,8 @@ pub fn format_module(m: Module) -> str {
                         }
                     }
                     .StreamSoa { dst, schema, field, table, len } => {
-                        let sc = m.soas[schema.id.to_u64()]
-                        push_val(mut out, dst); out.push_str(" = stream_soa @"); out.push_str(sc.name)
-                        out.push_byte('.'); out.push_str(sc.fields[field.to_u64()].name)
+                        push_val(mut out, dst); out.push_str(" = stream_soa ")
+                        push_soa_field(mut out, m, schema, field)
                         out.push_byte(' '); push_val(mut out, table); out.push_str(", "); push_val(mut out, len)
                     }
                     .StreamRange { dst, start, end } => {
@@ -813,29 +770,17 @@ pub fn format_module(m: Module) -> str {
                     .StreamMap { dst, stream, func, env } => {
                         push_val(mut out, dst); out.push_str(" = stream_map "); push_val(mut out, stream)
                         out.push_str(", @"); out.push_str(m.functions[func.id.to_u64()].name)
-                        if !env.is_empty() {
-                            out.push_byte('(')
-                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
-                            out.push_byte(')')
-                        }
+                        push_opt_env(mut out, env)
                     }
                     .StreamFilter { dst, stream, pred, env } => {
                         push_val(mut out, dst); out.push_str(" = stream_filter "); push_val(mut out, stream)
                         out.push_str(", @"); out.push_str(m.functions[pred.id.to_u64()].name)
-                        if !env.is_empty() {
-                            out.push_byte('(')
-                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
-                            out.push_byte(')')
-                        }
+                        push_opt_env(mut out, env)
                     }
                     .StreamReduce { dst, stream, init, func, env } => {
                         push_val(mut out, dst); out.push_str(" = stream_reduce "); push_val(mut out, stream)
                         out.push_str(", "); push_val(mut out, init); out.push_str(", @"); out.push_str(m.functions[func.id.to_u64()].name)
-                        if !env.is_empty() {
-                            out.push_byte('(')
-                            for ei in 0..env.len() { if ei > 0 { out.push_str(", ") }; push_val(mut out, env[ei]) }
-                            out.push_byte(')')
-                        }
+                        push_opt_env(mut out, env)
                     }
                     .StreamCountEq { dst, stream, needle } => {
                         push_val(mut out, dst); out.push_str(" = stream_count_eq "); push_val(mut out, stream); out.push_str(", "); push_val(mut out, needle)
@@ -897,17 +842,14 @@ pub fn format_module(m: Module) -> str {
                 }
                 .TailCall { callee, args } => {
                     out.push_str("tail_call @")
-                    match callee {
-                        .Func { id } => out.push_str(m.functions[id.id.to_u64()].name)
-                        .Extern { id } => out.push_str(m.externs[id.id.to_u64()].name)
-                    }
+                    out.push_str(m.callee_name(callee))
                     out.push_byte('(')
-                    for ai in 0..args.len() { if ai > 0 { out.push_str(", ") }; push_val(mut out, args[ai]) }
+                    push_val_list(mut out, args)
                     out.push_byte(')')
                 }
                 .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => {
                     out.push_str("tail_call_indirect "); push_val(mut out, callee_ptr); out.push_byte('(')
-                    for ai in 0..args.len() { if ai > 0 { out.push_str(", ") }; push_val(mut out, args[ai]) }
+                    push_val_list(mut out, args)
                     out.push_str(") : (")
                     for pi in 0..param_tys.len() { if pi > 0 { out.push_str(", ") }; push_type(mut out, m, param_tys[pi]) }
                     out.push_str(") -> "); push_ret_types(mut out, m, ret_tys)

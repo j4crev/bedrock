@@ -12,17 +12,17 @@ use std::slice;
 use std::sync::OnceLock;
 
 use bedrock_ir::{
-    format_module, parse_module_recovering, verify_module_all, verify_modules_link, FnLinkage,
-    Module, ModuleBuilder, ParamAttr, ParseSpans, Type,
+    format_module, is_valid_c_ident, is_valid_ir_symbol, verify_module_all, FnLinkage, Module,
+    ModuleBuilder, ParamAttr, Type,
 };
 use bedrock_sdk::{
     compile_modules_with_stats_preverified, declare_c_extern, declare_c_variadic_extern,
-    define_c_fn, diagnostics_to_json, emit_c_call, emit_c_call_variadic, emit_c_ret,
+    define_c_fn, diagnostics_error_envelope_json, emit_c_call, emit_c_call_variadic, emit_c_ret,
     emit_ir_text_preverified, emit_llvm_text_with_config_preverified, json_quote,
-    lower_c_signature, parse_error_to_diagnostic, unpack_c_params, verify_error_to_diagnostic,
-    verify_error_to_diagnostic_with_spans, BuildConfig, CAbi, CAbiPassMode, CArgValue, CType,
-    Diagnostic, DriverError, LayoutEngine, LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind,
-    PgoMode, SourceMap, TargetSpec,
+    lower_c_signature, parse_and_verify_brir_sources, unpack_c_params, verify_error_to_diagnostic,
+    BuildConfig, CAbi, CAbiPassMode, CArgValue, CType, Diagnostic, DriverError, LayoutEngine,
+    LayoutType, LinkerKind, LtoMode, OptLevel, OutputKind, ParsedSourceModule, PgoMode, SourceMap,
+    TargetSpec,
 };
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -136,55 +136,21 @@ impl ApiError {
     }
 
     fn from_driver(err: DriverError) -> Self {
-        match err {
-            DriverError::Verify(ve) => Self {
-                status: BedrockStatus::ErrVerify,
-                diags: vec![verify_error_to_diagnostic(&ve)],
-                sources: SourceMap::new(),
-            },
-            DriverError::VerifyAll(ves) => Self {
-                status: BedrockStatus::ErrVerify,
-                diags: ves.iter().map(verify_error_to_diagnostic).collect(),
-                sources: SourceMap::new(),
-            },
-            DriverError::PostOptVerify(ve) => {
-                let diag = verify_error_to_diagnostic(&ve)
-                    .with_note("internal post-optimization verification failure");
-                Self {
-                    status: BedrockStatus::ErrVerify,
-                    diags: vec![diag],
-                    sources: SourceMap::new(),
-                }
-            }
-            DriverError::PostOptVerifyAll(ves) => Self {
-                status: BedrockStatus::ErrVerify,
-                diags: ves
-                    .iter()
-                    .map(|ve| {
-                        verify_error_to_diagnostic(ve)
-                            .with_note("internal post-optimization verification failure")
-                    })
-                    .collect(),
-                sources: SourceMap::new(),
-            },
-            DriverError::Io(msg) => Self::simple(BedrockStatus::ErrIo, "E_IO", msg),
-            DriverError::Config(msg) => Self::simple(BedrockStatus::ErrInvalidArg, "E_CONFIG", msg),
-            other => Self::simple(BedrockStatus::ErrBackend, "E_BACKEND", other.to_string()),
-        }
+        let (status, fallback_code) = match &err {
+            DriverError::Verify(_)
+            | DriverError::VerifyAll(_)
+            | DriverError::PostOptVerify(_)
+            | DriverError::PostOptVerifyAll(_) => (BedrockStatus::ErrVerify, "E_VERIFY"),
+            DriverError::Io(_) => (BedrockStatus::ErrIo, "E_IO"),
+            DriverError::Config(_) => (BedrockStatus::ErrInvalidArg, "E_CONFIG"),
+            _ => (BedrockStatus::ErrBackend, "E_BACKEND"),
+        };
+        Self::many(status, err.to_diagnostics(fallback_code), SourceMap::new())
     }
 
     fn to_json_payload(&self) -> String {
-        let arr = diagnostics_to_json(&self.diags, &self.sources);
-        format!("{{\"ok\":false,\"diagnostics\":{arr}}}")
+        diagnostics_error_envelope_json(&self.diags, &self.sources)
     }
-}
-
-struct ParsedModule {
-    display_name: String,
-    module_name: String,
-    file_id: u32,
-    module: Module,
-    spans: ParseSpans,
 }
 
 fn into_c_string_ptr(s: String) -> *mut c_char {
@@ -347,7 +313,7 @@ unsafe fn read_module_input(
 unsafe fn parse_and_verify_inputs(
     modules: *const BedrockModuleInput,
     module_count: usize,
-) -> Result<Vec<ParsedModule>, ApiError> {
+) -> Result<Vec<ParsedSourceModule>, ApiError> {
     if module_count == 0 {
         return Err(ApiError::simple(
             BedrockStatus::ErrInvalidArg,
@@ -364,68 +330,28 @@ unsafe fn parse_and_verify_inputs(
     }
 
     let inputs = checked_raw_slice(modules, module_count, "modules")?;
-    let mut sources = SourceMap::new();
-    let mut parsed = Vec::new();
-    parsed.try_reserve_exact(module_count).map_err(|_| {
+    let mut raw_sources = Vec::new();
+    raw_sources.try_reserve_exact(module_count).map_err(|_| {
         ApiError::simple(
             BedrockStatus::ErrInvalidArg,
             "E_INVALID_ARG",
             format!("`module_count` {module_count} exceeds available memory"),
         )
     })?;
-    let mut diags: Vec<Diagnostic> = Vec::new();
-    let mut had_parse_err = false;
-
     for (idx, input) in inputs.iter().enumerate() {
-        let (display_name, module_name, src) = read_module_input(input, idx)?;
-        let file_id = sources.add_file(&display_name, &src);
-        let (module, spans, parse_errs) = parse_module_recovering(&src);
-        if !parse_errs.is_empty() {
-            had_parse_err = true;
-            for err in &parse_errs {
-                diags.push(parse_error_to_diagnostic(err, file_id, &sources));
-            }
-        }
-        parsed.push(ParsedModule {
-            display_name,
-            module_name,
-            file_id,
-            module,
-            spans,
-        });
+        raw_sources.push(read_module_input(input, idx)?);
     }
 
-    for p in &parsed {
-        if let Err(errs) = verify_module_all(&p.module) {
-            for err in errs {
-                diags.push(verify_error_to_diagnostic_with_spans(
-                    &err, p.file_id, &p.spans, &sources,
-                ));
-            }
-        }
-    }
-    if parsed.len() > 1 {
-        let refs: Vec<(&str, &Module)> = parsed
-            .iter()
-            .map(|p| (p.display_name.as_str(), &p.module))
-            .collect();
-        if let Err(link_errs) = verify_modules_link(&refs) {
-            for err in link_errs {
-                diags.push(verify_error_to_diagnostic(&err));
-            }
-        }
-    }
-
-    if !diags.is_empty() {
-        let status = if had_parse_err {
-            BedrockStatus::ErrParse
-        } else {
-            BedrockStatus::ErrVerify
-        };
-        return Err(ApiError::many(status, diags, sources));
-    }
-
-    Ok(parsed)
+    parse_and_verify_brir_sources(&raw_sources)
+        .map(|(parsed, _)| parsed)
+        .map_err(|fail| {
+            let status = if fail.had_parse_error {
+                BedrockStatus::ErrParse
+            } else {
+                BedrockStatus::ErrVerify
+            };
+            ApiError::many(status, fail.diagnostics, fail.sources)
+        })
 }
 
 unsafe fn options_to_build_config(
@@ -566,12 +492,7 @@ unsafe fn options_to_build_config(
 
     if let Some(linker) = read_optional_cstr(linker_ptr, "options.linker")? {
         if !linker.is_empty() {
-            cfg.linker = match linker.as_str() {
-                "default" => LinkerKind::Default,
-                "lld" => LinkerKind::Lld,
-                "mold" => LinkerKind::Mold,
-                other => LinkerKind::Custom(other.to_string()),
-            };
+            cfg.linker = LinkerKind::parse(&linker);
         }
     }
 
@@ -611,6 +532,27 @@ unsafe fn run_ffi(
             BedrockStatus::ErrInternal
         }
     }
+}
+
+unsafe fn run_ffi_string_out(
+    out_str: *mut *mut c_char,
+    out_field: &str,
+    out_diagnostics_json: *mut *mut c_char,
+    f: impl FnOnce() -> Result<String, ApiError>,
+) -> BedrockStatus {
+    init_out_ptr(out_str);
+    run_ffi(out_diagnostics_json, || {
+        if out_str.is_null() {
+            return Err(ApiError::simple(
+                BedrockStatus::ErrInvalidArg,
+                "E_INVALID_ARG",
+                format!("`{out_field}` must not be NULL"),
+            ));
+        }
+        let result = f()?;
+        write_out_string(out_str, result);
+        Ok(())
+    })
 }
 
 /// Returns a static NUL-terminated version string (e.g. `"0.1.0"`). Do NOT free.
@@ -698,21 +640,10 @@ pub unsafe extern "C" fn bedrock_emit_ir(
     out_ir: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_ir);
-    run_ffi(out_diagnostics_json, || {
-        if out_ir.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_ir` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_ir, "out_ir", out_diagnostics_json, || {
         let mut parsed = parse_and_verify_inputs(module, 1)?;
         let item = parsed.pop().unwrap();
-        let ir_text =
-            emit_ir_text_preverified(item.module, optimize).map_err(ApiError::from_driver)?;
-        write_out_string(out_ir, ir_text);
-        Ok(())
+        emit_ir_text_preverified(item.module, optimize).map_err(ApiError::from_driver)
     })
 }
 
@@ -730,22 +661,11 @@ pub unsafe extern "C" fn bedrock_emit_llvm(
     out_llvm: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_llvm);
-    run_ffi(out_diagnostics_json, || {
-        if out_llvm.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_llvm` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_llvm, "out_llvm", out_diagnostics_json, || {
         let mut parsed = parse_and_verify_inputs(module, 1)?;
         let item = parsed.pop().unwrap();
         let cfg = options_to_build_config(options, &item.module_name)?;
-        let ll = emit_llvm_text_with_config_preverified(item.module, &cfg)
-            .map_err(ApiError::from_driver)?;
-        write_out_string(out_llvm, ll);
-        Ok(())
+        emit_llvm_text_with_config_preverified(item.module, &cfg).map_err(ApiError::from_driver)
     })
 }
 
@@ -812,58 +732,33 @@ fn decode_cabi(abi: u32) -> Result<CAbi, ApiError> {
     }
 }
 
-fn ctype_scalar_ir(ct: &CType) -> Option<Type> {
-    match ct {
-        CType::Bool => Some(Type::Bool),
-        CType::I8 => Some(Type::I8),
-        CType::U8 => Some(Type::U8),
-        CType::I16 => Some(Type::I16),
-        CType::U16 => Some(Type::U16),
-        CType::I32 => Some(Type::I32),
-        CType::U32 => Some(Type::U32),
-        CType::I64 => Some(Type::I64),
-        CType::U64 => Some(Type::U64),
-        CType::I128 => Some(Type::I128),
-        CType::U128 => Some(Type::U128),
-        CType::F32 => Some(Type::F32),
-        CType::F64 => Some(Type::F64),
-        CType::Ptr => Some(Type::Ptr),
-        CType::Array(_, _) | CType::Struct(_) | CType::PackedStruct(_) | CType::Union(_) => None,
+fn validate_symbol_name(
+    name: &str,
+    field: &str,
+    allow_dot: bool,
+    kind_desc: &str,
+) -> Result<(), ApiError> {
+    let ok = if allow_dot {
+        is_valid_ir_symbol(name)
+    } else {
+        is_valid_c_ident(name)
+    };
+    if !ok {
+        return Err(ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            format!("`{field}` (`{name}`) is not a valid {kind_desc}"),
+        ));
     }
+    Ok(())
 }
 
 fn validate_ir_name(name: &str, field: &str) -> Result<(), ApiError> {
-    let bytes = name.as_bytes();
-    let ok = !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
-    if !ok {
-        return Err(ApiError::simple(
-            BedrockStatus::ErrInvalidArg,
-            "E_INVALID_ARG",
-            format!("`{field}` (`{name}`) is not a valid Bedrock symbol name"),
-        ));
-    }
-    Ok(())
+    validate_symbol_name(name, field, true, "Bedrock symbol name")
 }
 
 fn validate_c_sym_name(sym: &str, field: &str) -> Result<(), ApiError> {
-    let bytes = sym.as_bytes();
-    let ok = !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
-    if !ok {
-        return Err(ApiError::simple(
-            BedrockStatus::ErrInvalidArg,
-            "E_INVALID_ARG",
-            format!("`{field}` (`{sym}`) is not a valid C linker symbol"),
-        ));
-    }
-    Ok(())
+    validate_symbol_name(sym, field, false, "C linker symbol")
 }
 
 struct TypeSpecParser<'a> {
@@ -972,6 +867,26 @@ impl<'a> TypeSpecParser<'a> {
         }
     }
 
+    fn parse_delimited<T>(
+        &mut self,
+        open: u8,
+        close: u8,
+        mut item: impl FnMut(&mut Self) -> Result<T, ApiError>,
+    ) -> Result<Vec<T>, ApiError> {
+        self.expect_byte(open)?;
+        let mut out = Vec::new();
+        while self.peek() != Some(close) {
+            out.push(item(self)?);
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.expect_byte(close)?;
+        Ok(out)
+    }
+
     fn parse_layout_type(&mut self, depth: usize) -> Result<LayoutType, ApiError> {
         if depth > 32 {
             return Err(self.err("type nesting exceeds maximum depth"));
@@ -986,17 +901,27 @@ impl<'a> TypeSpecParser<'a> {
         }
         let kw = self.parse_ident()?;
         match kw {
-            "struct" => Ok(LayoutType::Struct(self.parse_layout_brace_list(depth + 1)?)),
+            "struct" => Ok(LayoutType::Struct(self.parse_delimited(
+                b'{',
+                b'}',
+                |p| p.parse_layout_type(depth + 1),
+            )?)),
             "packed" => {
                 let next = self.parse_ident()?;
                 if next != "struct" {
                     return Err(self.err(format!("expected `struct` after `packed`, got `{next}`")));
                 }
-                Ok(LayoutType::PackedStruct(
-                    self.parse_layout_brace_list(depth + 1)?,
-                ))
+                Ok(LayoutType::PackedStruct(self.parse_delimited(
+                    b'{',
+                    b'}',
+                    |p| p.parse_layout_type(depth + 1),
+                )?))
             }
-            "union" => Ok(LayoutType::Union(self.parse_layout_brace_list(depth + 1)?)),
+            "union" => Ok(LayoutType::Union(self.parse_delimited(
+                b'{',
+                b'}',
+                |p| p.parse_layout_type(depth + 1),
+            )?)),
             "align" => {
                 self.expect_byte(b'(')?;
                 let align = self.parse_u32()?;
@@ -1015,28 +940,9 @@ impl<'a> TypeSpecParser<'a> {
                 } else {
                     None
                 };
-                self.expect_byte(b'{')?;
-                let mut variants = Vec::new();
-                while self.peek() != Some(b'}') {
-                    self.expect_byte(b'(')?;
-                    let mut fields = Vec::new();
-                    while self.peek() != Some(b')') {
-                        fields.push(self.parse_layout_type(depth + 1)?);
-                        if self.peek() == Some(b',') {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect_byte(b')')?;
-                    variants.push(fields);
-                    if self.peek() == Some(b',') {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                self.expect_byte(b'}')?;
+                let variants = self.parse_delimited(b'{', b'}', |p| {
+                    p.parse_delimited(b'(', b')', |p| p.parse_layout_type(depth + 1))
+                })?;
                 Ok(LayoutType::Enum { tag, variants })
             }
             other => {
@@ -1047,75 +953,9 @@ impl<'a> TypeSpecParser<'a> {
         }
     }
 
-    fn parse_layout_brace_list(&mut self, depth: usize) -> Result<Vec<LayoutType>, ApiError> {
-        self.expect_byte(b'{')?;
-        let mut out = Vec::new();
-        while self.peek() != Some(b'}') {
-            out.push(self.parse_layout_type(depth)?);
-            if self.peek() == Some(b',') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        self.expect_byte(b'}')?;
-        Ok(out)
-    }
-
     fn parse_c_type(&mut self, depth: usize) -> Result<CType, ApiError> {
-        if depth > 32 {
-            return Err(self.err("type nesting exceeds maximum depth"));
-        }
-        if self.peek() == Some(b'[') {
-            self.pos += 1;
-            let elem = self.parse_c_type(depth + 1)?;
-            self.expect_byte(b';')?;
-            let len = self.parse_u32()?;
-            self.expect_byte(b']')?;
-            return Ok(CType::Array(Box::new(elem), len));
-        }
-        let kw = self.parse_ident()?;
-        match kw {
-            "bool" => Ok(CType::Bool),
-            "i8" => Ok(CType::I8),
-            "u8" => Ok(CType::U8),
-            "i16" => Ok(CType::I16),
-            "u16" => Ok(CType::U16),
-            "i32" => Ok(CType::I32),
-            "u32" => Ok(CType::U32),
-            "i64" => Ok(CType::I64),
-            "u64" => Ok(CType::U64),
-            "i128" => Ok(CType::I128),
-            "u128" => Ok(CType::U128),
-            "f32" => Ok(CType::F32),
-            "f64" => Ok(CType::F64),
-            "ptr" => Ok(CType::Ptr),
-            "struct" => Ok(CType::Struct(self.parse_c_brace_list(depth + 1)?)),
-            "packed" => {
-                let next = self.parse_ident()?;
-                if next != "struct" {
-                    return Err(self.err(format!("expected `struct` after `packed`, got `{next}`")));
-                }
-                Ok(CType::PackedStruct(self.parse_c_brace_list(depth + 1)?))
-            }
-            "union" => Ok(CType::Union(self.parse_c_brace_list(depth + 1)?)),
-            other => Err(self.err(format!("unknown C ABI type `{other}`"))),
-        }
-    }
-
-    fn parse_c_brace_list(&mut self, depth: usize) -> Result<Vec<CType>, ApiError> {
-        self.expect_byte(b'{')?;
-        let mut out = Vec::new();
-        while self.peek() != Some(b'}') {
-            out.push(self.parse_c_type(depth)?);
-            if self.peek() == Some(b',') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        self.expect_byte(b'}')?;
-        Ok(out)
+        let lt = self.parse_layout_type(depth)?;
+        layout_type_to_c_type(&lt).map_err(|msg| self.err(msg))
     }
 
     fn expect_eof(&mut self) -> Result<(), ApiError> {
@@ -1124,6 +964,51 @@ impl<'a> TypeSpecParser<'a> {
         } else {
             Ok(())
         }
+    }
+}
+
+fn layout_type_to_c_type(lt: &LayoutType) -> Result<CType, String> {
+    match lt {
+        LayoutType::Scalar(t) => match t {
+            Type::Bool => Ok(CType::Bool),
+            Type::I8 => Ok(CType::I8),
+            Type::U8 => Ok(CType::U8),
+            Type::I16 => Ok(CType::I16),
+            Type::U16 => Ok(CType::U16),
+            Type::I32 => Ok(CType::I32),
+            Type::U32 => Ok(CType::U32),
+            Type::I64 => Ok(CType::I64),
+            Type::U64 => Ok(CType::U64),
+            Type::I128 => Ok(CType::I128),
+            Type::U128 => Ok(CType::U128),
+            Type::F32 => Ok(CType::F32),
+            Type::F64 => Ok(CType::F64),
+            Type::Ptr => Ok(CType::Ptr),
+            other => Err(format!("unknown C ABI type `{other}`")),
+        },
+        LayoutType::Array(elem, len) => {
+            Ok(CType::Array(Box::new(layout_type_to_c_type(elem)?), *len))
+        }
+        LayoutType::Struct(fields) => Ok(CType::Struct(
+            fields
+                .iter()
+                .map(layout_type_to_c_type)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        LayoutType::PackedStruct(fields) => Ok(CType::PackedStruct(
+            fields
+                .iter()
+                .map(layout_type_to_c_type)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        LayoutType::Union(fields) => Ok(CType::Union(
+            fields
+                .iter()
+                .map(layout_type_to_c_type)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        LayoutType::Aligned(_, _) => Err("unknown C ABI type `align`".into()),
+        LayoutType::Enum { .. } => Err("unknown C ABI type `enum`".into()),
     }
 }
 
@@ -1181,32 +1066,41 @@ fn format_fields_json(fields: &[bedrock_sdk::FieldLayout]) -> String {
     out
 }
 
+fn format_type_list_json(tys: &[Type]) -> String {
+    tys.iter()
+        .map(|t| json_quote(&t.to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_param_attr_json_with_key(attr: ParamAttr, key: &str) -> String {
+    match attr {
+        ParamAttr::ByVal { size, align } => {
+            format!("{{\"{key}\":\"byval\",\"size\":{size},\"align\":{align}}}")
+        }
+        ParamAttr::SRet { size, align } => {
+            format!("{{\"{key}\":\"sret\",\"size\":{size},\"align\":{align}}}")
+        }
+        ParamAttr::NoAlias { .. } => format!("{{\"{key}\":\"noalias\"}}"),
+        ParamAttr::NoCapture { .. } => format!("{{\"{key}\":\"nocapture\"}}"),
+        ParamAttr::NoUndef => format!("{{\"{key}\":\"noundef\"}}"),
+    }
+}
+
 fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
     match mode {
         CAbiPassMode::Ignore => "{\"mode\":\"ignore\"}".to_string(),
         CAbiPassMode::Direct(tys) => {
-            let parts: Vec<String> = tys.iter().map(|t| json_quote(&t.to_string())).collect();
-            format!("{{\"mode\":\"direct\",\"types\":[{}]}}", parts.join(","))
+            format!(
+                "{{\"mode\":\"direct\",\"types\":[{}]}}",
+                format_type_list_json(tys)
+            )
         }
-        CAbiPassMode::Indirect(ParamAttr::ByVal { size, align }) => {
-            format!("{{\"mode\":\"byval\",\"size\":{size},\"align\":{align}}}")
-        }
-        CAbiPassMode::Indirect(ParamAttr::SRet { size, align }) => {
-            format!("{{\"mode\":\"sret\",\"size\":{size},\"align\":{align}}}")
-        }
-        CAbiPassMode::Indirect(ParamAttr::NoAlias { .. }) => "{\"mode\":\"noalias\"}".to_string(),
-        CAbiPassMode::Indirect(ParamAttr::NoCapture { .. }) => {
-            "{\"mode\":\"nocapture\"}".to_string()
-        }
-        CAbiPassMode::Indirect(ParamAttr::NoUndef) => "{\"mode\":\"noundef\"}".to_string(),
+        CAbiPassMode::Indirect(attr) => format_param_attr_json_with_key(*attr, "mode"),
         CAbiPassMode::IndirectCopy { size, align } => {
             format!("{{\"mode\":\"indirect_copy\",\"size\":{size},\"align\":{align}}}")
         }
         CAbiPassMode::IndirectPadded { attr, pad_regs } => {
-            let pads: Vec<String> = pad_regs
-                .iter()
-                .map(|t| json_quote(&t.to_string()))
-                .collect();
             let (size, align) = match attr {
                 ParamAttr::ByVal { size, align } | ParamAttr::SRet { size, align } => {
                     (*size, *align)
@@ -1217,7 +1111,7 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
             };
             format!(
                 "{{\"mode\":\"indirect_padded\",\"size\":{size},\"align\":{align},\"pad_regs\":[{}]}}",
-                pads.join(",")
+                format_type_list_json(pad_regs)
             )
         }
     }
@@ -1226,16 +1120,57 @@ fn format_pass_mode_json(mode: &CAbiPassMode) -> String {
 fn format_param_attr_json(attr: Option<ParamAttr>) -> String {
     match attr {
         None => "null".to_string(),
-        Some(ParamAttr::ByVal { size, align }) => {
-            format!("{{\"kind\":\"byval\",\"size\":{size},\"align\":{align}}}")
-        }
-        Some(ParamAttr::SRet { size, align }) => {
-            format!("{{\"kind\":\"sret\",\"size\":{size},\"align\":{align}}}")
-        }
-        Some(ParamAttr::NoAlias { .. }) => "{\"kind\":\"noalias\"}".to_string(),
-        Some(ParamAttr::NoCapture { .. }) => "{\"kind\":\"nocapture\"}".to_string(),
-        Some(ParamAttr::NoUndef) => "{\"kind\":\"noundef\"}".to_string(),
+        Some(a) => format_param_attr_json_with_key(a, "kind"),
     }
+}
+
+fn format_record_layout_json(
+    kind: &str,
+    size: u32,
+    align: u32,
+    fields: &[bedrock_sdk::FieldLayout],
+) -> String {
+    format!(
+        "{{\"kind\":\"{kind}\",\"size\":{size},\"align\":{align},\"fields\":{}}}",
+        format_fields_json(fields)
+    )
+}
+
+unsafe fn parse_validated_c_sig(
+    cabi: CAbi,
+    params_spec: *const c_char,
+    ret_spec: *const c_char,
+) -> Result<(Vec<CType>, Option<CType>), ApiError> {
+    let params_s = read_optional_cstr(params_spec, "params_spec")?;
+    let ret_s = read_optional_cstr(ret_spec, "ret_spec")?;
+    let params = parse_c_type_list(params_s.as_deref())?;
+    let ret = parse_c_ret_type(ret_s.as_deref())?;
+    for t in params.iter().chain(ret.iter()) {
+        if t.checked_layout(cabi).is_none() {
+            return Err(ApiError::simple(
+                BedrockStatus::ErrInvalidArg,
+                "E_LAYOUT",
+                "C type layout overflows u32",
+            ));
+        }
+    }
+    Ok((params, ret))
+}
+
+fn finish_verified_brir(mb: ModuleBuilder) -> Result<String, ApiError> {
+    let module = mb.finish();
+    if let Err(errs) = verify_module_all(&module) {
+        let diags = errs
+            .iter()
+            .map(|e| verify_error_to_diagnostic(&e.error))
+            .collect();
+        return Err(ApiError::many(
+            BedrockStatus::ErrVerify,
+            diags,
+            SourceMap::new(),
+        ));
+    }
+    Ok(format_module(&module))
 }
 
 /// Computes exact target-ABI layout (size, align, field offsets, array stride, or enum tag/payload
@@ -1252,15 +1187,7 @@ pub unsafe extern "C" fn bedrock_c_layout(
     out_json: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_json);
-    run_ffi(out_diagnostics_json, || {
-        if out_json.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_json` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_json, "out_json", out_diagnostics_json, || {
         let cabi = decode_cabi(abi)?;
         let spec = read_required_cstr(type_spec, "type_spec")?;
         let mut parser = TypeSpecParser::new(&spec);
@@ -1274,30 +1201,15 @@ pub unsafe extern "C" fn bedrock_c_layout(
         let json = match &lt {
             LayoutType::Struct(fields) => {
                 let sl = le.struct_layout(fields).map_err(map_le)?;
-                format!(
-                    "{{\"kind\":\"struct\",\"size\":{},\"align\":{},\"fields\":{}}}",
-                    sl.size,
-                    sl.align,
-                    format_fields_json(&sl.fields)
-                )
+                format_record_layout_json("struct", sl.size, sl.align, &sl.fields)
             }
             LayoutType::PackedStruct(fields) => {
                 let sl = le.packed_struct_layout(fields).map_err(map_le)?;
-                format!(
-                    "{{\"kind\":\"packed_struct\",\"size\":{},\"align\":{},\"fields\":{}}}",
-                    sl.size,
-                    sl.align,
-                    format_fields_json(&sl.fields)
-                )
+                format_record_layout_json("packed_struct", sl.size, sl.align, &sl.fields)
             }
             LayoutType::Union(fields) => {
                 let ul = le.union_layout(fields).map_err(map_le)?;
-                format!(
-                    "{{\"kind\":\"union\",\"size\":{},\"align\":{},\"fields\":{}}}",
-                    ul.size,
-                    ul.align,
-                    format_fields_json(&ul.fields)
-                )
+                format_record_layout_json("union", ul.size, ul.align, &ul.fields)
             }
             LayoutType::Array(elem, len) => {
                 let al = le.array_layout(elem, *len).map_err(map_le)?;
@@ -1344,8 +1256,7 @@ pub unsafe extern "C" fn bedrock_c_layout(
                 )
             }
         };
-        write_out_string(out_json, json);
-        Ok(())
+        Ok(json)
     })
 }
 
@@ -1365,54 +1276,13 @@ pub unsafe extern "C" fn bedrock_c_lower_sig(
     out_json: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_json);
-    run_ffi(out_diagnostics_json, || {
-        if out_json.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_json` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_json, "out_json", out_diagnostics_json, || {
         let cabi = decode_cabi(abi)?;
-        let params_s = read_optional_cstr(params_spec, "params_spec")?;
-        let ret_s = read_optional_cstr(ret_spec, "ret_spec")?;
-        let params = parse_c_type_list(params_s.as_deref())?;
-        let ret = parse_c_ret_type(ret_s.as_deref())?;
-
-        // Validate layouts won't overflow u32 before classifying.
-        for p in &params {
-            if p.checked_layout(cabi).is_none() {
-                return Err(ApiError::simple(
-                    BedrockStatus::ErrInvalidArg,
-                    "E_LAYOUT",
-                    "parameter C type layout overflows u32",
-                ));
-            }
-        }
-        if let Some(ref r) = ret {
-            if r.checked_layout(cabi).is_none() {
-                return Err(ApiError::simple(
-                    BedrockStatus::ErrInvalidArg,
-                    "E_LAYOUT",
-                    "return C type layout overflows u32",
-                ));
-            }
-        }
+        let (params, ret) = parse_validated_c_sig(cabi, params_spec, ret_spec)?;
 
         let sig = lower_c_signature(&params, ret.as_ref(), cabi);
-        let ir_params: Vec<String> = sig
-            .params
-            .iter()
-            .map(|t| json_quote(&t.to_string()))
-            .collect();
         let ir_attrs: Vec<String> = (0..sig.params.len())
             .map(|i| format_param_attr_json(sig.param_attrs.get(i).copied().flatten()))
-            .collect();
-        let ir_rets: Vec<String> = sig
-            .rets
-            .iter()
-            .map(|t| json_quote(&t.to_string()))
             .collect();
         let pmodes: Vec<String> = sig.param_modes.iter().map(format_pass_mode_json).collect();
         let rmode = format_pass_mode_json(&sig.ret_mode);
@@ -1421,15 +1291,13 @@ pub unsafe extern "C" fn bedrock_c_lower_sig(
             CAbi::Aapcs64 => "aapcs64",
             CAbi::Aapcs64Darwin => "aapcs64_darwin",
         };
-        let json = format!(
+        Ok(format!(
             "{{\"abi\":\"{abi_name}\",\"variadic\":{variadic},\"params\":[{}],\"param_attrs\":[{}],\"rets\":[{}],\"param_modes\":[{}],\"ret_mode\":{rmode}}}",
-            ir_params.join(","),
+            format_type_list_json(&sig.params),
             ir_attrs.join(","),
-            ir_rets.join(","),
+            format_type_list_json(&sig.rets),
             pmodes.join(","),
-        );
-        write_out_string(out_json, json);
-        Ok(())
+        ))
     })
 }
 
@@ -1452,45 +1320,31 @@ pub unsafe extern "C" fn bedrock_c_emit_extern_wrapper(
     out_brir: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_brir);
-    run_ffi(out_diagnostics_json, || {
-        if out_brir.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_brir` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_brir, "out_brir", out_diagnostics_json, || {
         let cabi = decode_cabi(abi)?;
         let wname = read_required_cstr(wrapper_name, "wrapper_name")?;
         let csym = read_required_cstr(c_symbol, "c_symbol")?;
         validate_ir_name(&wname, "wrapper_name")?;
         validate_c_sym_name(&csym, "c_symbol")?;
 
-        let params_s = read_optional_cstr(params_spec, "params_spec")?;
-        let ret_s = read_optional_cstr(ret_spec, "ret_spec")?;
+        let (fixed_params, ret_ty) = parse_validated_c_sig(cabi, params_spec, ret_spec)?;
         let varargs_s = read_optional_cstr(variadic_arg_specs, "variadic_arg_specs")?;
-
-        let fixed_params = parse_c_type_list(params_s.as_deref())?;
-        let ret_ty = parse_c_ret_type(ret_s.as_deref())?;
         let var_params = match varargs_s.as_deref() {
-            Some(vs) => Some(parse_c_type_list(Some(vs))?),
+            Some(vs) => {
+                let vts = parse_c_type_list(Some(vs))?;
+                for t in &vts {
+                    if t.checked_layout(cabi).is_none() {
+                        return Err(ApiError::simple(
+                            BedrockStatus::ErrInvalidArg,
+                            "E_LAYOUT",
+                            "C type layout overflows u32",
+                        ));
+                    }
+                }
+                Some(vts)
+            }
             None => None,
         };
-
-        for t in fixed_params
-            .iter()
-            .chain(var_params.iter().flatten())
-            .chain(ret_ty.iter())
-        {
-            if t.checked_layout(cabi).is_none() {
-                return Err(ApiError::simple(
-                    BedrockStatus::ErrInvalidArg,
-                    "E_LAYOUT",
-                    "C type layout overflows u32",
-                ));
-            }
-        }
 
         let mut mb = ModuleBuilder::new();
         let ext_ir_name = format!("__bedrock_cabi_ext_{csym}");
@@ -1516,13 +1370,11 @@ pub unsafe extern "C" fn bedrock_c_emit_extern_wrapper(
             .0
         };
 
-        let ret_is_agg = ret_ty
+        let ret_is_agg = ret_ty.as_ref().is_some_and(|r| r.as_scalar_ir().is_none());
+        let wrapper_ret_ty = ret_ty
             .as_ref()
-            .is_some_and(|r| ctype_scalar_ir(r).is_none());
-        let wrapper_ret_ty = match ret_ty.as_ref() {
-            None => Type::Void,
-            Some(r) => ctype_scalar_ir(r).unwrap_or(Type::Void),
-        };
+            .and_then(CType::as_scalar_ir)
+            .unwrap_or(Type::Void);
 
         {
             let mut b = mb.begin_ir_builder(&wname, wrapper_ret_ty);
@@ -1530,7 +1382,7 @@ pub unsafe extern "C" fn bedrock_c_emit_extern_wrapper(
 
             let mut fixed_args = Vec::with_capacity(fixed_params.len());
             for (i, ct) in fixed_params.iter().enumerate() {
-                if let Some(st) = ctype_scalar_ir(ct) {
+                if let Some(st) = ct.as_scalar_ir() {
                     let v = b.add_param(format!("p{i}"), st);
                     fixed_args.push(CArgValue::Scalar(v));
                 } else {
@@ -1542,7 +1394,7 @@ pub unsafe extern "C" fn bedrock_c_emit_extern_wrapper(
             let mut var_args = Vec::new();
             if let Some(ref vts) = var_params {
                 for (j, vt) in vts.iter().enumerate() {
-                    if let Some(st) = ctype_scalar_ir(vt) {
+                    if let Some(st) = vt.as_scalar_ir() {
                         let v = b.add_param(format!("v{j}"), st);
                         var_args.push((vt.clone(), CArgValue::Scalar(v)));
                     } else {
@@ -1589,21 +1441,7 @@ pub unsafe extern "C" fn bedrock_c_emit_extern_wrapper(
             }
         }
 
-        let module = mb.finish();
-        if let Err(errs) = verify_module_all(&module) {
-            let diags = errs
-                .iter()
-                .map(|e| verify_error_to_diagnostic(&e.error))
-                .collect();
-            return Err(ApiError::many(
-                BedrockStatus::ErrVerify,
-                diags,
-                SourceMap::new(),
-            ));
-        }
-
-        write_out_string(out_brir, format_module(&module));
-        Ok(())
+        finish_verified_brir(mb)
     })
 }
 
@@ -1625,15 +1463,7 @@ pub unsafe extern "C" fn bedrock_c_emit_export_wrapper(
     out_brir: *mut *mut c_char,
     out_diagnostics_json: *mut *mut c_char,
 ) -> BedrockStatus {
-    init_out_ptr(out_brir);
-    run_ffi(out_diagnostics_json, || {
-        if out_brir.is_null() {
-            return Err(ApiError::simple(
-                BedrockStatus::ErrInvalidArg,
-                "E_INVALID_ARG",
-                "`out_brir` must not be NULL",
-            ));
-        }
+    run_ffi_string_out(out_brir, "out_brir", out_diagnostics_json, || {
         let cabi = decode_cabi(abi)?;
         let csym = read_required_cstr(export_c_symbol, "export_c_symbol")?;
         let internal = read_required_cstr(internal_fn_name, "internal_fn_name")?;
@@ -1647,35 +1477,20 @@ pub unsafe extern "C" fn bedrock_c_emit_export_wrapper(
             ));
         }
 
-        let params_s = read_optional_cstr(params_spec, "params_spec")?;
-        let ret_s = read_optional_cstr(ret_spec, "ret_spec")?;
-        let params = parse_c_type_list(params_s.as_deref())?;
-        let ret_ty = parse_c_ret_type(ret_s.as_deref())?;
+        let (params, ret_ty) = parse_validated_c_sig(cabi, params_spec, ret_spec)?;
 
-        for t in params.iter().chain(ret_ty.iter()) {
-            if t.checked_layout(cabi).is_none() {
-                return Err(ApiError::simple(
-                    BedrockStatus::ErrInvalidArg,
-                    "E_LAYOUT",
-                    "C type layout overflows u32",
-                ));
-            }
-        }
-
-        let ret_is_agg = ret_ty
-            .as_ref()
-            .is_some_and(|r| ctype_scalar_ir(r).is_none());
+        let ret_is_agg = ret_ty.as_ref().is_some_and(|r| r.as_scalar_ir().is_none());
         let mut internal_param_tys: Vec<Type> = params
             .iter()
-            .map(|ct| ctype_scalar_ir(ct).unwrap_or(Type::Ptr))
+            .map(|ct| ct.as_scalar_ir().unwrap_or(Type::Ptr))
             .collect();
         if ret_is_agg {
             internal_param_tys.push(Type::Ptr);
         }
-        let internal_ret_ty = match ret_ty.as_ref() {
-            None => Type::Void,
-            Some(r) => ctype_scalar_ir(r).unwrap_or(Type::Void),
-        };
+        let internal_ret_ty = ret_ty
+            .as_ref()
+            .and_then(CType::as_scalar_ir)
+            .unwrap_or(Type::Void);
 
         let mut mb = ModuleBuilder::new();
         let internal_ext = mb.declare_extern(&internal, internal_param_tys, internal_ret_ty);
@@ -1735,21 +1550,7 @@ pub unsafe extern "C" fn bedrock_c_emit_export_wrapper(
             }
         }
 
-        let module = mb.finish();
-        if let Err(errs) = verify_module_all(&module) {
-            let diags = errs
-                .iter()
-                .map(|e| verify_error_to_diagnostic(&e.error))
-                .collect();
-            return Err(ApiError::many(
-                BedrockStatus::ErrVerify,
-                diags,
-                SourceMap::new(),
-            ));
-        }
-
-        write_out_string(out_brir, format_module(&module));
-        Ok(())
+        finish_verified_brir(mb)
     })
 }
 

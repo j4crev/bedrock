@@ -180,6 +180,78 @@ fn emit_ll_trap_call(
     }
 }
 
+fn emit_entry_allocas(
+    out: &mut String,
+    hoisted_allocas: &[(ValueId, u32, u32)],
+    emit_lifetimes: bool,
+) {
+    for &(dst, size, align) in hoisted_allocas {
+        writeln!(
+            out,
+            "  {} = alloca [{size} x i8], align {align}",
+            ll_val(dst)
+        )
+        .unwrap();
+    }
+    if emit_lifetimes {
+        for &(dst, size, _) in hoisted_allocas {
+            writeln!(
+                out,
+                "  call void @llvm.lifetime.start.p0(i64 {size}, ptr {})",
+                ll_val(dst)
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn emit_lifetime_ends(
+    out: &mut String,
+    hoisted_allocas: &[(ValueId, u32, u32)],
+    emit_lifetimes: bool,
+) {
+    if emit_lifetimes {
+        for &(dst, size, _) in hoisted_allocas {
+            writeln!(
+                out,
+                "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
+                ll_val(dst)
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn ll_vec_mask_i1_ty(ty: Type) -> String {
+    let lanes = ty.vec_min_lanes().unwrap();
+    if ty.is_scalable_vec() {
+        format!("<vscale x {lanes} x i1>")
+    } else {
+        format!("<{lanes} x i1>")
+    }
+}
+
+fn emit_ll_call_stmt(
+    out: &mut String,
+    dsts: &[ValueId],
+    ret_lt: &str,
+    ret_attr: &str,
+    call_rhs: std::fmt::Arguments<'_>,
+    next_tmp: &mut impl FnMut() -> LlTmp,
+) {
+    match dsts.len() {
+        0 => writeln!(out, "  call {call_rhs}").unwrap(),
+        1 => writeln!(out, "  {} = call {ret_attr}{call_rhs}", ll_val(dsts[0])).unwrap(),
+        _ => {
+            let agg = next_tmp();
+            writeln!(out, "  {agg} = call {call_rhs}").unwrap();
+            for (idx, &d) in dsts.iter().enumerate() {
+                writeln!(out, "  {} = extractvalue {ret_lt} {agg}, {idx}", ll_val(d)).unwrap();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ll_i32_const(lanes: usize, val: u32) -> String {
     if lanes == 1 {
@@ -587,29 +659,7 @@ pub(super) fn emit_llvm_function(
         }
     }
 
-    let emit_lifetimes = !func.is_tail && !hoisted_allocas.is_empty();
-    // LLVM forbids predecessors on the entry block; emit a synthetic prologue if block 0 has back-edges.
-    let needs_prologue = !incoming.is_empty() && !incoming[0].is_empty();
-    if needs_prologue {
-        writeln!(out, "br_entry_prologue:").unwrap();
-        for &(dst, size, align) in &hoisted_allocas {
-            writeln!(
-                out,
-                "  {} = alloca [{size} x i8], align {align}",
-                ll_val(dst)
-            )
-            .unwrap();
-        }
-        if emit_lifetimes {
-            for &(dst, size, _) in &hoisted_allocas {
-                writeln!(
-                    out,
-                    "  call void @llvm.lifetime.start.p0(i64 {size}, ptr {})",
-                    ll_val(dst)
-                )
-                .unwrap();
-            }
-        }
+    let emit_entry_dbg = |out: &mut String| -> Result<(), BackendError> {
         for &(val, ty, var_id, vloc, is_alloca) in &entry_dbg_vars {
             if is_alloca {
                 emit_ll_dbg_declare(out, use_dbg_records, val, var_id, vloc);
@@ -624,6 +674,16 @@ pub(super) fn emit_llvm_function(
                 );
             }
         }
+        Ok(())
+    };
+
+    let emit_lifetimes = !func.is_tail && !hoisted_allocas.is_empty();
+    // LLVM forbids predecessors on the entry block; emit a synthetic prologue if block 0 has back-edges.
+    let needs_prologue = !incoming.is_empty() && !incoming[0].is_empty();
+    if needs_prologue {
+        writeln!(out, "br_entry_prologue:").unwrap();
+        emit_entry_allocas(out, &hoisted_allocas, emit_lifetimes);
+        emit_entry_dbg(out)?;
         if let Some(def_loc) = fn_default_loc_id {
             writeln!(out, "  br label %{}, !dbg !{def_loc}", ll_block(func, 0)).unwrap();
         } else {
@@ -647,24 +707,7 @@ pub(super) fn emit_llvm_function(
         writeln!(out, "{}:", ll_block(func, bi)).unwrap();
 
         if bi == 0 && !needs_prologue {
-            for &(dst, size, align) in &hoisted_allocas {
-                writeln!(
-                    out,
-                    "  {} = alloca [{size} x i8], align {align}",
-                    ll_val(dst)
-                )
-                .unwrap();
-            }
-            if emit_lifetimes {
-                for &(dst, size, _) in &hoisted_allocas {
-                    writeln!(
-                        out,
-                        "  call void @llvm.lifetime.start.p0(i64 {size}, ptr {})",
-                        ll_val(dst)
-                    )
-                    .unwrap();
-                }
-            }
+            emit_entry_allocas(out, &hoisted_allocas, emit_lifetimes);
         }
 
         for (p_idx, &param) in block.params.iter().enumerate() {
@@ -687,20 +730,7 @@ pub(super) fn emit_llvm_function(
         }
 
         if bi == 0 && !needs_prologue {
-            for &(val, ty, var_id, vloc, is_alloca) in &entry_dbg_vars {
-                if is_alloca {
-                    emit_ll_dbg_declare(out, use_dbg_records, val, var_id, vloc);
-                } else {
-                    emit_ll_dbg_value(
-                        out,
-                        use_dbg_records,
-                        ll_type(ty)?,
-                        op_val(val),
-                        var_id,
-                        vloc,
-                    );
-                }
-            }
+            emit_entry_dbg(out)?;
         }
 
         // Emit `#dbg_value` for any block parameters bound to debug variables.
@@ -964,105 +994,60 @@ pub(super) fn emit_llvm_function(
                     let bb = next_tmp();
                     writeln!(out, "  {ab} = bitcast {byte_lt} {} to {bf_lt}", op_val(*a)).unwrap();
                     writeln!(out, "  {bb} = bitcast {byte_lt} {} to {bf_lt}", op_val(*b)).unwrap();
-                    match (bf16_dot_mode, ty) {
-                        (Bf16DotMode::X86Avx512Bf16 { .. }, Type::V16F32) => {
-                            writeln!(
-                                out,
-                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.512({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
-                                ll_val(*dst),
-                                op_val(*acc)
-                            )
+                    if let Some((iname, _, _)) = super::bf16_dot_intrinsic(bf16_dot_mode, ty) {
+                        writeln!(
+                            out,
+                            "  {} = call {f32_lt} {iname}({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
+                            ll_val(*dst),
+                            op_val(*acc)
+                        )
+                        .unwrap();
+                    } else {
+                        // Little-endian bit-exact widening without `bfloat` legalization overhead:
+                        // each i32 packs `(odd_bf16 << 16) | even_bf16`, so `shl 16` yields exact
+                        // `f32(even_bf16)` and `and 0xffff0000` yields exact `f32(odd_bf16)`.
+                        let i32_lt = format!("<{n_f32} x i32>");
+                        let sh16_vec = ll_i32_const(n_f32, 16);
+                        let hi_mask_vec = ll_i32_const(n_f32, 0xffff_0000);
+                        let aw = next_tmp();
+                        let bw = next_tmp();
+                        let a_ev_i = next_tmp();
+                        let a_od_i = next_tmp();
+                        let b_ev_i = next_tmp();
+                        let b_od_i = next_tmp();
+                        let fa_ev = next_tmp();
+                        let fa_od = next_tmp();
+                        let fb_ev = next_tmp();
+                        let fb_od = next_tmp();
+                        let m0 = next_tmp();
+                        let p0 = next_tmp();
+                        let m1 = next_tmp();
+                        writeln!(out, "  {aw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*a))
                             .unwrap();
-                        }
-                        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V8F32) => {
-                            writeln!(
-                                out,
-                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.256({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
-                                ll_val(*dst),
-                                op_val(*acc)
-                            )
+                        writeln!(out, "  {bw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*b))
                             .unwrap();
-                        }
-                        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V4F32) => {
-                            writeln!(
-                                out,
-                                "  {} = call {f32_lt} @llvm.x86.avx512bf16.dpbf16ps.128({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
-                                ll_val(*dst),
-                                op_val(*acc)
-                            )
-                            .unwrap();
-                        }
-                        (Bf16DotMode::AArch64Bf16, Type::V4F32) => {
-                            writeln!(
-                                out,
-                                "  {} = call {f32_lt} @llvm.aarch64.neon.bfdot.v4f32.v8bf16({f32_lt} {}, {bf_lt} {ab}, {bf_lt} {bb})",
-                                ll_val(*dst),
-                                op_val(*acc)
-                            )
-                            .unwrap();
-                        }
-                        _ => {
-                            // Little-endian bit-exact widening without `bfloat` legalization overhead:
-                            // each i32 packs `(odd_bf16 << 16) | even_bf16`, so `shl 16` yields exact
-                            // `f32(even_bf16)` and `and 0xffff0000` yields exact `f32(odd_bf16)`.
-                            let i32_lt = format!("<{n_f32} x i32>");
-                            let sh16_vec = format!(
-                                "<{}>",
-                                (0..n_f32).map(|_| "i32 16").collect::<Vec<_>>().join(", ")
-                            );
-                            let hi_mask_vec = format!(
-                                "<{}>",
-                                (0..n_f32)
-                                    .map(|_| "i32 -65536")
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            );
-                            let aw = next_tmp();
-                            let bw = next_tmp();
-                            let a_ev_i = next_tmp();
-                            let a_od_i = next_tmp();
-                            let b_ev_i = next_tmp();
-                            let b_od_i = next_tmp();
-                            let fa_ev = next_tmp();
-                            let fa_od = next_tmp();
-                            let fb_ev = next_tmp();
-                            let fb_od = next_tmp();
-                            let m0 = next_tmp();
-                            let p0 = next_tmp();
-                            let m1 = next_tmp();
-                            writeln!(out, "  {aw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*a))
-                                .unwrap();
-                            writeln!(out, "  {bw} = bitcast {byte_lt} {} to {i32_lt}", op_val(*b))
-                                .unwrap();
-                            writeln!(out, "  {a_ev_i} = shl {i32_lt} {aw}, {sh16_vec}").unwrap();
-                            writeln!(out, "  {a_od_i} = and {i32_lt} {aw}, {hi_mask_vec}").unwrap();
-                            writeln!(out, "  {b_ev_i} = shl {i32_lt} {bw}, {sh16_vec}").unwrap();
-                            writeln!(out, "  {b_od_i} = and {i32_lt} {bw}, {hi_mask_vec}").unwrap();
-                            writeln!(out, "  {fa_ev} = bitcast {i32_lt} {a_ev_i} to {f32_lt}")
-                                .unwrap();
-                            writeln!(out, "  {fa_od} = bitcast {i32_lt} {a_od_i} to {f32_lt}")
-                                .unwrap();
-                            writeln!(out, "  {fb_ev} = bitcast {i32_lt} {b_ev_i} to {f32_lt}")
-                                .unwrap();
-                            writeln!(out, "  {fb_od} = bitcast {i32_lt} {b_od_i} to {f32_lt}")
-                                .unwrap();
-                            writeln!(out, "  {m0} = fmul contract {f32_lt} {fa_ev}, {fb_ev}")
-                                .unwrap();
-                            writeln!(
-                                out,
-                                "  {p0} = fadd contract {f32_lt} {}, {m0}",
-                                op_val(*acc)
-                            )
-                            .unwrap();
-                            writeln!(out, "  {m1} = fmul contract {f32_lt} {fa_od}, {fb_od}")
-                                .unwrap();
-                            writeln!(
-                                out,
-                                "  {} = fadd contract {f32_lt} {p0}, {m1}",
-                                ll_val(*dst)
-                            )
-                            .unwrap();
-                        }
+                        writeln!(out, "  {a_ev_i} = shl {i32_lt} {aw}, {sh16_vec}").unwrap();
+                        writeln!(out, "  {a_od_i} = and {i32_lt} {aw}, {hi_mask_vec}").unwrap();
+                        writeln!(out, "  {b_ev_i} = shl {i32_lt} {bw}, {sh16_vec}").unwrap();
+                        writeln!(out, "  {b_od_i} = and {i32_lt} {bw}, {hi_mask_vec}").unwrap();
+                        writeln!(out, "  {fa_ev} = bitcast {i32_lt} {a_ev_i} to {f32_lt}").unwrap();
+                        writeln!(out, "  {fa_od} = bitcast {i32_lt} {a_od_i} to {f32_lt}").unwrap();
+                        writeln!(out, "  {fb_ev} = bitcast {i32_lt} {b_ev_i} to {f32_lt}").unwrap();
+                        writeln!(out, "  {fb_od} = bitcast {i32_lt} {b_od_i} to {f32_lt}").unwrap();
+                        writeln!(out, "  {m0} = fmul contract {f32_lt} {fa_ev}, {fb_ev}").unwrap();
+                        writeln!(
+                            out,
+                            "  {p0} = fadd contract {f32_lt} {}, {m0}",
+                            op_val(*acc)
+                        )
+                        .unwrap();
+                        writeln!(out, "  {m1} = fmul contract {f32_lt} {fa_od}, {fb_od}").unwrap();
+                        writeln!(
+                            out,
+                            "  {} = fadd contract {f32_lt} {p0}, {m1}",
+                            ll_val(*dst)
+                        )
+                        .unwrap();
                     }
                 }
                 Inst::VReduceAdd { dst, val, fmf } => {
@@ -1101,61 +1086,20 @@ pub(super) fn emit_llvm_function(
                         writeln!(out, "  {h} = fptrunc float {} to half", op_val(*val)).unwrap();
                         writeln!(out, "  {} = bitcast half {h} to i16", ll_val(*dst)).unwrap();
                     }
-                    HalfConvertOp::Bf16ToF32 => match func.value_type(*val).unwrap() {
-                        Type::U16 => {
-                            let bf = next_tmp();
-                            writeln!(out, "  {bf} = bitcast i16 {} to bfloat", op_val(*val))
-                                .unwrap();
-                            writeln!(out, "  {} = fpext bfloat {bf} to float", ll_val(*dst))
-                                .unwrap();
-                        }
-                        Type::V16U8 => {
-                            let bf = next_tmp();
-                            writeln!(
-                                out,
-                                "  {bf} = bitcast <16 x i8> {} to <8 x bfloat>",
-                                op_val(*val)
-                            )
+                    HalfConvertOp::Bf16ToF32 => {
+                        let (src_lt, bf_lt, dst_lt) = match func.value_type(*val).unwrap() {
+                            Type::U16 => ("i16", "bfloat", "float"),
+                            Type::V16U8 => ("<16 x i8>", "<8 x bfloat>", "<8 x float>"),
+                            Type::V8U16 => ("<8 x i16>", "<8 x bfloat>", "<8 x float>"),
+                            Type::V32U8 => ("<32 x i8>", "<16 x bfloat>", "<16 x float>"),
+                            _ => unreachable!(),
+                        };
+                        let bf = next_tmp();
+                        writeln!(out, "  {bf} = bitcast {src_lt} {} to {bf_lt}", op_val(*val))
                             .unwrap();
-                            writeln!(
-                                out,
-                                "  {} = fpext <8 x bfloat> {bf} to <8 x float>",
-                                ll_val(*dst)
-                            )
+                        writeln!(out, "  {} = fpext {bf_lt} {bf} to {dst_lt}", ll_val(*dst))
                             .unwrap();
-                        }
-                        Type::V8U16 => {
-                            let bf = next_tmp();
-                            writeln!(
-                                out,
-                                "  {bf} = bitcast <8 x i16> {} to <8 x bfloat>",
-                                op_val(*val)
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "  {} = fpext <8 x bfloat> {bf} to <8 x float>",
-                                ll_val(*dst)
-                            )
-                            .unwrap();
-                        }
-                        Type::V32U8 => {
-                            let bf = next_tmp();
-                            writeln!(
-                                out,
-                                "  {bf} = bitcast <32 x i8> {} to <16 x bfloat>",
-                                op_val(*val)
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "  {} = fpext <16 x bfloat> {bf} to <16 x float>",
-                                ll_val(*dst)
-                            )
-                            .unwrap();
-                        }
-                        _ => unreachable!(),
-                    },
+                    }
                     HalfConvertOp::F32ToBf16 => match func.value_type(*val).unwrap() {
                         Type::F32 => {
                             emit_f32_to_bf16_inline(
@@ -1262,35 +1206,16 @@ pub(super) fn emit_llvm_function(
                         let aty = func.value_type(a).unwrap();
                         write!(arg_str, "{} {}", ll_type(aty)?, op_val(a)).unwrap();
                     }
-                    match dsts.len() {
-                        0 => writeln!(
-                            out,
-                            "  call void asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})"
-                        )
-                        .unwrap(),
-                        1 => writeln!(
-                            out,
-                            "  {} = call {ret_lt} asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})",
-                            ll_val(dsts[0])
-                        )
-                        .unwrap(),
-                        _ => {
-                            let agg = next_tmp();
-                            writeln!(
-                                out,
-                                "  {agg} = call {ret_lt} asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})"
-                            )
-                            .unwrap();
-                            for (idx, &d) in dsts.iter().enumerate() {
-                                writeln!(
-                                    out,
-                                    "  {} = extractvalue {ret_lt} {agg}, {idx}",
-                                    ll_val(d)
-                                )
-                                .unwrap();
-                            }
-                        }
-                    }
+                    emit_ll_call_stmt(
+                        out,
+                        dsts,
+                        &ret_lt,
+                        "",
+                        format_args!(
+                            "{ret_lt} asm{flags} \"{tpl_esc}\", \"{cons_esc}\"({arg_str})"
+                        ),
+                        &mut next_tmp,
+                    );
                 }
                 Inst::Icmp { dst, op, lhs, rhs } => {
                     let lty = func.value_type(*lhs).unwrap();
@@ -1309,12 +1234,7 @@ pub(super) fn emit_llvm_function(
                     let lt = ll_type(lty)?;
                     if lty.is_vec() {
                         let cmp_tmp = next_tmp();
-                        let lanes = lty.vec_min_lanes().unwrap();
-                        let mask_i1_ty = if lty.is_scalable_vec() {
-                            format!("<vscale x {lanes} x i1>")
-                        } else {
-                            format!("<{lanes} x i1>")
-                        };
+                        let mask_i1_ty = ll_vec_mask_i1_ty(lty);
                         writeln!(
                             out,
                             "  {cmp_tmp} = icmp {pred} {lt} {}, {}",
@@ -1359,12 +1279,7 @@ pub(super) fn emit_llvm_function(
                     let lt = ll_type(lty)?;
                     if let Some(mask_ty) = lty.float_vec_mask() {
                         let cmp_tmp = next_tmp();
-                        let lanes = lty.vec_min_lanes().unwrap();
-                        let mask_i1_ty = if lty.is_scalable_vec() {
-                            format!("<vscale x {lanes} x i1>")
-                        } else {
-                            format!("<{lanes} x i1>")
-                        };
+                        let mask_i1_ty = ll_vec_mask_i1_ty(lty);
                         let mlt = ll_type(mask_ty)?;
                         writeln!(
                             out,
@@ -1664,12 +1579,7 @@ pub(super) fn emit_llvm_function(
                     let mty = func.value_type(*mask).unwrap();
                     let mlt = ll_type(mty)?;
                     let vlt = ll_type(func.value_type(*then_val).unwrap())?;
-                    let lanes = mty.vec_min_lanes().unwrap();
-                    let mask_i1_ty = if mty.is_scalable_vec() {
-                        format!("<vscale x {lanes} x i1>")
-                    } else {
-                        format!("<{lanes} x i1>")
-                    };
+                    let mask_i1_ty = ll_vec_mask_i1_ty(mty);
                     let m1 = next_tmp();
                     writeln!(
                         out,
@@ -1988,32 +1898,14 @@ pub(super) fn emit_llvm_function(
                         String::new()
                     };
                     let sym = &info.sym;
-                    match dsts.len() {
-                        0 => writeln!(out, "  call {cc_str}void {call_sig}@{sym}({arg_str})")
-                            .unwrap(),
-                        1 => writeln!(
-                            out,
-                            "  {} = call {cc_str}{ret_attr}{ret_lt} {call_sig}@{sym}({arg_str})",
-                            ll_val(dsts[0])
-                        )
-                        .unwrap(),
-                        _ => {
-                            let agg = next_tmp();
-                            writeln!(
-                                out,
-                                "  {agg} = call {cc_str}{ret_lt} {call_sig}@{sym}({arg_str})"
-                            )
-                            .unwrap();
-                            for (idx, &d) in dsts.iter().enumerate() {
-                                writeln!(
-                                    out,
-                                    "  {} = extractvalue {ret_lt} {agg}, {idx}",
-                                    ll_val(d)
-                                )
-                                .unwrap();
-                            }
-                        }
-                    }
+                    let ret_attr_s = if dsts.len() == 1 {
+                        ret_attr.as_str()
+                    } else {
+                        ""
+                    };
+                    let call_rhs =
+                        format_args!("{cc_str}{ret_attr_s}{ret_lt} {call_sig}@{sym}({arg_str})");
+                    emit_ll_call_stmt(out, dsts, &ret_lt, "", call_rhs, &mut next_tmp);
                 }
                 Inst::CallIndirect {
                     dsts,
@@ -2040,27 +1932,19 @@ pub(super) fn emit_llvm_function(
                         write!(arg_str, " {}", op_val(a)).unwrap();
                     }
                     let fp = op_val(*callee_ptr);
-                    match dsts.len() {
-                        0 => writeln!(out, "  call void {fp}({arg_str})").unwrap(),
-                        1 => writeln!(
-                            out,
-                            "  {} = call {ret_attr}{ret_lt} {fp}({arg_str})",
-                            ll_val(dsts[0])
-                        )
-                        .unwrap(),
-                        _ => {
-                            let agg = next_tmp();
-                            writeln!(out, "  {agg} = call {ret_lt} {fp}({arg_str})").unwrap();
-                            for (idx, &d) in dsts.iter().enumerate() {
-                                writeln!(
-                                    out,
-                                    "  {} = extractvalue {ret_lt} {agg}, {idx}",
-                                    ll_val(d)
-                                )
-                                .unwrap();
-                            }
-                        }
-                    }
+                    let ret_attr_s = if dsts.len() == 1 {
+                        ret_attr.as_str()
+                    } else {
+                        ""
+                    };
+                    emit_ll_call_stmt(
+                        out,
+                        dsts,
+                        &ret_lt,
+                        "",
+                        format_args!("{ret_attr_s}{ret_lt} {fp}({arg_str})"),
+                        &mut next_tmp,
+                    );
                 }
                 _ => {
                     return Err(BackendError::Codegen {
@@ -2207,16 +2091,7 @@ pub(super) fn emit_llvm_function(
                 }
             }
             Term::Ret(vals) => {
-                if emit_lifetimes {
-                    for &(dst, size, _) in &hoisted_allocas {
-                        writeln!(
-                            out,
-                            "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
-                            ll_val(dst)
-                        )
-                        .unwrap();
-                    }
-                }
+                emit_lifetime_ends(out, &hoisted_allocas, emit_lifetimes);
                 match vals.len() {
                     0 => writeln!(out, "  ret void").unwrap(),
                     1 => writeln!(out, "  ret {} {}", ll_type(func.rets[0])?, op_val(vals[0]))
@@ -2247,23 +2122,48 @@ pub(super) fn emit_llvm_function(
                     }
                 }
             }
-            Term::TailCall { callee, args } => {
-                let info = ll_callee_info(module, *callee);
-                let sym = &info.sym;
+            Term::TailCall { args, .. } | Term::TailCallIndirect { args, .. } => {
                 let caller_has_byval = func
                     .param_attrs
                     .iter()
                     .any(|a| matches!(a, Some(ParamAttr::ByVal { .. })));
-                let must = if func.is_tail && info.is_tail {
+                let (callee_is_tail, cc_str, rets, ret_noundef, param_attrs, target_str) =
+                    match &block.term {
+                        Term::TailCall { callee, .. } => {
+                            let info = ll_callee_info(module, *callee);
+                            let cc = if info.is_tail { "tailcc " } else { "" };
+                            (
+                                info.is_tail,
+                                cc,
+                                info.rets,
+                                info.ret_noundef,
+                                info.param_attrs,
+                                format!("@{}", info.sym),
+                            )
+                        }
+                        Term::TailCallIndirect {
+                            callee_ptr,
+                            ret_tys,
+                            ..
+                        } => (
+                            true,
+                            "tailcc ",
+                            ret_tys.as_slice(),
+                            false,
+                            &[][..],
+                            format!("{}", op_val(*callee_ptr)),
+                        ),
+                        _ => unreachable!(),
+                    };
+                let must = if func.is_tail && callee_is_tail {
                     "musttail "
                 } else if hoisted_allocas.is_empty() && !caller_has_byval {
                     "tail "
                 } else {
                     ""
                 };
-                let cc_str = if info.is_tail { "tailcc " } else { "" };
-                let ret_lt = ll_ret_type(info.rets)?;
-                let ret_attr = ll_ret_attr(info.rets, info.ret_noundef);
+                let ret_lt = ll_ret_type(rets)?;
+                let ret_attr = ll_ret_attr(rets, ret_noundef);
                 arg_str.clear();
                 for (i, &a) in args.iter().enumerate() {
                     if i > 0 {
@@ -2271,106 +2171,21 @@ pub(super) fn emit_llvm_function(
                     }
                     let aty = func.value_type(a).unwrap();
                     arg_str.push_str(ll_type(aty)?);
-                    format_ll_param_attrs(
-                        aty,
-                        info.param_attrs.get(i).copied().flatten(),
-                        &mut arg_str,
-                    );
+                    format_ll_param_attrs(aty, param_attrs.get(i).copied().flatten(), &mut arg_str);
                     write!(arg_str, " {}", op_val(a)).unwrap();
                 }
-                if info.rets.is_empty() {
-                    writeln!(out, "  {must}call {cc_str}void @{sym}({arg_str})").unwrap();
-                    if emit_lifetimes {
-                        for &(dst, size, _) in &hoisted_allocas {
-                            writeln!(
-                                out,
-                                "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
-                                ll_val(dst)
-                            )
-                            .unwrap();
-                        }
-                    }
+                if rets.is_empty() {
+                    writeln!(out, "  {must}call {cc_str}void {target_str}({arg_str})").unwrap();
+                    emit_lifetime_ends(out, &hoisted_allocas, emit_lifetimes);
                     writeln!(out, "  ret void").unwrap();
                 } else {
                     let res = next_tmp();
                     writeln!(
                         out,
-                        "  {res} = {must}call {cc_str}{ret_attr}{ret_lt} @{sym}({arg_str})"
+                        "  {res} = {must}call {cc_str}{ret_attr}{ret_lt} {target_str}({arg_str})"
                     )
                     .unwrap();
-                    if emit_lifetimes {
-                        for &(dst, size, _) in &hoisted_allocas {
-                            writeln!(
-                                out,
-                                "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
-                                ll_val(dst)
-                            )
-                            .unwrap();
-                        }
-                    }
-                    writeln!(out, "  ret {ret_lt} {res}").unwrap();
-                }
-            }
-            Term::TailCallIndirect {
-                callee_ptr,
-                param_tys: _,
-                ret_tys,
-                args,
-            } => {
-                let caller_has_byval = func
-                    .param_attrs
-                    .iter()
-                    .any(|a| matches!(a, Some(ParamAttr::ByVal { .. })));
-                let must = if func.is_tail {
-                    "musttail "
-                } else if hoisted_allocas.is_empty() && !caller_has_byval {
-                    "tail "
-                } else {
-                    ""
-                };
-                let ret_lt = ll_ret_type(ret_tys)?;
-                let ret_attr = ll_ret_attr(ret_tys, false);
-                arg_str.clear();
-                for (i, &a) in args.iter().enumerate() {
-                    if i > 0 {
-                        arg_str.push_str(", ");
-                    }
-                    let aty = func.value_type(a).unwrap();
-                    arg_str.push_str(ll_type(aty)?);
-                    format_ll_param_attrs(aty, None, &mut arg_str);
-                    write!(arg_str, " {}", op_val(a)).unwrap();
-                }
-                let fp = op_val(*callee_ptr);
-                if ret_tys.is_empty() {
-                    writeln!(out, "  {must}call tailcc void {fp}({arg_str})").unwrap();
-                    if emit_lifetimes {
-                        for &(dst, size, _) in &hoisted_allocas {
-                            writeln!(
-                                out,
-                                "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
-                                ll_val(dst)
-                            )
-                            .unwrap();
-                        }
-                    }
-                    writeln!(out, "  ret void").unwrap();
-                } else {
-                    let res = next_tmp();
-                    writeln!(
-                        out,
-                        "  {res} = {must}call tailcc {ret_attr}{ret_lt} {fp}({arg_str})"
-                    )
-                    .unwrap();
-                    if emit_lifetimes {
-                        for &(dst, size, _) in &hoisted_allocas {
-                            writeln!(
-                                out,
-                                "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {})",
-                                ll_val(dst)
-                            )
-                            .unwrap();
-                        }
-                    }
+                    emit_lifetime_ends(out, &hoisted_allocas, emit_lifetimes);
                     writeln!(out, "  ret {ret_lt} {res}").unwrap();
                 }
             }

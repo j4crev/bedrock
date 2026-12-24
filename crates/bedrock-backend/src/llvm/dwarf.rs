@@ -6,17 +6,11 @@ use bedrock_ir::{
     DebugTypeId, DebugTypeKind, DebugTypeRef, Function, Module, SourceLoc, Type, ValueId,
 };
 
-use super::ll_val;
+use super::{ll_val, write_ll_cbytes};
 
 pub(super) fn escape_md_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
-            out.push(b as char);
-        } else {
-            write!(out, "\\{b:02X}").unwrap();
-        }
-    }
+    write_ll_cbytes(s.as_bytes(), &mut out);
     out
 }
 

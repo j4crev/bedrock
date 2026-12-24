@@ -56,17 +56,7 @@ impl LlvmBackend {
 
         let mut cmd = Command::new(&clang);
         cmd.args([opt_flag, "-fPIC", "-Wno-override-module", "-c", "-x", "ir"]);
-        let target_is_elf = match opts.target.triple.as_deref() {
-            Some(t) => {
-                !t.contains("darwin")
-                    && !t.contains("macos")
-                    && !t.contains("windows")
-                    && !t.contains("msvc")
-                    && !t.contains("wasm")
-            }
-            None => cfg!(target_os = "linux") || cfg!(target_os = "freebsd"),
-        };
-        if opts.opt_level.is_optimized() && target_is_elf {
+        if opts.opt_level.is_optimized() && opts.target.is_elf() {
             cmd.args(["-ffunction-sections", "-fdata-sections"]);
         }
         if let Some(ref triple) = opts.target.triple {
@@ -79,12 +69,7 @@ impl LlvmBackend {
                 cmd.arg(format!("-mcpu={cpu}"));
             }
         }
-        for feat in &opts.target.features {
-            let tf = if feat.starts_with('+') || feat.starts_with('-') {
-                feat.clone()
-            } else {
-                format!("+{feat}")
-            };
+        for tf in opts.target.normalized_features() {
             cmd.args(["-Xclang", "-target-feature", "-Xclang", &tf]);
         }
         if opts.debug_info {
@@ -455,18 +440,43 @@ pub fn verify_llvm_ir(ll_text: &str) -> Result<(), BackendError> {
 }
 
 fn validate_ll_ident(sym: &str) -> Result<(), BackendError> {
-    let bytes = sym.as_bytes();
-    let valid = !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
-    if !valid {
+    if !bedrock_ir::is_valid_ir_symbol(sym) {
         return Err(BackendError::Config(format!(
             "invalid LLVM identifier `{sym}`"
         )));
     }
     Ok(())
+}
+
+/// Returns `(intrinsic_name, f32_vec_ty, bf16_vec_ty)` when `bf16_dot` lowers to a hardware
+/// target intrinsic, or `None` for the portable widening fallback.
+pub(super) fn bf16_dot_intrinsic(
+    mode: Bf16DotMode,
+    ty: Type,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match (mode, ty) {
+        (Bf16DotMode::X86Avx512Bf16 { .. }, Type::V16F32) => Some((
+            "@llvm.x86.avx512bf16.dpbf16ps.512",
+            "<16 x float>",
+            "<32 x bfloat>",
+        )),
+        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V8F32) => Some((
+            "@llvm.x86.avx512bf16.dpbf16ps.256",
+            "<8 x float>",
+            "<16 x bfloat>",
+        )),
+        (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V4F32) => Some((
+            "@llvm.x86.avx512bf16.dpbf16ps.128",
+            "<4 x float>",
+            "<8 x bfloat>",
+        )),
+        (Bf16DotMode::AArch64Bf16, Type::V4F32) => Some((
+            "@llvm.aarch64.neon.bfdot.v4f32.v8bf16",
+            "<4 x float>",
+            "<8 x bfloat>",
+        )),
+        _ => None,
+    }
 }
 
 pub(super) fn format_trap_line(message: &str, loc: Option<&SourceLoc>) -> String {
@@ -641,35 +651,11 @@ pub fn emit_llvm_ir_with_options(
                     }
                     Inst::Bf16Dot { acc, .. } => {
                         let ty = func.value_type(*acc).unwrap();
-                        match (bf16_dot_mode, ty) {
-                            (Bf16DotMode::X86Avx512Bf16 { .. }, Type::V16F32) => {
-                                intrinsics.insert(
-                                    "declare <16 x float> @llvm.x86.avx512bf16.dpbf16ps.512(<16 x float>, <32 x bfloat>, <32 x bfloat>)"
-                                        .to_string(),
-                                );
-                            }
-                            (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V8F32) => {
-                                intrinsics.insert(
-                                    "declare <8 x float> @llvm.x86.avx512bf16.dpbf16ps.256(<8 x float>, <16 x bfloat>, <16 x bfloat>)"
-                                        .to_string(),
-                                );
-                            }
-                            (Bf16DotMode::X86Avx512Bf16 { has_vl: true }, Type::V4F32) => {
-                                intrinsics.insert(
-                                    "declare <4 x float> @llvm.x86.avx512bf16.dpbf16ps.128(<4 x float>, <8 x bfloat>, <8 x bfloat>)"
-                                        .to_string(),
-                                );
-                            }
-                            (Bf16DotMode::AArch64Bf16, Type::V4F32) => {
-                                intrinsics.insert(
-                                    "declare <4 x float> @llvm.aarch64.neon.bfdot.v4f32.v8bf16(<4 x float>, <8 x bfloat>, <8 x bfloat>)"
-                                        .to_string(),
-                                );
-                            }
-                            _ => {
-                                // Portable fallback uses pure inline `fpext` + `fmul` + `fadd`
-                                // (no `@llvm.fma` libcall overhead on non-FMA generic x86-64).
-                            }
+                        if let Some((iname, f32_lt, bf_lt)) = bf16_dot_intrinsic(bf16_dot_mode, ty)
+                        {
+                            intrinsics.insert(format!(
+                                "declare {f32_lt} {iname}({f32_lt}, {bf_lt}, {bf_lt})"
+                            ));
                         }
                     }
                     Inst::VReduceAdd { val, .. } => {
@@ -741,22 +727,7 @@ pub fn emit_llvm_ir_with_options(
                             func_regions[fi].insert(r);
                         }
                     }
-                    Inst::SoaAlloc { .. }
-                    | Inst::SoaFree { .. }
-                    | Inst::SoaLoad { .. }
-                    | Inst::SoaStore { .. }
-                    | Inst::StreamSlice { .. }
-                    | Inst::StreamSoa { .. }
-                    | Inst::StreamRange { .. }
-                    | Inst::StreamMap { .. }
-                    | Inst::StreamFilter { .. }
-                    | Inst::StreamReduce { .. }
-                    | Inst::StreamCountEq { .. }
-                    | Inst::StreamFindEq { .. }
-                    | Inst::StreamFindAny { .. }
-                    | Inst::RegionEnter { .. }
-                    | Inst::RegionAlloc { .. }
-                    | Inst::RegionExit { .. } => {
+                    other if other.is_high_ir() => {
                         return Err(BackendError::Codegen {
                             func: func.name.clone(),
                             message: "unlowered high-level `soa`/`stream`/`region` instruction reached LLVM backend".into(),
@@ -1318,19 +1289,10 @@ pub fn emit_llvm_ir_with_options(
         }
     }
     if !opts.target.features.is_empty() {
-        let normalized: Vec<String> = opts
-            .target
-            .features
-            .iter()
-            .map(|f| {
-                if f.starts_with('+') || f.starts_with('-') {
-                    f.clone()
-                } else {
-                    format!("+{f}")
-                }
-            })
-            .collect();
-        target_attrs.push(format!("\"target-features\"=\"{}\"", normalized.join(",")));
+        target_attrs.push(format!(
+            "\"target-features\"=\"{}\"",
+            opts.target.normalized_features().join(",")
+        ));
     }
     let has_target_attr_group = !target_attrs.is_empty();
 
@@ -1462,48 +1424,23 @@ pub(super) fn format_ll_param_attrs(ty: Type, attr: Option<ParamAttr>, out: &mut
         Some(ParamAttr::SRet { size, align }) => {
             write!(out, " sret([{size} x i8]) align {align} noalias nonnull").unwrap();
         }
-        Some(ParamAttr::NoAlias {
-            readonly,
-            writeonly,
-            nocapture,
-            nonnull,
-            dereferenceable,
-        }) => {
-            out.push_str(" noalias");
-            if readonly {
+        Some(ParamAttr::NoAlias { .. } | ParamAttr::NoCapture { .. }) => {
+            let m = attr.unwrap().ptr_modifiers().unwrap();
+            out.push_str(if m.noalias { " noalias" } else { " nocapture" });
+            if m.readonly {
                 out.push_str(" readonly");
             }
-            if writeonly {
+            if m.writeonly {
                 out.push_str(" writeonly");
             }
-            if nocapture {
+            if m.noalias && m.nocapture {
                 out.push_str(" nocapture");
             }
-            if nonnull {
+            if m.nonnull {
                 out.push_str(" nonnull");
             }
-            if dereferenceable > 0 {
-                write!(out, " dereferenceable({dereferenceable})").unwrap();
-            }
-        }
-        Some(ParamAttr::NoCapture {
-            readonly,
-            writeonly,
-            nonnull,
-            dereferenceable,
-        }) => {
-            out.push_str(" nocapture");
-            if readonly {
-                out.push_str(" readonly");
-            }
-            if writeonly {
-                out.push_str(" writeonly");
-            }
-            if nonnull {
-                out.push_str(" nonnull");
-            }
-            if dereferenceable > 0 {
-                write!(out, " dereferenceable({dereferenceable})").unwrap();
+            if m.dereferenceable > 0 {
+                write!(out, " dereferenceable({})", m.dereferenceable).unwrap();
             }
         }
         Some(ParamAttr::NoUndef) => {
@@ -1614,66 +1551,23 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, dso_local: bool, out: &mut S
     }
 
     if non_empty.len() == 1 {
-        match non_empty[0] {
-            DataInit::Bytes(bytes) => {
-                write!(
-                    out,
-                    "@{} = {linkage}{dso}{tls}{ua}{kind} [{} x i8] c\"",
-                    d.symbol,
-                    bytes.len()
-                )
-                .unwrap();
-                write_ll_cbytes(bytes, out);
-                writeln!(out, "\", align {align}").unwrap();
-                return;
-            }
-            DataInit::Zero(n) => {
-                writeln!(
-                    out,
-                    "@{} = {linkage}{dso}{tls}{ua}{kind} [{n} x i8] zeroinitializer, align {align}",
-                    d.symbol
-                )
-                .unwrap();
-                return;
-            }
-            DataInit::SymAddr { target, addend } => {
-                let expr = format_ll_reloc_expr(module, *target, *addend);
-                writeln!(
-                    out,
-                    "@{} = {linkage}{dso}{tls}{ua}{kind} ptr {expr}, align {align}",
-                    d.symbol
-                )
-                .unwrap();
-                return;
-            }
-        }
+        let (_, typed_val) = format_ll_data_item(module, non_empty[0]);
+        writeln!(
+            out,
+            "@{} = {linkage}{dso}{tls}{ua}{kind} {typed_val}, align {align}",
+            d.symbol
+        )
+        .unwrap();
+        return;
     }
 
     // Multi-item packed literal struct `<{ ... }>` guarantees exact byte layout without hidden padding.
     let mut field_tys = Vec::with_capacity(non_empty.len());
     let mut field_vals = Vec::with_capacity(non_empty.len());
     for item in non_empty {
-        match item {
-            DataInit::Bytes(bytes) => {
-                let ty = format!("[{} x i8]", bytes.len());
-                let mut val = format!("{ty} c\"");
-                write_ll_cbytes(bytes, &mut val);
-                val.push('"');
-                field_tys.push(ty);
-                field_vals.push(val);
-            }
-            DataInit::Zero(n) => {
-                let ty = format!("[{n} x i8]");
-                let val = format!("{ty} zeroinitializer");
-                field_tys.push(ty);
-                field_vals.push(val);
-            }
-            DataInit::SymAddr { target, addend } => {
-                let expr = format_ll_reloc_expr(module, *target, *addend);
-                field_tys.push("ptr".to_string());
-                field_vals.push(format!("ptr {expr}"));
-            }
-        }
+        let (ty, val) = format_ll_data_item(module, item);
+        field_tys.push(ty);
+        field_vals.push(val);
     }
     writeln!(
         out,
@@ -1683,6 +1577,27 @@ fn emit_ll_data_decl(module: &Module, d: &DataDecl, dso_local: bool, out: &mut S
         field_vals.join(", ")
     )
     .unwrap();
+}
+
+fn format_ll_data_item(module: &Module, item: &DataInit) -> (String, String) {
+    match item {
+        DataInit::Bytes(bytes) => {
+            let ty = format!("[{} x i8]", bytes.len());
+            let mut val = format!("{ty} c\"");
+            write_ll_cbytes(bytes, &mut val);
+            val.push('"');
+            (ty, val)
+        }
+        DataInit::Zero(n) => {
+            let ty = format!("[{n} x i8]");
+            let val = format!("{ty} zeroinitializer");
+            (ty, val)
+        }
+        DataInit::SymAddr { target, addend } => {
+            let expr = format_ll_reloc_expr(module, *target, *addend);
+            ("ptr".to_string(), format!("ptr {expr}"))
+        }
+    }
 }
 
 fn format_ll_reloc_expr(module: &Module, target: DataRelocTarget, addend: i64) -> String {

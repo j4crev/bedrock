@@ -342,13 +342,7 @@ impl FactSet {
         }
         // `add nsw base, c` with `base >= 0` and `0 <=s c` (at `v`'s bit width) is provably non-negative.
         if let Some(&(base, c, flags, ty)) = vf.add_const.get(&v) {
-            let signed_max = ty.and_then(|t| match t {
-                Type::I8 | Type::U8 => Some(i8::MAX as u64),
-                Type::I16 | Type::U16 => Some(i16::MAX as u64),
-                Type::I32 | Type::U32 => Some(i32::MAX as u64),
-                Type::I64 | Type::U64 => Some(i64::MAX as u64),
-                _ => None,
-            });
+            let signed_max = ty.and_then(int_signed_max_u64);
             if flags.nsw && signed_max.is_some_and(|m| c <= m) && self.is_non_neg(base, vf) {
                 return true;
             }
@@ -476,43 +470,47 @@ impl FactSet {
             }
         }
         // Dynamic subslice offset: `a = start + i` with `start <=u end`, `end <=u b`, and `i <u (end - start)`.
-        if let Some(&(lhs, rhs)) = vf.add_dyn.get(&a) {
-            let check_subslice = |start: ValueId, idx: ValueId| -> bool {
-                // Direct `end == b` or any `end <=u b` recorded in `ule_ins(b)`.
-                let check_end = |end: ValueId| -> bool {
-                    let Some(subs) = vf.sub_dyn_by_base.get(&end) else {
-                        return false;
-                    };
-                    for &(sub_v, sub_start) in subs {
-                        if sub_start == start
-                            && self.has_ule_shallow(start, end, vf)
-                            && (self.ult.contains(&(idx, vf.canon(sub_v)))
-                                || self.ult_outs(idx).contains(&vf.canon(sub_v))
-                                || self
-                                    .ule_outs(idx)
-                                    .iter()
-                                    .any(|&m| self.ult.contains(&(m, vf.canon(sub_v)))))
-                        {
-                            return true;
-                        }
-                    }
-                    false
+        self.has_subslice_bound(a, b, vf, true)
+    }
+
+    fn has_subslice_bound(&self, a: ValueId, b: ValueId, vf: &ValueFacts, strict: bool) -> bool {
+        let Some(&(lhs, rhs)) = vf.add_dyn.get(&a) else {
+            return false;
+        };
+        let check_subslice = |start: ValueId, off: ValueId| -> bool {
+            let check_end = |end: ValueId| -> bool {
+                let Some(subs) = vf.sub_dyn_by_base.get(&end) else {
+                    return false;
                 };
-                if check_end(b) {
-                    return true;
-                }
-                for &end in self.ule_ins(b) {
-                    if check_end(end) {
+                for &(sub_v, sub_start) in subs {
+                    if sub_start != start || !self.has_ule_shallow(start, end, vf) {
+                        continue;
+                    }
+                    let sub_c = vf.canon(sub_v);
+                    let ok = if strict {
+                        self.ult.contains(&(off, sub_c))
+                            || self.ult_outs(off).contains(&sub_c)
+                            || self
+                                .ule_outs(off)
+                                .iter()
+                                .any(|&m| self.ult.contains(&(m, sub_c)))
+                    } else {
+                        off == sub_c
+                            || self.ule.contains(&(off, sub_c))
+                            || self.ult.contains(&(off, sub_c))
+                    };
+                    if ok {
                         return true;
                     }
                 }
                 false
             };
-            if check_subslice(lhs, rhs) || check_subslice(rhs, lhs) {
+            if check_end(b) {
                 return true;
             }
-        }
-        false
+            self.ule_ins(b).iter().any(|&end| check_end(end))
+        };
+        check_subslice(lhs, rhs) || check_subslice(rhs, lhs)
     }
 
     fn has_ule_shallow(&self, a: ValueId, b: ValueId, vf: &ValueFacts) -> bool {
@@ -556,40 +554,7 @@ impl FactSet {
             }
         }
         // Dynamic subslice end: `a = start + sub_len` with `start <=u end`, `end <=u b`, and `sub_len <=u (end - start)`.
-        if let Some(&(lhs, rhs)) = vf.add_dyn.get(&a) {
-            let check_subslice = |start: ValueId, len_v: ValueId| -> bool {
-                let check_end = |end: ValueId| -> bool {
-                    let Some(subs) = vf.sub_dyn_by_base.get(&end) else {
-                        return false;
-                    };
-                    for &(sub_v, sub_start) in subs {
-                        let sub_c = vf.canon(sub_v);
-                        if sub_start == start
-                            && self.has_ule_shallow(start, end, vf)
-                            && (len_v == sub_c
-                                || self.ule.contains(&(len_v, sub_c))
-                                || self.ult.contains(&(len_v, sub_c)))
-                        {
-                            return true;
-                        }
-                    }
-                    false
-                };
-                if check_end(b) {
-                    return true;
-                }
-                for &end in self.ule_ins(b) {
-                    if check_end(end) {
-                        return true;
-                    }
-                }
-                false
-            };
-            if check_subslice(lhs, rhs) || check_subslice(rhs, lhs) {
-                return true;
-            }
-        }
-        false
+        self.has_subslice_bound(a, b, vf, false)
     }
 
     /// Returns true if `a <s bound` is provable via direct or 1-hop signed facts against constants.
@@ -787,13 +752,28 @@ fn signed_const(ty: Type, v: i128) -> Option<i64> {
     }
 }
 
+fn int_signed_max_u64(ty: Type) -> Option<u64> {
+    match ty {
+        Type::I8 | Type::U8 => Some(i8::MAX as u64),
+        Type::I16 | Type::U16 => Some(i16::MAX as u64),
+        Type::I32 | Type::U32 => Some(i32::MAX as u64),
+        Type::I64 | Type::U64 => Some(i64::MAX as u64),
+        _ => None,
+    }
+}
+
 fn signed_type_max(ty: Type) -> Option<i64> {
     match ty {
-        Type::I8 => Some(i8::MAX as i64),
-        Type::I16 => Some(i16::MAX as i64),
-        Type::I32 => Some(i32::MAX as i64),
-        Type::I64 => Some(i64::MAX),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 => int_signed_max_u64(ty).map(|m| m as i64),
         _ => None,
+    }
+}
+
+fn min_opt_u64(a: Option<&u64>, b: Option<&u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(&x), Some(&y)) => Some(x.min(y)),
+        (Some(&x), None) | (None, Some(&x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -807,34 +787,11 @@ fn incoming_args_for_block(
         if !cfg.reachable[pred] {
             continue;
         }
-        match &func.blocks[pred].term {
-            Term::Br(t) if t.block.0 as usize == target_bi => {
+        func.blocks[pred].term.visit_targets(|t| {
+            if t.block.0 as usize == target_bi {
                 edges.push((pred, t.args.clone()));
             }
-            Term::BrIf {
-                then_target,
-                else_target,
-                ..
-            } => {
-                if then_target.block.0 as usize == target_bi {
-                    edges.push((pred, then_target.args.clone()));
-                }
-                if else_target.block.0 as usize == target_bi {
-                    edges.push((pred, else_target.args.clone()));
-                }
-            }
-            Term::Switch { default, cases, .. } => {
-                if default.block.0 as usize == target_bi {
-                    edges.push((pred, default.args.clone()));
-                }
-                for (_, t) in cases {
-                    if t.block.0 as usize == target_bi {
-                        edges.push((pred, t.args.clone()));
-                    }
-                }
-            }
-            _ => {}
-        }
+        });
     }
     edges
 }
@@ -989,13 +946,7 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                     }
                     let l = vf.canon(lhs);
                     let r = vf.canon(rhs);
-                    let hi = match (vf.max_vals.get(&l), vf.max_vals.get(&r)) {
-                        (Some(&a), Some(&b)) => Some(a.min(b)),
-                        (Some(&a), None) => Some(a),
-                        (None, Some(&b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    if let Some(m) = hi {
+                    if let Some(m) = min_opt_u64(vf.max_vals.get(&l), vf.max_vals.get(&r)) {
                         vf.max_vals.insert(dst, m);
                     }
                 }
@@ -1097,13 +1048,9 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                         if let Some(sb) = bound {
                             vf.select_bounds.insert(dst, sb);
                             if let SelectBound::MinU(a, b) = sb {
-                                let hi = match (vf.max_vals.get(&a), vf.max_vals.get(&b)) {
-                                    (Some(&ha), Some(&hb)) => Some(ha.min(hb)),
-                                    (Some(&ha), None) => Some(ha),
-                                    (None, Some(&hb)) => Some(hb),
-                                    (None, None) => None,
-                                };
-                                if let Some(m) = hi {
+                                if let Some(m) =
+                                    min_opt_u64(vf.max_vals.get(&a), vf.max_vals.get(&b))
+                                {
                                     vf.max_vals.insert(dst, m);
                                 }
                             }

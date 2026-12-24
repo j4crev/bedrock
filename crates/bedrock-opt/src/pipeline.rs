@@ -112,19 +112,7 @@ pub fn lower_pipelines_module(module: &mut Module) {
     }
 }
 
-fn fresh_block_name(used: &mut HashSet<String>, base: String) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut suffix = 0u32;
-    loop {
-        let cand = format!("{base}_{suffix}");
-        if used.insert(cand.clone()) {
-            return cand;
-        }
-        suffix += 1;
-    }
-}
+use crate::fresh_block_name;
 
 fn lower_pipelines_in_func(
     func: &mut Function,
@@ -201,47 +189,20 @@ fn lower_pipelines_in_func(
             }
             // Fast path 2: raw `stream_slice` of integer/ptr scalars + `stream_find_eq` / `stream_find_any`
             // -> pure-IR widened OR-skip SIMD + `ctz` + scalar tail!
-            if let (
-                Source::Slice {
-                    elem,
-                    base,
-                    len,
-                    alias_region,
-                    align,
-                },
-                Sink::FindEq { needle },
-            ) = (&source, &sink)
+            if let Source::Slice {
+                elem,
+                base,
+                len,
+                alias_region,
+                align,
+            } = &source
             {
-                if let Some(spec) = FindSimdSpec::for_elem(*elem) {
-                    lower_auto_simd_find_typed(
-                        func,
-                        &mut used_block_names,
-                        bi,
-                        ii,
-                        dst,
-                        *base,
-                        *len,
-                        &[*needle],
-                        spec,
-                        *alias_region,
-                        *align,
-                        tag,
-                    );
-                    continue;
-                }
-            }
-            if let (
-                Source::Slice {
-                    elem,
-                    base,
-                    len,
-                    alias_region,
-                    align,
-                },
-                Sink::FindAny { needles },
-            ) = (&source, &sink)
-            {
-                if let Some(spec) = FindSimdSpec::for_elem(*elem) {
+                let find_needles: Option<&[ValueId]> = match &sink {
+                    Sink::FindEq { needle } => Some(std::slice::from_ref(needle)),
+                    Sink::FindAny { needles } => Some(needles.as_slice()),
+                    _ => None,
+                };
+                if let (Some(needles), Some(spec)) = (find_needles, FindSimdSpec::for_elem(*elem)) {
                     lower_auto_simd_find_typed(
                         func,
                         &mut used_block_names,
@@ -687,164 +648,96 @@ fn lower_auto_simd_count_u8_widened(
     ));
 
     // w256_body: 4× independent 64B `v64u8` -> `vbitmask` -> `popcnt` with balanced tree sum.
+    let mut w256_insts = Vec::with_capacity(25);
     let qp0 = func.alloc_value(Type::Ptr, None);
-    let qp1 = func.alloc_value(Type::Ptr, None);
-    let qp2 = func.alloc_value(Type::Ptr, None);
-    let qp3 = func.alloc_value(Type::Ptr, None);
-    let qv0 = func.alloc_value(Type::V64U8, None);
-    let qv1 = func.alloc_value(Type::V64U8, None);
-    let qv2 = func.alloc_value(Type::V64U8, None);
-    let qv3 = func.alloc_value(Type::V64U8, None);
-    let qc0 = func.alloc_value(Type::V64U8, None);
-    let qc1 = func.alloc_value(Type::V64U8, None);
-    let qc2 = func.alloc_value(Type::V64U8, None);
-    let qc3 = func.alloc_value(Type::V64U8, None);
-    let qm0 = func.alloc_value(Type::U64, None);
-    let qm1 = func.alloc_value(Type::U64, None);
-    let qm2 = func.alloc_value(Type::U64, None);
-    let qm3 = func.alloc_value(Type::U64, None);
-    let qpc0 = func.alloc_value(Type::U64, None);
-    let qpc1 = func.alloc_value(Type::U64, None);
-    let qpc2 = func.alloc_value(Type::U64, None);
-    let qpc3 = func.alloc_value(Type::U64, None);
+    w256_insts.push(Inst::PtrAdd {
+        dst: qp0,
+        base,
+        offset: w256i,
+        inbounds: true,
+    });
+    let mut qps = [qp0; 4];
+    for (slot, off) in [(1, sixtyfour), (2, c128), (3, c192)] {
+        let p = func.alloc_value(Type::Ptr, None);
+        w256_insts.push(Inst::PtrAdd {
+            dst: p,
+            base: qp0,
+            offset: off,
+            inbounds: true,
+        });
+        qps[slot] = p;
+    }
+    let mut qpcs = [ValueId(0); 4];
+    for lane in 0..4 {
+        let qv = func.alloc_value(Type::V64U8, None);
+        let qc = func.alloc_value(Type::V64U8, None);
+        let qm = func.alloc_value(Type::U64, None);
+        let qpc = func.alloc_value(Type::U64, None);
+        w256_insts.extend([
+            Inst::Load {
+                dst: qv,
+                ty: Type::V64U8,
+                addr: qps[lane],
+                attrs: load_attrs_64,
+            },
+            Inst::Icmp {
+                dst: qc,
+                op: IcmpOp::Eq,
+                lhs: qv,
+                rhs: vneedle64,
+            },
+            Inst::VBitmask { dst: qm, val: qc },
+            Inst::Popcnt { dst: qpc, val: qm },
+        ]);
+        qpcs[lane] = qpc;
+    }
     let qs01 = func.alloc_value(Type::U64, None);
     let qs23 = func.alloc_value(Type::U64, None);
     let qsall = func.alloc_value(Type::U64, None);
     let w256h_next = func.alloc_value(Type::U64, None);
     let w256i_next = func.alloc_value(Type::U64, None);
+    w256_insts.extend([
+        Inst::IntBin {
+            dst: qs01,
+            op: IntBinOp::Add,
+            lhs: qpcs[0],
+            rhs: qpcs[1],
+            flags: IntFlags::NUW,
+        },
+        Inst::IntBin {
+            dst: qs23,
+            op: IntBinOp::Add,
+            lhs: qpcs[2],
+            rhs: qpcs[3],
+            flags: IntFlags::NUW,
+        },
+        Inst::IntBin {
+            dst: qsall,
+            op: IntBinOp::Add,
+            lhs: qs01,
+            rhs: qs23,
+            flags: IntFlags::NUW,
+        },
+        Inst::IntBin {
+            dst: w256h_next,
+            op: IntBinOp::Add,
+            lhs: w256h,
+            rhs: qsall,
+            flags: IntFlags::NUW,
+        },
+        Inst::IntBin {
+            dst: w256i_next,
+            op: IntBinOp::Add,
+            lhs: w256i,
+            rhs: c256,
+            flags: IntFlags::NUW,
+        },
+    ]);
     let w256_body_name = fresh_block_name(used_block_names, format!("pipe{tag}_w256_body"));
     let mut w256_body = Block::with_parts(
         w256_body_name,
         vec![],
-        vec![
-            Inst::PtrAdd {
-                dst: qp0,
-                base,
-                offset: w256i,
-                inbounds: true,
-            },
-            Inst::PtrAdd {
-                dst: qp1,
-                base: qp0,
-                offset: sixtyfour,
-                inbounds: true,
-            },
-            Inst::PtrAdd {
-                dst: qp2,
-                base: qp0,
-                offset: c128,
-                inbounds: true,
-            },
-            Inst::PtrAdd {
-                dst: qp3,
-                base: qp0,
-                offset: c192,
-                inbounds: true,
-            },
-            Inst::Load {
-                dst: qv0,
-                ty: Type::V64U8,
-                addr: qp0,
-                attrs: load_attrs_64,
-            },
-            Inst::Load {
-                dst: qv1,
-                ty: Type::V64U8,
-                addr: qp1,
-                attrs: load_attrs_64,
-            },
-            Inst::Load {
-                dst: qv2,
-                ty: Type::V64U8,
-                addr: qp2,
-                attrs: load_attrs_64,
-            },
-            Inst::Load {
-                dst: qv3,
-                ty: Type::V64U8,
-                addr: qp3,
-                attrs: load_attrs_64,
-            },
-            Inst::Icmp {
-                dst: qc0,
-                op: IcmpOp::Eq,
-                lhs: qv0,
-                rhs: vneedle64,
-            },
-            Inst::Icmp {
-                dst: qc1,
-                op: IcmpOp::Eq,
-                lhs: qv1,
-                rhs: vneedle64,
-            },
-            Inst::Icmp {
-                dst: qc2,
-                op: IcmpOp::Eq,
-                lhs: qv2,
-                rhs: vneedle64,
-            },
-            Inst::Icmp {
-                dst: qc3,
-                op: IcmpOp::Eq,
-                lhs: qv3,
-                rhs: vneedle64,
-            },
-            Inst::VBitmask { dst: qm0, val: qc0 },
-            Inst::VBitmask { dst: qm1, val: qc1 },
-            Inst::VBitmask { dst: qm2, val: qc2 },
-            Inst::VBitmask { dst: qm3, val: qc3 },
-            Inst::Popcnt {
-                dst: qpc0,
-                val: qm0,
-            },
-            Inst::Popcnt {
-                dst: qpc1,
-                val: qm1,
-            },
-            Inst::Popcnt {
-                dst: qpc2,
-                val: qm2,
-            },
-            Inst::Popcnt {
-                dst: qpc3,
-                val: qm3,
-            },
-            Inst::IntBin {
-                dst: qs01,
-                op: IntBinOp::Add,
-                lhs: qpc0,
-                rhs: qpc1,
-                flags: IntFlags::NUW,
-            },
-            Inst::IntBin {
-                dst: qs23,
-                op: IntBinOp::Add,
-                lhs: qpc2,
-                rhs: qpc3,
-                flags: IntFlags::NUW,
-            },
-            Inst::IntBin {
-                dst: qsall,
-                op: IntBinOp::Add,
-                lhs: qs01,
-                rhs: qs23,
-                flags: IntFlags::NUW,
-            },
-            Inst::IntBin {
-                dst: w256h_next,
-                op: IntBinOp::Add,
-                lhs: w256h,
-                rhs: qsall,
-                flags: IntFlags::NUW,
-            },
-            Inst::IntBin {
-                dst: w256i_next,
-                op: IntBinOp::Add,
-                lhs: w256i,
-                rhs: c256,
-                flags: IntFlags::NUW,
-            },
-        ],
+        w256_insts,
         Term::Br(BranchTarget {
             block: w256_loop_id,
             args: vec![w256i_next, w256h_next],
@@ -856,205 +749,154 @@ fn lower_auto_simd_count_u8_widened(
     });
     func.blocks.push(w256_body);
 
-    // w64_loop(wi, whits): overflow-safe `(len - wi) >= 64`
-    let wi = func.alloc_value(Type::U64, None);
-    let whits = func.alloc_value(Type::U64, None);
-    let w64_rem = func.alloc_value(Type::U64, None);
-    let in_w64 = func.alloc_value(Type::Bool, None);
-    let w64_loop_name = fresh_block_name(used_block_names, format!("pipe{tag}_w64_loop"));
-    func.blocks.push(Block::with_parts(
-        w64_loop_name,
-        vec![wi, whits],
-        vec![
-            Inst::IntBin {
-                dst: w64_rem,
-                op: IntBinOp::Sub,
-                lhs: len,
-                rhs: wi,
-                flags: IntFlags::NUW,
+    // w64 and v16 count remainder loops
+    let emit_count_vec_stage = |func: &mut Function,
+                                used_block_names: &mut HashSet<String>,
+                                stage_name: &str,
+                                loop_id: BlockId,
+                                body_id: BlockId,
+                                next_stage_id: BlockId,
+                                vec_ty: Type,
+                                mask_ty: Type,
+                                stride: ValueId,
+                                vneedle: ValueId,
+                                load_attrs: MemAttrs| {
+        let idx = func.alloc_value(Type::U64, None);
+        let hits = func.alloc_value(Type::U64, None);
+        let rem = func.alloc_value(Type::U64, None);
+        let in_loop = func.alloc_value(Type::Bool, None);
+        let lname = fresh_block_name(used_block_names, format!("pipe{tag}_{stage_name}_loop"));
+        func.blocks.push(Block::with_parts(
+            lname,
+            vec![idx, hits],
+            vec![
+                Inst::IntBin {
+                    dst: rem,
+                    op: IntBinOp::Sub,
+                    lhs: len,
+                    rhs: idx,
+                    flags: IntFlags::NUW,
+                },
+                Inst::Icmp {
+                    dst: in_loop,
+                    op: IcmpOp::Uge,
+                    lhs: rem,
+                    rhs: stride,
+                },
+            ],
+            Term::BrIf {
+                cond: in_loop,
+                then_target: BranchTarget {
+                    block: body_id,
+                    args: vec![],
+                },
+                else_target: BranchTarget {
+                    block: next_stage_id,
+                    args: vec![idx, hits],
+                },
             },
-            Inst::Icmp {
-                dst: in_w64,
-                op: IcmpOp::Uge,
-                lhs: w64_rem,
-                rhs: sixtyfour,
-            },
-        ],
-        Term::BrIf {
-            cond: in_w64,
-            then_target: BranchTarget {
-                block: w64_body_id,
-                args: vec![],
-            },
-            else_target: BranchTarget {
-                block: v16_loop_id,
-                args: vec![wi, whits],
-            },
-        },
-    ));
+        ));
 
-    // w64_body: single 64B `v64u8` load -> `icmp eq` -> 64-bit `vbitmask` -> `popcnt`
-    let p0 = func.alloc_value(Type::Ptr, None);
-    let ch64 = func.alloc_value(Type::V64U8, None);
-    let cmp64 = func.alloc_value(Type::V64U8, None);
-    let mask64 = func.alloc_value(Type::U64, None);
-    let pop64 = func.alloc_value(Type::U64, None);
-    let whits_next = func.alloc_value(Type::U64, None);
-    let wi_next = func.alloc_value(Type::U64, None);
-    let w64_body_name = fresh_block_name(used_block_names, format!("pipe{tag}_w64_body"));
-    func.blocks.push(Block::with_parts(
-        w64_body_name,
-        vec![],
-        vec![
+        let addr = func.alloc_value(Type::Ptr, None);
+        let chunk = func.alloc_value(vec_ty, None);
+        let cmp = func.alloc_value(vec_ty, None);
+        let mask = func.alloc_value(mask_ty, None);
+        let pop = func.alloc_value(mask_ty, None);
+        let mut body_insts = vec![
             Inst::PtrAdd {
-                dst: p0,
+                dst: addr,
                 base,
-                offset: wi,
-                inbounds: true,
-            },
-            Inst::Load {
-                dst: ch64,
-                ty: Type::V64U8,
-                addr: p0,
-                attrs: load_attrs_64,
-            },
-            Inst::Icmp {
-                dst: cmp64,
-                op: IcmpOp::Eq,
-                lhs: ch64,
-                rhs: vneedle64,
-            },
-            Inst::VBitmask {
-                dst: mask64,
-                val: cmp64,
-            },
-            Inst::Popcnt {
-                dst: pop64,
-                val: mask64,
-            },
-            Inst::IntBin {
-                dst: whits_next,
-                op: IntBinOp::Add,
-                lhs: whits,
-                rhs: pop64,
-                flags: IntFlags::NONE,
-            },
-            Inst::IntBin {
-                dst: wi_next,
-                op: IntBinOp::Add,
-                lhs: wi,
-                rhs: sixtyfour,
-                flags: IntFlags::NUW,
-            },
-        ],
-        Term::Br(BranchTarget {
-            block: w64_loop_id,
-            args: vec![wi_next, whits_next],
-        }),
-    ));
-
-    // v16_loop(vi, vhits): overflow-safe `(len - vi) >= 16`
-    let vi = func.alloc_value(Type::U64, None);
-    let vhits = func.alloc_value(Type::U64, None);
-    let v16_rem = func.alloc_value(Type::U64, None);
-    let in_vec = func.alloc_value(Type::Bool, None);
-    let v16_loop_name = fresh_block_name(used_block_names, format!("pipe{tag}_v16_loop"));
-    func.blocks.push(Block::with_parts(
-        v16_loop_name,
-        vec![vi, vhits],
-        vec![
-            Inst::IntBin {
-                dst: v16_rem,
-                op: IntBinOp::Sub,
-                lhs: len,
-                rhs: vi,
-                flags: IntFlags::NUW,
-            },
-            Inst::Icmp {
-                dst: in_vec,
-                op: IcmpOp::Uge,
-                lhs: v16_rem,
-                rhs: sixteen,
-            },
-        ],
-        Term::BrIf {
-            cond: in_vec,
-            then_target: BranchTarget {
-                block: v16_body_id,
-                args: vec![],
-            },
-            else_target: BranchTarget {
-                block: tail_loop_id,
-                args: vec![vi, vhits],
-            },
-        },
-    ));
-
-    // v16_body:
-    let vaddr = func.alloc_value(Type::Ptr, None);
-    let chunk = func.alloc_value(Type::V16U8, None);
-    let cmp = func.alloc_value(Type::V16U8, None);
-    let mask = func.alloc_value(Type::I32, None);
-    let pop32 = func.alloc_value(Type::I32, None);
-    let pop16_64 = func.alloc_value(Type::U64, None);
-    let vhits_next = func.alloc_value(Type::U64, None);
-    let vi_next = func.alloc_value(Type::U64, None);
-    let v16_body_name = fresh_block_name(used_block_names, format!("pipe{tag}_v16_body"));
-    func.blocks.push(Block::with_parts(
-        v16_body_name,
-        vec![],
-        vec![
-            Inst::PtrAdd {
-                dst: vaddr,
-                base,
-                offset: vi,
+                offset: idx,
                 inbounds: true,
             },
             Inst::Load {
                 dst: chunk,
-                ty: Type::V16U8,
-                addr: vaddr,
-                attrs: load_attrs_16,
+                ty: vec_ty,
+                addr,
+                attrs: load_attrs,
             },
             Inst::Icmp {
                 dst: cmp,
                 op: IcmpOp::Eq,
                 lhs: chunk,
-                rhs: vneedle16,
+                rhs: vneedle,
             },
             Inst::VBitmask {
                 dst: mask,
                 val: cmp,
             },
             Inst::Popcnt {
-                dst: pop32,
+                dst: pop,
                 val: mask,
             },
-            Inst::Zext {
-                dst: pop16_64,
+        ];
+        let pop64 = if mask_ty == Type::U64 {
+            pop
+        } else {
+            let p64 = func.alloc_value(Type::U64, None);
+            body_insts.push(Inst::Zext {
+                dst: p64,
                 ty: Type::U64,
-                val: pop32,
-            },
+                val: pop,
+            });
+            p64
+        };
+        let hits_next = func.alloc_value(Type::U64, None);
+        let idx_next = func.alloc_value(Type::U64, None);
+        body_insts.extend([
             Inst::IntBin {
-                dst: vhits_next,
+                dst: hits_next,
                 op: IntBinOp::Add,
-                lhs: vhits,
-                rhs: pop16_64,
+                lhs: hits,
+                rhs: pop64,
                 flags: IntFlags::NONE,
             },
             Inst::IntBin {
-                dst: vi_next,
+                dst: idx_next,
                 op: IntBinOp::Add,
-                lhs: vi,
-                rhs: sixteen,
+                lhs: idx,
+                rhs: stride,
                 flags: IntFlags::NUW,
             },
-        ],
-        Term::Br(BranchTarget {
-            block: v16_loop_id,
-            args: vec![vi_next, vhits_next],
-        }),
-    ));
+        ]);
+        let bname = fresh_block_name(used_block_names, format!("pipe{tag}_{stage_name}_body"));
+        func.blocks.push(Block::with_parts(
+            bname,
+            vec![],
+            body_insts,
+            Term::Br(BranchTarget {
+                block: loop_id,
+                args: vec![idx_next, hits_next],
+            }),
+        ));
+    };
+
+    emit_count_vec_stage(
+        func,
+        used_block_names,
+        "w64",
+        w64_loop_id,
+        w64_body_id,
+        v16_loop_id,
+        Type::V64U8,
+        Type::U64,
+        sixtyfour,
+        vneedle64,
+        load_attrs_64,
+    );
+    emit_count_vec_stage(
+        func,
+        used_block_names,
+        "v16",
+        v16_loop_id,
+        v16_body_id,
+        tail_loop_id,
+        Type::V16U8,
+        Type::I32,
+        sixteen,
+        vneedle16,
+        load_attrs_16,
+    );
 
     // tail_loop(ti, thits):
     let ti = func.alloc_value(Type::U64, None);
@@ -1214,27 +1056,7 @@ fn emit_scaled_ptr(
     elem_bytes: u64,
     stride_const: Option<ValueId>,
 ) -> ValueId {
-    let byte_off = if elem_bytes == 1 {
-        idx
-    } else {
-        let prod = func.alloc_value(Type::U64, None);
-        out.push(Inst::IntBin {
-            dst: prod,
-            op: IntBinOp::Mul,
-            lhs: idx,
-            rhs: stride_const.unwrap(),
-            flags: IntFlags::NUW,
-        });
-        prod
-    };
-    let p = func.alloc_value(Type::Ptr, None);
-    out.push(Inst::PtrAdd {
-        dst: p,
-        base,
-        offset: byte_off,
-        inbounds: true,
-    });
-    p
+    crate::emit_elem_addr(func, base, idx, elem_bytes as i64, stride_const, out)
 }
 
 fn emit_ctz_as_u64(
@@ -1258,28 +1080,28 @@ fn emit_ctz_as_u64(
     }
 }
 
-fn emit_vec_eq_any(
+fn emit_eq_any(
     func: &mut Function,
     out: &mut Vec<Inst>,
-    vec_val: ValueId,
-    vneedles: &[ValueId],
-    vec_ty: Type,
+    val: ValueId,
+    needles: &[ValueId],
+    res_ty: Type,
 ) -> ValueId {
-    let mut acc = func.alloc_value(vec_ty, None);
+    let mut acc = func.alloc_value(res_ty, None);
     out.push(Inst::Icmp {
         dst: acc,
         op: IcmpOp::Eq,
-        lhs: vec_val,
-        rhs: vneedles[0],
+        lhs: val,
+        rhs: needles[0],
     });
-    for &vn in &vneedles[1..] {
-        let eq = func.alloc_value(vec_ty, None);
-        let merged = func.alloc_value(vec_ty, None);
+    for &n in &needles[1..] {
+        let eq = func.alloc_value(res_ty, None);
+        let merged = func.alloc_value(res_ty, None);
         out.push(Inst::Icmp {
             dst: eq,
             op: IcmpOp::Eq,
-            lhs: vec_val,
-            rhs: vn,
+            lhs: val,
+            rhs: n,
         });
         out.push(Inst::IntBin {
             dst: merged,
@@ -1293,38 +1115,23 @@ fn emit_vec_eq_any(
     acc
 }
 
+fn emit_vec_eq_any(
+    func: &mut Function,
+    out: &mut Vec<Inst>,
+    vec_val: ValueId,
+    vneedles: &[ValueId],
+    vec_ty: Type,
+) -> ValueId {
+    emit_eq_any(func, out, vec_val, vneedles, vec_ty)
+}
+
 fn emit_scalar_eq_any(
     func: &mut Function,
     out: &mut Vec<Inst>,
     elem: ValueId,
     needles: &[ValueId],
 ) -> ValueId {
-    let mut acc = func.alloc_value(Type::Bool, None);
-    out.push(Inst::Icmp {
-        dst: acc,
-        op: IcmpOp::Eq,
-        lhs: elem,
-        rhs: needles[0],
-    });
-    for &n in &needles[1..] {
-        let eq = func.alloc_value(Type::Bool, None);
-        let merged = func.alloc_value(Type::Bool, None);
-        out.push(Inst::Icmp {
-            dst: eq,
-            op: IcmpOp::Eq,
-            lhs: elem,
-            rhs: n,
-        });
-        out.push(Inst::IntBin {
-            dst: merged,
-            op: IntBinOp::Or,
-            lhs: acc,
-            rhs: eq,
-            flags: IntFlags::NONE,
-        });
-        acc = merged;
-    }
-    acc
+    emit_eq_any(func, out, elem, needles, Type::Bool)
 }
 
 /// Pure-IR auto-SIMD `stream_find_eq` / `stream_find_any` (1..=4 needles) for all integer & pointer
@@ -1742,37 +1549,55 @@ fn lower_auto_simd_find_typed(
         ));
     };
 
-    if spec.unroll == 2 {
-        let m0 = func.alloc_value(wide_mask_ty, None);
-        let hit0 = func.alloc_value(Type::Bool, None);
-        let hit_name = fresh_block_name(used_block_names, format!("find{tag}_u_hit"));
+    let emit_mask_branch = |func: &mut Function,
+                            used_block_names: &mut HashSet<String>,
+                            suffix: &str,
+                            vec_val: ValueId,
+                            then_blk: BlockId,
+                            else_blk: BlockId|
+     -> ValueId {
+        let m = func.alloc_value(wide_mask_ty, None);
+        let hit = func.alloc_value(Type::Bool, None);
+        let name = fresh_block_name(used_block_names, format!("find{tag}_{suffix}"));
         func.blocks.push(Block::with_parts(
-            hit_name,
+            name,
             vec![],
             vec![
                 Inst::VBitmask {
-                    dst: m0,
-                    val: eqs[0],
+                    dst: m,
+                    val: vec_val,
                 },
                 Inst::Icmp {
-                    dst: hit0,
+                    dst: hit,
                     op: IcmpOp::Ne,
-                    lhs: m0,
+                    lhs: m,
                     rhs: c_wide_zero_mask,
                 },
             ],
             Term::BrIf {
-                cond: hit0,
+                cond: hit,
                 then_target: BranchTarget {
-                    block: unroll_hit_ids[0],
+                    block: then_blk,
                     args: vec![],
                 },
                 else_target: BranchTarget {
-                    block: unroll_hit_ids[1],
+                    block: else_blk,
                     args: vec![],
                 },
             },
         ));
+        m
+    };
+
+    if spec.unroll == 2 {
+        let m0 = emit_mask_branch(
+            func,
+            used_block_names,
+            "u_hit",
+            eqs[0],
+            unroll_hit_ids[0],
+            unroll_hit_ids[1],
+        );
         emit_lane_hit_block(func, used_block_names, "u_hit0", None, Some(m0), 0);
         emit_lane_hit_block(
             func,
@@ -1784,98 +1609,30 @@ fn lower_auto_simd_find_typed(
         );
     } else {
         // unroll == 4: binary split (01 vs 23), then (0 vs 1) / (2 vs 3)
-        let m01 = func.alloc_value(wide_mask_ty, None);
-        let in01 = func.alloc_value(Type::Bool, None);
-        let hit_name = fresh_block_name(used_block_names, format!("find{tag}_u_hit"));
-        func.blocks.push(Block::with_parts(
-            hit_name,
-            vec![],
-            vec![
-                Inst::VBitmask {
-                    dst: m01,
-                    val: or01,
-                },
-                Inst::Icmp {
-                    dst: in01,
-                    op: IcmpOp::Ne,
-                    lhs: m01,
-                    rhs: c_wide_zero_mask,
-                },
-            ],
-            Term::BrIf {
-                cond: in01,
-                then_target: BranchTarget {
-                    block: unroll_hit_ids[0],
-                    args: vec![],
-                },
-                else_target: BranchTarget {
-                    block: unroll_hit_ids[1],
-                    args: vec![],
-                },
-            },
-        ));
-        // hit01
-        let m0 = func.alloc_value(wide_mask_ty, None);
-        let is0 = func.alloc_value(Type::Bool, None);
-        let h01_name = fresh_block_name(used_block_names, format!("find{tag}_u_hit01"));
-        func.blocks.push(Block::with_parts(
-            h01_name,
-            vec![],
-            vec![
-                Inst::VBitmask {
-                    dst: m0,
-                    val: eqs[0],
-                },
-                Inst::Icmp {
-                    dst: is0,
-                    op: IcmpOp::Ne,
-                    lhs: m0,
-                    rhs: c_wide_zero_mask,
-                },
-            ],
-            Term::BrIf {
-                cond: is0,
-                then_target: BranchTarget {
-                    block: unroll_hit_ids[2],
-                    args: vec![],
-                },
-                else_target: BranchTarget {
-                    block: unroll_hit_ids[3],
-                    args: vec![],
-                },
-            },
-        ));
-        // hit23
-        let m2 = func.alloc_value(wide_mask_ty, None);
-        let is2 = func.alloc_value(Type::Bool, None);
-        let h23_name = fresh_block_name(used_block_names, format!("find{tag}_u_hit23"));
-        func.blocks.push(Block::with_parts(
-            h23_name,
-            vec![],
-            vec![
-                Inst::VBitmask {
-                    dst: m2,
-                    val: eqs[2],
-                },
-                Inst::Icmp {
-                    dst: is2,
-                    op: IcmpOp::Ne,
-                    lhs: m2,
-                    rhs: c_wide_zero_mask,
-                },
-            ],
-            Term::BrIf {
-                cond: is2,
-                then_target: BranchTarget {
-                    block: unroll_hit_ids[4],
-                    args: vec![],
-                },
-                else_target: BranchTarget {
-                    block: unroll_hit_ids[5],
-                    args: vec![],
-                },
-            },
-        ));
+        let _ = emit_mask_branch(
+            func,
+            used_block_names,
+            "u_hit",
+            or01,
+            unroll_hit_ids[0],
+            unroll_hit_ids[1],
+        );
+        let m0 = emit_mask_branch(
+            func,
+            used_block_names,
+            "u_hit01",
+            eqs[0],
+            unroll_hit_ids[2],
+            unroll_hit_ids[3],
+        );
+        let m2 = emit_mask_branch(
+            func,
+            used_block_names,
+            "u_hit23",
+            eqs[2],
+            unroll_hit_ids[4],
+            unroll_hit_ids[5],
+        );
         emit_lane_hit_block(func, used_block_names, "u_hit0", None, Some(m0), 0);
         emit_lane_hit_block(
             func,
@@ -1903,219 +1660,153 @@ fn lower_auto_simd_find_typed(
         );
     }
 
-    // 4. single_loop(si): single `wide_vec` remainder
-    let after_single_id = narrow_ids.map(|(l, _, _)| l).unwrap_or(tail_loop_id);
-    let si = func.alloc_value(Type::U64, None);
-    let s_rem = func.alloc_value(Type::U64, None);
-    let in_s = func.alloc_value(Type::Bool, None);
-    let s_loop_name = fresh_block_name(used_block_names, format!("find{tag}_s_loop"));
-    func.blocks.push(Block::with_parts(
-        s_loop_name,
-        vec![si],
-        vec![
-            Inst::IntBin {
-                dst: s_rem,
-                op: IntBinOp::Sub,
-                lhs: len,
-                rhs: si,
-                flags: IntFlags::NUW,
-            },
-            Inst::Icmp {
-                dst: in_s,
-                op: IcmpOp::Uge,
-                lhs: s_rem,
-                rhs: c_wide_lanes,
-            },
-        ],
-        Term::BrIf {
-            cond: in_s,
-            then_target: BranchTarget {
-                block: single_body_id,
-                args: vec![],
-            },
-            else_target: BranchTarget {
-                block: after_single_id,
-                args: vec![si],
-            },
-        },
-    ));
-
-    let mut s_insts = Vec::new();
-    let sp = emit_scaled_ptr(func, &mut s_insts, base, si, spec.elem_bytes, stride_const);
-    let sc = func.alloc_value(spec.wide_vec, None);
-    let sm = func.alloc_value(wide_mask_ty, None);
-    let shit = func.alloc_value(Type::Bool, None);
-    let si_next = func.alloc_value(Type::U64, None);
-    s_insts.push(Inst::Load {
-        dst: sc,
-        ty: spec.wide_vec,
-        addr: sp,
-        attrs: wide_load_attrs,
-    });
-    let seq = emit_vec_eq_any(func, &mut s_insts, sc, &vneedles_wide, spec.wide_vec);
-    s_insts.extend([
-        Inst::VBitmask { dst: sm, val: seq },
-        Inst::Icmp {
-            dst: shit,
-            op: IcmpOp::Ne,
-            lhs: sm,
-            rhs: c_wide_zero_mask,
-        },
-        Inst::IntBin {
-            dst: si_next,
-            op: IntBinOp::Add,
-            lhs: si,
-            rhs: c_wide_lanes,
-            flags: IntFlags::NUW,
-        },
-    ]);
-    let s_body_name = fresh_block_name(used_block_names, format!("find{tag}_s_body"));
-    func.blocks.push(Block::with_parts(
-        s_body_name,
-        vec![],
-        s_insts,
-        Term::BrIf {
-            cond: shit,
-            then_target: BranchTarget {
-                block: single_hit_id,
-                args: vec![],
-            },
-            else_target: BranchTarget {
-                block: single_loop_id,
-                args: vec![si_next],
-            },
-        },
-    ));
-
-    let mut sh_insts = Vec::new();
-    let stz = emit_ctz_as_u64(func, &mut sh_insts, sm, wide_mask_ty);
-    let spos = func.alloc_value(Type::U64, None);
-    sh_insts.push(Inst::IntBin {
-        dst: spos,
-        op: IntBinOp::Add,
-        lhs: si,
-        rhs: stz,
-        flags: IntFlags::NUW,
-    });
-    let s_hit_name = fresh_block_name(used_block_names, format!("find{tag}_s_hit"));
-    func.blocks.push(Block::with_parts(
-        s_hit_name,
-        vec![],
-        sh_insts,
-        Term::Br(BranchTarget {
-            block: cont_id,
-            args: vec![spos],
-        }),
-    ));
-
-    // 5. optional narrow_loop(ni): 16B remainder (`v16u8` / `v4i32`)
-    if let (
-        Some((nvec, nmask_ty, c_nlanes, c_nzero, vneedles_narrow)),
-        Some((n_loop_id, n_body_id, n_hit_id)),
-    ) = (narrow_setup, narrow_ids)
-    {
-        let ni = func.alloc_value(Type::U64, None);
-        let n_rem = func.alloc_value(Type::U64, None);
-        let in_n = func.alloc_value(Type::Bool, None);
-        let n_loop_name = fresh_block_name(used_block_names, format!("find{tag}_n_loop"));
+    // 4 & 5. Single wide and optional narrow vector remainder find loops.
+    let emit_vec_find_loop = |func: &mut Function,
+                              used_block_names: &mut HashSet<String>,
+                              stage: &str,
+                              (loop_id, body_id, hit_id): (BlockId, BlockId, BlockId),
+                              next_id: BlockId,
+                              vec_ty: Type,
+                              mask_ty: Type,
+                              c_lanes: ValueId,
+                              c_zero: ValueId,
+                              vneedles: &[ValueId],
+                              load_attrs: MemAttrs| {
+        let idx = func.alloc_value(Type::U64, None);
+        let rem = func.alloc_value(Type::U64, None);
+        let in_loop = func.alloc_value(Type::Bool, None);
+        let loop_name = fresh_block_name(used_block_names, format!("find{tag}_{stage}_loop"));
         func.blocks.push(Block::with_parts(
-            n_loop_name,
-            vec![ni],
+            loop_name,
+            vec![idx],
             vec![
                 Inst::IntBin {
-                    dst: n_rem,
+                    dst: rem,
                     op: IntBinOp::Sub,
                     lhs: len,
-                    rhs: ni,
+                    rhs: idx,
                     flags: IntFlags::NUW,
                 },
                 Inst::Icmp {
-                    dst: in_n,
+                    dst: in_loop,
                     op: IcmpOp::Uge,
-                    lhs: n_rem,
-                    rhs: c_nlanes,
+                    lhs: rem,
+                    rhs: c_lanes,
                 },
             ],
             Term::BrIf {
-                cond: in_n,
+                cond: in_loop,
                 then_target: BranchTarget {
-                    block: n_body_id,
+                    block: body_id,
                     args: vec![],
                 },
                 else_target: BranchTarget {
-                    block: tail_loop_id,
-                    args: vec![ni],
+                    block: next_id,
+                    args: vec![idx],
                 },
             },
         ));
 
-        let mut n_insts = Vec::new();
-        let np = emit_scaled_ptr(func, &mut n_insts, base, ni, spec.elem_bytes, stride_const);
-        let nc = func.alloc_value(nvec, None);
-        let nm = func.alloc_value(nmask_ty, None);
-        let nhit = func.alloc_value(Type::Bool, None);
-        let ni_next = func.alloc_value(Type::U64, None);
-        n_insts.push(Inst::Load {
-            dst: nc,
-            ty: nvec,
-            addr: np,
-            attrs: narrow_load_attrs,
+        let mut b_insts = Vec::new();
+        let ptr = emit_scaled_ptr(func, &mut b_insts, base, idx, spec.elem_bytes, stride_const);
+        let chunk = func.alloc_value(vec_ty, None);
+        let mask = func.alloc_value(mask_ty, None);
+        let hit = func.alloc_value(Type::Bool, None);
+        let idx_next = func.alloc_value(Type::U64, None);
+        b_insts.push(Inst::Load {
+            dst: chunk,
+            ty: vec_ty,
+            addr: ptr,
+            attrs: load_attrs,
         });
-        let neq = emit_vec_eq_any(func, &mut n_insts, nc, &vneedles_narrow, nvec);
-        n_insts.extend([
-            Inst::VBitmask { dst: nm, val: neq },
+        let eq = emit_vec_eq_any(func, &mut b_insts, chunk, vneedles, vec_ty);
+        b_insts.extend([
+            Inst::VBitmask { dst: mask, val: eq },
             Inst::Icmp {
-                dst: nhit,
+                dst: hit,
                 op: IcmpOp::Ne,
-                lhs: nm,
-                rhs: c_nzero,
+                lhs: mask,
+                rhs: c_zero,
             },
             Inst::IntBin {
-                dst: ni_next,
+                dst: idx_next,
                 op: IntBinOp::Add,
-                lhs: ni,
-                rhs: c_nlanes,
+                lhs: idx,
+                rhs: c_lanes,
                 flags: IntFlags::NUW,
             },
         ]);
-        let n_body_name = fresh_block_name(used_block_names, format!("find{tag}_n_body"));
+        let body_name = fresh_block_name(used_block_names, format!("find{tag}_{stage}_body"));
         func.blocks.push(Block::with_parts(
-            n_body_name,
+            body_name,
             vec![],
-            n_insts,
+            b_insts,
             Term::BrIf {
-                cond: nhit,
+                cond: hit,
                 then_target: BranchTarget {
-                    block: n_hit_id,
+                    block: hit_id,
                     args: vec![],
                 },
                 else_target: BranchTarget {
-                    block: n_loop_id,
-                    args: vec![ni_next],
+                    block: loop_id,
+                    args: vec![idx_next],
                 },
             },
         ));
 
-        let mut nh_insts = Vec::new();
-        let ntz = emit_ctz_as_u64(func, &mut nh_insts, nm, nmask_ty);
-        let npos = func.alloc_value(Type::U64, None);
-        nh_insts.push(Inst::IntBin {
-            dst: npos,
+        let mut h_insts = Vec::new();
+        let tz = emit_ctz_as_u64(func, &mut h_insts, mask, mask_ty);
+        let pos = func.alloc_value(Type::U64, None);
+        h_insts.push(Inst::IntBin {
+            dst: pos,
             op: IntBinOp::Add,
-            lhs: ni,
-            rhs: ntz,
+            lhs: idx,
+            rhs: tz,
             flags: IntFlags::NUW,
         });
-        let n_hit_name = fresh_block_name(used_block_names, format!("find{tag}_n_hit"));
+        let hit_name = fresh_block_name(used_block_names, format!("find{tag}_{stage}_hit"));
         func.blocks.push(Block::with_parts(
-            n_hit_name,
+            hit_name,
             vec![],
-            nh_insts,
+            h_insts,
             Term::Br(BranchTarget {
                 block: cont_id,
-                args: vec![npos],
+                args: vec![pos],
             }),
         ));
+    };
+
+    let after_single_id = narrow_ids.map(|(l, _, _)| l).unwrap_or(tail_loop_id);
+    emit_vec_find_loop(
+        func,
+        used_block_names,
+        "s",
+        (single_loop_id, single_body_id, single_hit_id),
+        after_single_id,
+        spec.wide_vec,
+        wide_mask_ty,
+        c_wide_lanes,
+        c_wide_zero_mask,
+        &vneedles_wide,
+        wide_load_attrs,
+    );
+
+    if let (Some((nvec, nmask_ty, c_nlanes, c_nzero, vneedles_narrow)), Some(n_ids)) =
+        (narrow_setup, narrow_ids)
+    {
+        emit_vec_find_loop(
+            func,
+            used_block_names,
+            "n",
+            n_ids,
+            tail_loop_id,
+            nvec,
+            nmask_ty,
+            c_nlanes,
+            c_nzero,
+            &vneedles_narrow,
+            narrow_load_attrs,
+        );
     }
 
     // 6. tail_loop(ti): scalar remainder
@@ -2336,39 +2027,16 @@ fn lower_fused_loop(
         } => {
             let ety = elem.to_type();
             let esz = ety.byte_size().unwrap() as i64;
-            let byte_off = if esz == 1 {
-                idx
-            } else {
-                let stride = func.alloc_value(Type::U64, None);
-                let prod = func.alloc_value(Type::U64, None);
-                func.blocks[cur_bi].insts.push(Inst::IConst {
-                    dst: stride,
-                    ty: Type::U64,
-                    value: esz as i128,
-                });
-                func.blocks[cur_bi].insts.push(Inst::IntBin {
-                    dst: prod,
-                    op: IntBinOp::Mul,
-                    lhs: idx,
-                    rhs: stride,
-                    flags: IntFlags::NUW,
-                });
-                prod
-            };
-            let addr = func.alloc_value(Type::Ptr, None);
+            let mut slice_insts = Vec::new();
+            let addr = crate::emit_elem_addr(func, base, idx, esz, None, &mut slice_insts);
             let loaded = func.alloc_value(ety, None);
-            func.blocks[cur_bi].insts.push(Inst::PtrAdd {
-                dst: addr,
-                base,
-                offset: byte_off,
-                inbounds: true,
-            });
-            func.blocks[cur_bi].insts.push(Inst::Load {
+            slice_insts.push(Inst::Load {
                 dst: loaded,
                 ty: ety,
                 addr,
                 attrs: step_load_attrs(alias_region, align, esz as u32),
             });
+            func.blocks[cur_bi].insts.extend(slice_insts);
             loaded
         }
         Source::Soa {

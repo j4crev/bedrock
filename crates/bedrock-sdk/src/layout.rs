@@ -1,6 +1,4 @@
-use bedrock_ir::{
-    BlockId, FnBuilder, IntBinOp, IntFlags, IrBuilder, MemAttrs, ModuleBuilder, Type, ValueId,
-};
+use bedrock_ir::{BlockId, FnBuilder, IrBuilder, MemAttrs, ModuleBuilder, Type, ValueId};
 use thiserror::Error;
 
 use crate::c_abi::{CAbi, CType};
@@ -52,21 +50,10 @@ pub enum LayoutType {
 impl LayoutType {
     /// Converts a [`CType`] into an equivalent [`LayoutType`].
     pub fn from_c_type(ct: &CType) -> Self {
+        if let Some(t) = ct.as_scalar_ir() {
+            return LayoutType::Scalar(t);
+        }
         match ct {
-            CType::Bool => LayoutType::Scalar(Type::Bool),
-            CType::I8 => LayoutType::Scalar(Type::I8),
-            CType::U8 => LayoutType::Scalar(Type::U8),
-            CType::I16 => LayoutType::Scalar(Type::I16),
-            CType::U16 => LayoutType::Scalar(Type::U16),
-            CType::I32 => LayoutType::Scalar(Type::I32),
-            CType::U32 => LayoutType::Scalar(Type::U32),
-            CType::I64 => LayoutType::Scalar(Type::I64),
-            CType::U64 => LayoutType::Scalar(Type::U64),
-            CType::I128 => LayoutType::Scalar(Type::I128),
-            CType::U128 => LayoutType::Scalar(Type::U128),
-            CType::F32 => LayoutType::Scalar(Type::F32),
-            CType::F64 => LayoutType::Scalar(Type::F64),
-            CType::Ptr => LayoutType::Scalar(Type::Ptr),
             CType::Array(elem, len) => LayoutType::Array(Box::new(Self::from_c_type(elem)), *len),
             CType::Struct(fields) => {
                 LayoutType::Struct(fields.iter().map(Self::from_c_type).collect())
@@ -77,6 +64,7 @@ impl LayoutType {
             CType::Union(fields) => {
                 LayoutType::Union(fields.iter().map(Self::from_c_type).collect())
             }
+            _ => unreachable!(),
         }
     }
 
@@ -143,14 +131,65 @@ pub struct EnumLayout {
 }
 
 fn checked_align_up(offset: u32, align: u32) -> Result<u32, LayoutError> {
-    debug_assert!(align.is_power_of_two());
-    let off = offset as u64;
-    let al = align as u64;
-    let aligned = off
-        .checked_add(al - 1)
-        .map(|x| x & !(al - 1))
+    crate::c_abi::checked_align_up(offset, align).ok_or(LayoutError::SizeOverflow)
+}
+
+fn with_ir_cursor<R>(
+    mb: &mut ModuleBuilder,
+    fb: FnBuilder,
+    block: BlockId,
+    f: impl FnOnce(&mut IrBuilder<'_>) -> R,
+) -> R {
+    let mut b = IrBuilder::new(mb, fb.func_id);
+    b.switch_to_block(block);
+    let out = f(&mut b);
+    let _ = b.finish();
+    out
+}
+
+fn resolve_scalar_struct_field(
+    layout: &StructLayout,
+    field_idx: usize,
+) -> Result<(u32, Type, u32), LayoutError> {
+    let field = layout
+        .fields
+        .get(field_idx)
+        .ok_or(LayoutError::FieldOutOfBounds {
+            index: field_idx,
+            len: layout.fields.len(),
+        })?;
+    let scalar = field
+        .ty
+        .as_scalar()
+        .ok_or(LayoutError::NonScalarField { index: field_idx })?;
+    let align = effective_align(layout.align, field.offset, field.align);
+    Ok((field.offset, scalar, align))
+}
+
+fn resolve_enum_field(
+    layout: &EnumLayout,
+    variant_idx: usize,
+    field_idx: usize,
+) -> Result<(&FieldLayout, u32), LayoutError> {
+    let variant = layout
+        .variants
+        .get(variant_idx)
+        .ok_or(LayoutError::VariantOutOfBounds {
+            index: variant_idx,
+            len: layout.variants.len(),
+        })?;
+    let field = variant
+        .fields
+        .get(field_idx)
+        .ok_or(LayoutError::FieldOutOfBounds {
+            index: field_idx,
+            len: variant.fields.len(),
+        })?;
+    let off = layout
+        .payload_offset
+        .checked_add(field.offset)
         .ok_or(LayoutError::SizeOverflow)?;
-    u32::try_from(aligned).map_err(|_| LayoutError::SizeOverflow)
+    Ok((field, off))
 }
 
 fn effective_align(base_align: u32, offset_or_stride: u32, natural_align: u32) -> u32 {
@@ -513,14 +552,13 @@ impl LayoutEngine {
         size: u32,
         align: u32,
     ) -> ValueId {
-        fb.stack_alloc(mb, block, size.max(1), align.max(1))
+        with_ir_cursor(mb, fb, block, |b| self.alloc_local_ir(b, size, align))
     }
 
     #[deprecated(
         since = "0.1.0",
         note = "use `alloc_struct_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn alloc_struct(
         &self,
         mb: &mut ModuleBuilder,
@@ -528,14 +566,13 @@ impl LayoutEngine {
         block: BlockId,
         layout: &StructLayout,
     ) -> ValueId {
-        self.alloc_local(mb, fb, block, layout.size, layout.align)
+        with_ir_cursor(mb, fb, block, |b| self.alloc_struct_ir(b, layout))
     }
 
     #[deprecated(
         since = "0.1.0",
         note = "use `alloc_array_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn alloc_array(
         &self,
         mb: &mut ModuleBuilder,
@@ -543,11 +580,10 @@ impl LayoutEngine {
         block: BlockId,
         layout: &ArrayLayout,
     ) -> ValueId {
-        self.alloc_local(mb, fb, block, layout.size, layout.align)
+        with_ir_cursor(mb, fb, block, |b| self.alloc_array_ir(b, layout))
     }
 
     #[deprecated(since = "0.1.0", note = "use `alloc_enum_ir` with `IrBuilder` instead")]
-    #[allow(deprecated)]
     pub fn alloc_enum(
         &self,
         mb: &mut ModuleBuilder,
@@ -555,7 +591,7 @@ impl LayoutEngine {
         block: BlockId,
         layout: &EnumLayout,
     ) -> ValueId {
-        self.alloc_local(mb, fb, block, layout.size, layout.align)
+        with_ir_cursor(mb, fb, block, |b| self.alloc_enum_ir(b, layout))
     }
 
     /// Computes `base_ptr + offset`, eliding `ptr_add` when `offset == 0`.
@@ -571,12 +607,9 @@ impl LayoutEngine {
         base_ptr: ValueId,
         offset: u32,
     ) -> ValueId {
-        if offset == 0 {
-            base_ptr
-        } else {
-            let off = fb.iconst(mb, block, Type::U64, offset as i64);
-            fb.ptr_add_inbounds(mb, block, base_ptr, off)
-        }
+        with_ir_cursor(mb, fb, block, |b| {
+            self.byte_offset_ptr_ir(b, base_ptr, offset)
+        })
     }
 
     /// Returns a pointer to field `field_idx` inside a struct at `base_ptr`.
@@ -584,7 +617,6 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `struct_field_ptr_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn field_ptr(
         &self,
         mb: &mut ModuleBuilder,
@@ -594,14 +626,9 @@ impl LayoutEngine {
         layout: &StructLayout,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let field = layout
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: layout.fields.len(),
-            })?;
-        Ok(self.byte_offset_ptr(mb, fb, block, base_ptr, field.offset))
+        with_ir_cursor(mb, fb, block, |b| {
+            self.struct_field_ptr_ir(b, base_ptr, layout, field_idx)
+        })
     }
 
     /// Emits a typed scalar `load` of field `field_idx` from a struct at `base_ptr`.
@@ -609,7 +636,6 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `load_struct_field_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn load_field(
         &self,
         mb: &mut ModuleBuilder,
@@ -619,20 +645,9 @@ impl LayoutEngine {
         layout: &StructLayout,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let field = layout
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: layout.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let ptr = self.byte_offset_ptr(mb, fb, block, base_ptr, field.offset);
-        let align = effective_align(layout.align, field.offset, field.align);
-        Ok(fb.load(mb, block, scalar, ptr, MemAttrs::new().with_align(align)))
+        with_ir_cursor(mb, fb, block, |b| {
+            self.load_struct_field_ir(b, base_ptr, layout, field_idx)
+        })
     }
 
     /// Emits a typed scalar `store` to field `field_idx` of a struct at `base_ptr`.
@@ -640,7 +655,7 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `store_struct_field_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn store_field(
         &self,
         mb: &mut ModuleBuilder,
@@ -651,28 +666,9 @@ impl LayoutEngine {
         field_idx: usize,
         val: ValueId,
     ) -> Result<(), LayoutError> {
-        let field = layout
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: layout.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let ptr = self.byte_offset_ptr(mb, fb, block, base_ptr, field.offset);
-        let align = effective_align(layout.align, field.offset, field.align);
-        fb.store(
-            mb,
-            block,
-            scalar,
-            ptr,
-            val,
-            MemAttrs::new().with_align(align),
-        );
-        Ok(())
+        with_ir_cursor(mb, fb, block, |b| {
+            self.store_struct_field_ir(b, base_ptr, layout, field_idx, val)
+        })
     }
 
     /// Returns a pointer to element `index_u64` inside an array at `base_ptr`.
@@ -686,21 +682,13 @@ impl LayoutEngine {
         layout: &ArrayLayout,
         index_u64: ValueId,
     ) -> ValueId {
-        if layout.stride == 0 {
-            return base_ptr;
-        }
-        let byte_off = if layout.stride == 1 {
-            index_u64
-        } else {
-            let stride = fb.iconst(mb, block, Type::U64, layout.stride as i64);
-            fb.int_bin_with_flags(mb, block, IntBinOp::Mul, index_u64, stride, IntFlags::NUW)
-        };
-        fb.ptr_add_inbounds(mb, block, base_ptr, byte_off)
+        with_ir_cursor(mb, fb, block, |b| {
+            self.elem_ptr_ir(b, base_ptr, layout, index_u64)
+        })
     }
 
     /// Emits a scalar `load` of element `index_u64` from an array at `base_ptr`.
     #[deprecated(since = "0.1.0", note = "use `load_elem_ir` with `IrBuilder` instead")]
-    #[allow(deprecated)]
     pub fn load_elem(
         &self,
         mb: &mut ModuleBuilder,
@@ -710,18 +698,14 @@ impl LayoutEngine {
         layout: &ArrayLayout,
         index_u64: ValueId,
     ) -> Result<ValueId, LayoutError> {
-        let scalar = layout
-            .elem_ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarElement)?;
-        let ptr = self.elem_ptr(mb, fb, block, base_ptr, layout, index_u64);
-        let align = effective_align(layout.align, layout.stride, layout.align);
-        Ok(fb.load(mb, block, scalar, ptr, MemAttrs::new().with_align(align)))
+        with_ir_cursor(mb, fb, block, |b| {
+            self.load_elem_ir(b, base_ptr, layout, index_u64)
+        })
     }
 
     /// Emits a scalar `store` to element `index_u64` of an array at `base_ptr`.
     #[deprecated(since = "0.1.0", note = "use `store_elem_ir` with `IrBuilder` instead")]
-    #[allow(deprecated, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn store_elem(
         &self,
         mb: &mut ModuleBuilder,
@@ -732,21 +716,9 @@ impl LayoutEngine {
         index_u64: ValueId,
         val: ValueId,
     ) -> Result<(), LayoutError> {
-        let scalar = layout
-            .elem_ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarElement)?;
-        let ptr = self.elem_ptr(mb, fb, block, base_ptr, layout, index_u64);
-        let align = effective_align(layout.align, layout.stride, layout.align);
-        fb.store(
-            mb,
-            block,
-            scalar,
-            ptr,
-            val,
-            MemAttrs::new().with_align(align),
-        );
-        Ok(())
+        with_ir_cursor(mb, fb, block, |b| {
+            self.store_elem_ir(b, base_ptr, layout, index_u64, val)
+        })
     }
 
     /// Emits a `memcpy` of `size` bytes from `src_ptr` to `dst_ptr` (no-op for zero-sized types).
@@ -763,11 +735,9 @@ impl LayoutEngine {
         src_ptr: ValueId,
         size: u32,
     ) {
-        if size == 0 {
-            return;
-        }
-        let len = fb.iconst(mb, block, Type::U64, size as i64);
-        fb.memcpy(mb, block, dst_ptr, src_ptr, len);
+        with_ir_cursor(mb, fb, block, |b| {
+            self.copy_aggregate_ir(b, dst_ptr, src_ptr, size)
+        })
     }
 
     /// Zero-initializes `size` bytes at `dst_ptr` via `memset` (no-op for zero-sized types).
@@ -783,12 +753,7 @@ impl LayoutEngine {
         dst_ptr: ValueId,
         size: u32,
     ) {
-        if size == 0 {
-            return;
-        }
-        let zero = fb.iconst(mb, block, Type::U8, 0);
-        let len = fb.iconst(mb, block, Type::U64, size as i64);
-        fb.memset(mb, block, dst_ptr, zero, len);
+        with_ir_cursor(mb, fb, block, |b| self.zero_aggregate_ir(b, dst_ptr, size))
     }
 
     /// Stores the discriminant tag for `variant_idx` into `enum_ptr`.
@@ -796,7 +761,6 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `store_enum_tag_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn store_enum_tag(
         &self,
         mb: &mut ModuleBuilder,
@@ -806,28 +770,9 @@ impl LayoutEngine {
         layout: &EnumLayout,
         variant_idx: usize,
     ) -> Result<(), LayoutError> {
-        if variant_idx >= layout.variants.len() {
-            return Err(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            });
-        }
-        let tag_ptr = self.byte_offset_ptr(mb, fb, block, enum_ptr, layout.tag_offset);
-        let tag_val = fb.iconst(mb, block, layout.tag_type, variant_idx as i64);
-        let tag_align = effective_align(
-            layout.align,
-            layout.tag_offset,
-            layout.tag_type.byte_size().unwrap_or(1),
-        );
-        fb.store(
-            mb,
-            block,
-            layout.tag_type,
-            tag_ptr,
-            tag_val,
-            MemAttrs::new().with_align(tag_align),
-        );
-        Ok(())
+        with_ir_cursor(mb, fb, block, |b| {
+            self.store_enum_tag_ir(b, enum_ptr, layout, variant_idx)
+        })
     }
 
     /// Loads the discriminant tag from `enum_ptr` (ready for `Term::Switch`).
@@ -835,7 +780,6 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `load_enum_tag_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated)]
     pub fn load_enum_tag(
         &self,
         mb: &mut ModuleBuilder,
@@ -844,19 +788,9 @@ impl LayoutEngine {
         enum_ptr: ValueId,
         layout: &EnumLayout,
     ) -> ValueId {
-        let tag_ptr = self.byte_offset_ptr(mb, fb, block, enum_ptr, layout.tag_offset);
-        let tag_align = effective_align(
-            layout.align,
-            layout.tag_offset,
-            layout.tag_type.byte_size().unwrap_or(1),
-        );
-        fb.load(
-            mb,
-            block,
-            layout.tag_type,
-            tag_ptr,
-            MemAttrs::new().with_align(tag_align),
-        )
+        with_ir_cursor(mb, fb, block, |b| {
+            self.load_enum_tag_ir(b, enum_ptr, layout)
+        })
     }
 
     /// Returns a pointer to field `field_idx` inside variant `variant_idx` of `enum_ptr`.
@@ -864,7 +798,7 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `enum_field_ptr_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn enum_field_ptr(
         &self,
         mb: &mut ModuleBuilder,
@@ -875,25 +809,9 @@ impl LayoutEngine {
         variant_idx: usize,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
-        Ok(self.byte_offset_ptr(mb, fb, block, enum_ptr, off))
+        with_ir_cursor(mb, fb, block, |b| {
+            self.enum_field_ptr_ir(b, enum_ptr, layout, variant_idx, field_idx)
+        })
     }
 
     /// Loads scalar field `field_idx` from variant `variant_idx` of `enum_ptr`.
@@ -901,7 +819,7 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `load_enum_field_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn load_enum_field(
         &self,
         mb: &mut ModuleBuilder,
@@ -912,31 +830,9 @@ impl LayoutEngine {
         variant_idx: usize,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
-        let ptr = self.byte_offset_ptr(mb, fb, block, enum_ptr, off);
-        let align = effective_align(layout.align, off, field.align);
-        Ok(fb.load(mb, block, scalar, ptr, MemAttrs::new().with_align(align)))
+        with_ir_cursor(mb, fb, block, |b| {
+            self.load_enum_field_ir(b, enum_ptr, layout, variant_idx, field_idx)
+        })
     }
 
     /// Stores scalar field `field_idx` into variant `variant_idx` of `enum_ptr`.
@@ -944,7 +840,7 @@ impl LayoutEngine {
         since = "0.1.0",
         note = "use `store_enum_field_ir` with `IrBuilder` instead"
     )]
-    #[allow(deprecated, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn store_enum_field(
         &self,
         mb: &mut ModuleBuilder,
@@ -956,39 +852,9 @@ impl LayoutEngine {
         field_idx: usize,
         val: ValueId,
     ) -> Result<(), LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
-        let ptr = self.byte_offset_ptr(mb, fb, block, enum_ptr, off);
-        let align = effective_align(layout.align, off, field.align);
-        fb.store(
-            mb,
-            block,
-            scalar,
-            ptr,
-            val,
-            MemAttrs::new().with_align(align),
-        );
-        Ok(())
+        with_ir_cursor(mb, fb, block, |b| {
+            self.store_enum_field_ir(b, enum_ptr, layout, variant_idx, field_idx, val)
+        })
     }
 
     // --- Ergonomic `IrBuilder` Cursor Helpers ---
@@ -1044,19 +910,8 @@ impl LayoutEngine {
         layout: &StructLayout,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let field = layout
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: layout.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let ptr = self.byte_offset_ptr_ir(b, base_ptr, field.offset);
-        let align = effective_align(layout.align, field.offset, field.align);
+        let (off, scalar, align) = resolve_scalar_struct_field(layout, field_idx)?;
+        let ptr = self.byte_offset_ptr_ir(b, base_ptr, off);
         Ok(b.load_with_attrs(scalar, ptr, MemAttrs::new().with_align(align)))
     }
 
@@ -1069,19 +924,8 @@ impl LayoutEngine {
         field_idx: usize,
         val: ValueId,
     ) -> Result<(), LayoutError> {
-        let field = layout
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: layout.fields.len(),
-            })?;
-        let scalar = field
-            .ty
-            .as_scalar()
-            .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let ptr = self.byte_offset_ptr_ir(b, base_ptr, field.offset);
-        let align = effective_align(layout.align, field.offset, field.align);
+        let (off, scalar, align) = resolve_scalar_struct_field(layout, field_idx)?;
+        let ptr = self.byte_offset_ptr_ir(b, base_ptr, off);
         b.store_with_attrs(scalar, ptr, val, MemAttrs::new().with_align(align));
         Ok(())
     }
@@ -1288,24 +1132,7 @@ impl LayoutEngine {
         variant_idx: usize,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
+        let (_, off) = resolve_enum_field(layout, variant_idx, field_idx)?;
         Ok(self.byte_offset_ptr_ir(b, enum_ptr, off))
     }
 
@@ -1317,28 +1144,11 @@ impl LayoutEngine {
         variant_idx: usize,
         field_idx: usize,
     ) -> Result<ValueId, LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
+        let (field, off) = resolve_enum_field(layout, variant_idx, field_idx)?;
         let scalar = field
             .ty
             .as_scalar()
             .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
         let ptr = self.byte_offset_ptr_ir(b, enum_ptr, off);
         let align = effective_align(layout.align, off, field.align);
         Ok(b.load_with_attrs(scalar, ptr, MemAttrs::new().with_align(align)))
@@ -1353,28 +1163,11 @@ impl LayoutEngine {
         field_idx: usize,
         val: ValueId,
     ) -> Result<(), LayoutError> {
-        let variant = layout
-            .variants
-            .get(variant_idx)
-            .ok_or(LayoutError::VariantOutOfBounds {
-                index: variant_idx,
-                len: layout.variants.len(),
-            })?;
-        let field = variant
-            .fields
-            .get(field_idx)
-            .ok_or(LayoutError::FieldOutOfBounds {
-                index: field_idx,
-                len: variant.fields.len(),
-            })?;
+        let (field, off) = resolve_enum_field(layout, variant_idx, field_idx)?;
         let scalar = field
             .ty
             .as_scalar()
             .ok_or(LayoutError::NonScalarField { index: field_idx })?;
-        let off = layout
-            .payload_offset
-            .checked_add(field.offset)
-            .ok_or(LayoutError::SizeOverflow)?;
         let ptr = self.byte_offset_ptr_ir(b, enum_ptr, off);
         let align = effective_align(layout.align, off, field.align);
         b.store_with_attrs(scalar, ptr, val, MemAttrs::new().with_align(align));
@@ -1490,7 +1283,7 @@ mod tests {
             .load_enum_field(&mut mb, fb, case_pair, slot, &el, 1, 1)
             .unwrap();
         let b64 = fb.sext(&mut mb, case_pair, Type::I64, b);
-        let sum = fb.int_bin(&mut mb, case_pair, IntBinOp::Add, a, b64);
+        let sum = fb.int_bin(&mut mb, case_pair, bedrock_ir::IntBinOp::Add, a, b64);
         fb.terminate(&mut mb, case_pair, Term::Ret(vec![sum]));
 
         let module = mb.finish();

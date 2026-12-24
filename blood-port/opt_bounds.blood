@@ -112,12 +112,13 @@ priv fn record_bool_fact(
     }
 }
 
-priv fn check_subslice_ult(
+priv fn check_subslice_bound(
     facts: BoundsFacts,
     a: ValueId,
     b: ValueId,
     add_dyn: Map<ValueId, (ValueId, ValueId)>,
     sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
+    strict: bool,
 ) -> bool {
     if add_dyn.get_cloned(a) is .Some((x, y)) {
         for entry in sub_dyn {
@@ -126,36 +127,13 @@ priv fn check_subslice_ult(
             if !end_le_b { continue }
             let st_le_end = st == end_v || facts.ule.contains(pair_key(st, end_v))
             if !st_le_end { continue }
-            if st == x && facts.ult.contains(pair_key(y, sub_v)) {
-                return true
-            }
-            if st == y && facts.ult.contains(pair_key(x, sub_v)) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn check_subslice_ule(
-    facts: BoundsFacts,
-    a: ValueId,
-    b: ValueId,
-    add_dyn: Map<ValueId, (ValueId, ValueId)>,
-    sub_dyn: Vec<(ValueId, ValueId, ValueId)>,
-) -> bool {
-    if add_dyn.get_cloned(a) is .Some((x, y)) {
-        for entry in sub_dyn {
-            let (end_v, sub_v, st) = entry
-            let end_le_b = end_v == b || facts.ule.contains(pair_key(end_v, b))
-            if !end_le_b { continue }
-            let st_le_end = st == end_v || facts.ule.contains(pair_key(st, end_v))
-            if !st_le_end { continue }
-            if st == x && (y == sub_v || facts.ule.contains(pair_key(y, sub_v))) {
-                return true
-            }
-            if st == y && (x == sub_v || facts.ule.contains(pair_key(x, sub_v))) {
-                return true
+            let other: Option<ValueId> = if st == x { .Some(y) } else if st == y { .Some(x) } else { .None }
+            if other is .Some(o) {
+                if strict {
+                    if facts.ult.contains(pair_key(o, sub_v)) { return true }
+                } else if o == sub_v || facts.ule.contains(pair_key(o, sub_v)) {
+                    return true
+                }
             }
         }
     }
@@ -175,7 +153,7 @@ priv fn is_icmp_provably_false(
     match op {
         .Uge => {
             // False iff lhs <u rhs
-            if facts.ult.contains(pair_key(lhs, rhs)) || check_subslice_ult(facts, lhs, rhs, add_dyn, sub_dyn) { return true }
+            if facts.ult.contains(pair_key(lhs, rhs)) || check_subslice_bound(facts, lhs, rhs, add_dyn, sub_dyn, true) { return true }
             if const_u64.get_cloned(lhs) is .Some(lv) {
                 if lv == 0u64 && facts.nonzero.contains(rhs) { return true }
             }
@@ -183,11 +161,11 @@ priv fn is_icmp_provably_false(
         }
         .Ugt => {
             // False iff lhs <=u rhs
-            lhs == rhs || facts.ule.contains(pair_key(lhs, rhs)) || check_subslice_ule(facts, lhs, rhs, add_dyn, sub_dyn)
+            lhs == rhs || facts.ule.contains(pair_key(lhs, rhs)) || check_subslice_bound(facts, lhs, rhs, add_dyn, sub_dyn, false)
         }
         .Ult => {
             // False iff rhs <=u lhs
-            if lhs == rhs || facts.ule.contains(pair_key(rhs, lhs)) || check_subslice_ule(facts, rhs, lhs, add_dyn, sub_dyn) { return true }
+            if lhs == rhs || facts.ule.contains(pair_key(rhs, lhs)) || check_subslice_bound(facts, rhs, lhs, add_dyn, sub_dyn, false) { return true }
             // `x <u 1` is false when `x != 0`
             if const_u64.get_cloned(rhs) is .Some(rv) {
                 if rv == 1u64 && facts.nonzero.contains(lhs) { return true }
@@ -196,7 +174,7 @@ priv fn is_icmp_provably_false(
         }
         .Ule => {
             // False iff rhs <u lhs
-            if facts.ult.contains(pair_key(rhs, lhs)) || check_subslice_ult(facts, rhs, lhs, add_dyn, sub_dyn) { return true }
+            if facts.ult.contains(pair_key(rhs, lhs)) || check_subslice_bound(facts, rhs, lhs, add_dyn, sub_dyn, true) { return true }
             if const_u64.get_cloned(rhs) is .Some(rv) {
                 if rv == 0u64 && facts.nonzero.contains(lhs) { return true }
             }
@@ -398,44 +376,19 @@ pub fn eliminate_redundant_traps(mut m: Module) -> bool {
                     }
                     .Select { dst, cond, on_true, on_false } => {
                         if icmp_def.get_cloned(cond) is .Some((op, l, r)) {
-                            match op {
-                                .Ult | .Ule => {
-                                    if l == on_true && r == on_false {
-                                        let _ = facts.ule.insert(pair_key(dst, l))
-                                        let _ = facts.ule.insert(pair_key(dst, r))
-                                    } else if l == on_false && r == on_true {
-                                        let _ = facts.ule.insert(pair_key(l, dst))
-                                        let _ = facts.ule.insert(pair_key(r, dst))
-                                    }
+                            let is_signed = (op is .Slt) || (op is .Sle) || (op is .Sgt) || (op is .Sge)
+                            let is_lt = (op is .Ult) || (op is .Ule) || (op is .Slt) || (op is .Sle)
+                            let is_gt = (op is .Ugt) || (op is .Uge) || (op is .Sgt) || (op is .Sge)
+                            if is_lt || is_gt {
+                                let is_min = (is_lt && l == on_true && r == on_false) || (is_gt && l == on_false && r == on_true)
+                                let is_max = (is_lt && l == on_false && r == on_true) || (is_gt && l == on_true && r == on_false)
+                                if is_min {
+                                    if is_signed { let _ = facts.sle.insert(pair_key(dst, l)); let _ = facts.sle.insert(pair_key(dst, r)) }
+                                    else { let _ = facts.ule.insert(pair_key(dst, l)); let _ = facts.ule.insert(pair_key(dst, r)) }
+                                } else if is_max {
+                                    if is_signed { let _ = facts.sle.insert(pair_key(l, dst)); let _ = facts.sle.insert(pair_key(r, dst)) }
+                                    else { let _ = facts.ule.insert(pair_key(l, dst)); let _ = facts.ule.insert(pair_key(r, dst)) }
                                 }
-                                .Ugt | .Uge => {
-                                    if l == on_false && r == on_true {
-                                        let _ = facts.ule.insert(pair_key(dst, l))
-                                        let _ = facts.ule.insert(pair_key(dst, r))
-                                    } else if l == on_true && r == on_false {
-                                        let _ = facts.ule.insert(pair_key(l, dst))
-                                        let _ = facts.ule.insert(pair_key(r, dst))
-                                    }
-                                }
-                                .Slt | .Sle => {
-                                    if l == on_true && r == on_false {
-                                        let _ = facts.sle.insert(pair_key(dst, l))
-                                        let _ = facts.sle.insert(pair_key(dst, r))
-                                    } else if l == on_false && r == on_true {
-                                        let _ = facts.sle.insert(pair_key(l, dst))
-                                        let _ = facts.sle.insert(pair_key(r, dst))
-                                    }
-                                }
-                                .Sgt | .Sge => {
-                                    if l == on_false && r == on_true {
-                                        let _ = facts.sle.insert(pair_key(dst, l))
-                                        let _ = facts.sle.insert(pair_key(dst, r))
-                                    } else if l == on_true && r == on_false {
-                                        let _ = facts.sle.insert(pair_key(l, dst))
-                                        let _ = facts.sle.insert(pair_key(r, dst))
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                     }
