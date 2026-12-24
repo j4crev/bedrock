@@ -333,46 +333,86 @@ pub fn lower_regions_module(mut m: Module) {
                     let chunk_sz = m.functions[fi].alloc_value(.U64)
                     m.functions[fi].push_inst(slow_bb, .Select { dst: chunk_sz, cond: is_big, on_true: need_sz, on_false: c_min })
 
+                    let c_al_val: u64 = if al < 8 { 8u64 } else { al }
+                    let alloc_bb = slow_bb
                     let chunk_ptr = m.functions[fi].alloc_value(.Ptr)
                     let custom_alloc: Option<ValueId> = if hooks.get_cloned(reg) is .Some((a, _)) { a } else { .None }
                     if custom_alloc is .Some(afp) {
-                        let c_al = m.functions[fi].alloc_value(.U64)
-                        m.functions[fi].push_inst(slow_bb, .IConst { dst: c_al, ty: .U64, value: Int128.from_u64(if al < 8 { 8u64 } else { al }) })
-                        m.functions[fi].push_inst(slow_bb, .CallIndirect { dsts: [chunk_ptr], callee_ptr: afp, param_tys: [.U64, .U64], param_attrs: [.None, .None], ret_tys: [.Ptr], args: [c_al, chunk_sz] })
+                        // Round custom chunk_sz up to a multiple of c_al_val (required by C11 aligned_alloc),
+                        // and fall back to libc `malloc` if the dynamic hook pointer is NULL.
+                        let c_cal = m.functions[fi].alloc_value(.U64)
+                        m.functions[fi].push_inst(slow_bb, .IConst { dst: c_cal, ty: .U64, value: Int128.from_u64(c_al_val) })
+                        let c_calm1 = m.functions[fi].alloc_value(.U64)
+                        m.functions[fi].push_inst(slow_bb, .IConst { dst: c_calm1, ty: .U64, value: Int128.from_u64(c_al_val - 1u64) })
+                        let c_calmask = m.functions[fi].alloc_value(.U64)
+                        m.functions[fi].push_inst(slow_bb, .IConst { dst: c_calmask, ty: .U64, value: Int128.from_u64(~(c_al_val - 1u64)) })
+                        let r_tmp = m.functions[fi].alloc_value(.U64)
+                        m.functions[fi].push_inst(slow_bb, .IntBin { dst: r_tmp, op: .Add, lhs: chunk_sz, rhs: c_calm1, flags: IntFlags {} })
+                        let r_ovf = m.functions[fi].alloc_value(.Bool)
+                        m.functions[fi].push_inst(slow_bb, .Icmp { dst: r_ovf, op: .Ult, lhs: r_tmp, rhs: chunk_sz })
+                        m.functions[fi].push_inst(slow_bb, .TrapIf { cond: r_ovf, msg: "region_alloc size overflow", loc: .None })
+                        let req_sz = m.functions[fi].alloc_value(.U64)
+                        m.functions[fi].push_inst(slow_bb, .IntBin { dst: req_sz, op: .And, lhs: r_tmp, rhs: c_calmask, flags: IntFlags {} })
+                        chunk_sz = req_sz
+
+                        let hook_null = m.functions[fi].alloc_value(.Ptr)
+                        m.functions[fi].push_inst(slow_bb, .IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() })
+                        let is_null_hook = m.functions[fi].alloc_value(.Bool)
+                        m.functions[fi].push_inst(slow_bb, .Icmp { dst: is_null_hook, op: .Eq, lhs: afp, rhs: hook_null })
+                        let ca_bb = m.functions[fi].add_block("reg_alloc_custom_${seq}")
+                        let la_bb = m.functions[fi].add_block("reg_alloc_libc_${seq}")
+                        let ad_bb = m.functions[fi].add_block("reg_alloc_done_${seq}")
+                        m.functions[fi].blocks[ad_bb.id.to_u64()].params = [chunk_ptr]
+                        m.functions[fi].set_term(slow_bb, .BrIf {
+                            cond: is_null_hook,
+                            then_target: BranchTarget { block: la_bb, args: [] },
+                            else_target: BranchTarget { block: ca_bb, args: [] },
+                            loop_hint: LoopHint {},
+                        })
+                        let cp_c = m.functions[fi].alloc_value(.Ptr)
+                        m.functions[fi].push_inst(ca_bb, .CallIndirect { dsts: [cp_c], callee_ptr: afp, param_tys: [.U64, .U64], param_attrs: [.None, .None], ret_tys: [.Ptr], args: [c_cal, chunk_sz] })
+                        m.functions[fi].set_term(ca_bb, .Br { target: BranchTarget { block: ad_bb, args: [cp_c] }, loop_hint: LoopHint {} })
+                        let cp_l = m.functions[fi].alloc_value(.Ptr)
+                        m.functions[fi].push_inst(la_bb, .Call { dsts: [cp_l], callee: malloc_callee, args: [chunk_sz], arg_attrs: [] })
+                        m.functions[fi].set_term(la_bb, .Br { target: BranchTarget { block: ad_bb, args: [cp_l] }, loop_hint: LoopHint {} })
+                        alloc_bb = ad_bb
                     } else {
                         m.functions[fi].push_inst(slow_bb, .Call { dsts: [chunk_ptr], callee: malloc_callee, args: [chunk_sz], arg_attrs: [] })
                     }
                     let s_null = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .IConst { dst: s_null, ty: .Ptr, value: Int128.zero() })
+                    m.functions[fi].push_inst(alloc_bb, .IConst { dst: s_null, ty: .Ptr, value: Int128.zero() })
                     let s_oom = m.functions[fi].alloc_value(.Bool)
-                    m.functions[fi].push_inst(slow_bb, .Icmp { dst: s_oom, op: .Eq, lhs: chunk_ptr, rhs: s_null })
-                    m.functions[fi].push_inst(slow_bb, .TrapIf { cond: s_oom, msg: "region_alloc out of memory", loc: .None })
+                    m.functions[fi].push_inst(alloc_bb, .Icmp { dst: s_oom, op: .Eq, lhs: chunk_ptr, rhs: s_null })
+                    m.functions[fi].push_inst(alloc_bb, .TrapIf { cond: s_oom, msg: "region_alloc out of memory", loc: .None })
 
                     // Link chunk: `chunk[0] = old_head; hdr[0] = chunk`.
                     let old_head = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .Load { dst: old_head, ty: .Ptr, addr: reg, attrs: MemAttrs { align: 8 } })
-                    m.functions[fi].push_inst(slow_bb, .Store { ty: .Ptr, addr: chunk_ptr, val: old_head, attrs: MemAttrs { align: 8 } })
-                    m.functions[fi].push_inst(slow_bb, .Store { ty: .Ptr, addr: reg, val: chunk_ptr, attrs: MemAttrs { align: 8 } })
+                    m.functions[fi].push_inst(alloc_bb, .Load { dst: old_head, ty: .Ptr, addr: reg, attrs: MemAttrs { align: 8 } })
+                    m.functions[fi].push_inst(alloc_bb, .Store { ty: .Ptr, addr: chunk_ptr, val: old_head, attrs: MemAttrs { align: 8 } })
+                    m.functions[fi].push_inst(alloc_bb, .Store { ty: .Ptr, addr: reg, val: chunk_ptr, attrs: MemAttrs { align: 8 } })
 
                     let data_start = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .PtrAdd { dst: data_start, base: chunk_ptr, offset: c8, inbounds: true })
+                    m.functions[fi].push_inst(alloc_bb, .PtrAdd { dst: data_start, base: chunk_ptr, offset: c8, inbounds: true })
                     let ds_i = m.functions[fi].alloc_value(.U64)
-                    m.functions[fi].push_inst(slow_bb, .PtrToInt { dst: ds_i, dst_ty: .U64, src: data_start })
+                    m.functions[fi].push_inst(alloc_bb, .PtrToInt { dst: ds_i, dst_ty: .U64, src: data_start })
                     let s_al_t = m.functions[fi].alloc_value(.U64)
-                    m.functions[fi].push_inst(slow_bb, .IntBin { dst: s_al_t, op: .Add, lhs: ds_i, rhs: c_am1, flags: IntFlags {} })
+                    m.functions[fi].push_inst(alloc_bb, .IntBin { dst: s_al_t, op: .Add, lhs: ds_i, rhs: c_am1, flags: IntFlags {} })
                     let s_al_i = m.functions[fi].alloc_value(.U64)
-                    m.functions[fi].push_inst(slow_bb, .IntBin { dst: s_al_i, op: .And, lhs: s_al_t, rhs: c_mask, flags: IntFlags {} })
+                    m.functions[fi].push_inst(alloc_bb, .IntBin { dst: s_al_i, op: .And, lhs: s_al_t, rhs: c_mask, flags: IntFlags {} })
+                    let s_al_ovf = m.functions[fi].alloc_value(.Bool)
+                    m.functions[fi].push_inst(alloc_bb, .Icmp { dst: s_al_ovf, op: .Ult, lhs: s_al_i, rhs: ds_i })
+                    m.functions[fi].push_inst(alloc_bb, .TrapIf { cond: s_al_ovf, msg: "region_alloc pointer alignment overflow", loc: .None })
                     let s_al_delta = m.functions[fi].alloc_value(.U64)
-                    m.functions[fi].push_inst(slow_bb, .IntBin { dst: s_al_delta, op: .Sub, lhs: s_al_i, rhs: ds_i, flags: IntFlags {} })
+                    m.functions[fi].push_inst(alloc_bb, .IntBin { dst: s_al_delta, op: .Sub, lhs: s_al_i, rhs: ds_i, flags: IntFlags {} })
                     let slow_res = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .PtrAdd { dst: slow_res, base: data_start, offset: s_al_delta, inbounds: true })
+                    m.functions[fi].push_inst(alloc_bb, .PtrAdd { dst: slow_res, base: data_start, offset: s_al_delta, inbounds: true })
                     let s_nxt_p = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .PtrAdd { dst: s_nxt_p, base: slow_res, offset: size, inbounds: true })
+                    m.functions[fi].push_inst(alloc_bb, .PtrAdd { dst: s_nxt_p, base: slow_res, offset: size, inbounds: true })
                     let s_end_p = m.functions[fi].alloc_value(.Ptr)
-                    m.functions[fi].push_inst(slow_bb, .PtrAdd { dst: s_end_p, base: chunk_ptr, offset: chunk_sz, inbounds: true })
-                    m.functions[fi].push_inst(slow_bb, .Store { ty: .Ptr, addr: p_cur, val: s_nxt_p, attrs: MemAttrs { align: 8 } })
-                    m.functions[fi].push_inst(slow_bb, .Store { ty: .Ptr, addr: p_end, val: s_end_p, attrs: MemAttrs { align: 8 } })
-                    m.functions[fi].set_term(slow_bb, .Br { target: BranchTarget { block: join_bb, args: [slow_res] }, loop_hint: LoopHint {} })
+                    m.functions[fi].push_inst(alloc_bb, .PtrAdd { dst: s_end_p, base: chunk_ptr, offset: chunk_sz, inbounds: true })
+                    m.functions[fi].push_inst(alloc_bb, .Store { ty: .Ptr, addr: p_cur, val: s_nxt_p, attrs: MemAttrs { align: 8 } })
+                    m.functions[fi].push_inst(alloc_bb, .Store { ty: .Ptr, addr: p_end, val: s_end_p, attrs: MemAttrs { align: 8 } })
+                    m.functions[fi].set_term(alloc_bb, .Br { target: BranchTarget { block: join_bb, args: [slow_res] }, loop_hint: LoopHint {} })
                 }
                 .RegionExit { reg } => {
                     let loop_bb = m.functions[fi].add_block("reg_free_hdr_${seq}")
@@ -387,6 +427,10 @@ pub fn lower_regions_module(mut m: Module) {
 
                     let head_p = m.functions[fi].alloc_value(.Ptr)
                     prefix_i.push(.Load { dst: head_p, ty: .Ptr, addr: reg, attrs: MemAttrs { align: 8 } }); prefix_l.push(.None)
+                    // Clear `hdr[0] = null` before freeing chunks to prevent any double-free hazard.
+                    let zero_head = m.functions[fi].alloc_value(.Ptr)
+                    prefix_i.push(.IConst { dst: zero_head, ty: .Ptr, value: Int128.zero() }); prefix_l.push(.None)
+                    prefix_i.push(.Store { ty: .Ptr, addr: reg, val: zero_head, attrs: MemAttrs { align: 8 } }); prefix_l.push(.None)
                     m.functions[fi].blocks[bi].insts = move prefix_i
                     m.functions[fi].blocks[bi].inst_locs = move prefix_l
                     m.functions[fi].blocks[bi].term = .Br { target: BranchTarget { block: loop_bb, args: [head_p] }, loop_hint: LoopHint {} }
@@ -408,11 +452,26 @@ pub fn lower_regions_module(mut m: Module) {
                     m.functions[fi].push_inst(step_bb, .Load { dst: next_node, ty: .Ptr, addr: cur_node, attrs: MemAttrs { align: 8 } })
                     let custom_free: Option<ValueId> = if hooks.get_cloned(reg) is .Some((_, d)) { d } else { .None }
                     if custom_free is .Some(ffp) {
-                        m.functions[fi].push_inst(step_bb, .CallIndirect { dsts: [], callee_ptr: ffp, param_tys: [.Ptr], param_attrs: [.None], ret_tys: [], args: [cur_node] })
+                        let f_null = m.functions[fi].alloc_value(.Ptr)
+                        m.functions[fi].push_inst(step_bb, .IConst { dst: f_null, ty: .Ptr, value: Int128.zero() })
+                        let is_null_f = m.functions[fi].alloc_value(.Bool)
+                        m.functions[fi].push_inst(step_bb, .Icmp { dst: is_null_f, op: .Eq, lhs: ffp, rhs: f_null })
+                        let cf_bb = m.functions[fi].add_block("reg_free_custom_${seq}")
+                        let lf_bb = m.functions[fi].add_block("reg_free_libc_${seq}")
+                        m.functions[fi].set_term(step_bb, .BrIf {
+                            cond: is_null_f,
+                            then_target: BranchTarget { block: lf_bb, args: [] },
+                            else_target: BranchTarget { block: cf_bb, args: [] },
+                            loop_hint: LoopHint {},
+                        })
+                        m.functions[fi].push_inst(cf_bb, .CallIndirect { dsts: [], callee_ptr: ffp, param_tys: [.Ptr], param_attrs: [.None], ret_tys: [], args: [cur_node] })
+                        m.functions[fi].set_term(cf_bb, .Br { target: BranchTarget { block: loop_bb, args: [next_node] }, loop_hint: LoopHint {} })
+                        m.functions[fi].push_inst(lf_bb, .Call { dsts: [], callee: free_callee, args: [cur_node], arg_attrs: [] })
+                        m.functions[fi].set_term(lf_bb, .Br { target: BranchTarget { block: loop_bb, args: [next_node] }, loop_hint: LoopHint {} })
                     } else {
                         m.functions[fi].push_inst(step_bb, .Call { dsts: [], callee: free_callee, args: [cur_node], arg_attrs: [] })
+                        m.functions[fi].set_term(step_bb, .Br { target: BranchTarget { block: loop_bb, args: [next_node] }, loop_hint: LoopHint {} })
                     }
-                    m.functions[fi].set_term(step_bb, .Br { target: BranchTarget { block: loop_bb, args: [next_node] }, loop_hint: LoopHint {} })
                 }
                 _ => {}
             }

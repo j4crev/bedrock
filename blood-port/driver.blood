@@ -91,6 +91,24 @@ pub fn find_llvm_profdata() -> str needs { std.sys.Env, std.sys.Fs } fails { Dri
     fail DriverError { code: "E_NO_PROFDATA", message: "could not locate `llvm-profdata` on PATH" }
 }
 
+priv fn safe_tool_path(p: str) -> str {
+    if p.starts_with("-") || p.starts_with("@") {
+        "./$p"
+    } else {
+        p.clone()
+    }
+}
+
+/// Validates BuildOptions target/linker fields to block CLI flag, linker-path, and LLVM IR injection.
+pub fn validate_build_options(opts: BuildOptions) fails { IrError } {
+    validate_target_options(opts.target_triple, opts.cpu, opts.features)?
+    if opts.linker is .Some(lk) {
+        if lk != "default" && lk != "clang" {
+            validate_linker_name(lk)?
+        }
+    }
+}
+
 /// Merges `.profraw` PGO profiles into a `.profdata` file via `llvm-profdata merge`.
 pub fn merge_pgo_profiles(inputs: Vec<str>, output_profdata: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DriverError } {
     if inputs.is_empty() { fail DriverError { code: "E_INVALID_ARG", message: "no .profraw inputs provided", } }
@@ -98,7 +116,7 @@ pub fn merge_pgo_profiles(inputs: Vec<str>, output_profdata: str) needs { std.sy
     let cmd = std.sys.command(tool)
     cmd.args.push("merge")
     cmd.args.push("-output=${output_profdata}")
-    for inp in inputs { cmd.args.push(inp.clone()) }
+    for inp in inputs { cmd.args.push(safe_tool_path(inp)) }
     run_tool(cmd, "llvm-profdata")?
 }
 
@@ -115,6 +133,7 @@ pub fn pipeline_emit_ir(src: str, optimize: bool) -> str fails { IrError } {
 
 /// Parses, verifies, lowers High-IR (and optimizes if enabled), and emits LLVM `.ll` text.
 pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fails { IrError } {
+    validate_build_options(opts)?
     let m = parse_module(src)?
     verify_module(m)?
     if opts.optimize {
@@ -128,7 +147,7 @@ pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fail
         target_triple: opts.target_triple.clone(),
         debug_info: opts.debug_info,
         dso_local: opts.output_kind is .Executable,
-    })
+    })?
 }
 
 pub fn pipeline_emit_llvm(src: str, module_name: str, optimize: bool) -> str fails { IrError } {
@@ -217,13 +236,15 @@ priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_
         else { args.push("-march=$cpu") }
     }
     for feat in opts.features {
-        if feat.starts_with("-") {
-            args.push("-mno-${feat[1..feat.len()].clone()}")
-        } else if feat.starts_with("+") {
-            args.push("-m${feat[1..feat.len()].clone()}")
+        let tf = if feat.starts_with("-") || feat.starts_with("+") {
+            feat.clone()
         } else {
-            args.push("-m$feat")
+            "+$feat"
         }
+        args.push("-Xclang")
+        args.push("-target-feature")
+        args.push("-Xclang")
+        args.push(tf)
     }
 }
 
@@ -316,6 +337,7 @@ pub fn build_modules_native(
     if inputs.is_empty() {
         fail DriverError { code: "E_INVALID_ARG", message: "at least one module is required" }
     }
+    validate_build_options(opts)?
 
     // 1. Parse and verify every module, then run cross-module link verification.
     let parsed_mods: Vec<Module> = []
@@ -349,7 +371,7 @@ pub fn build_modules_native(
             x86_bf16_dot,
             x86_bf16_dot_vl,
             arm_bf16_dot,
-        })
+        })?
         ll_texts.push((mname.clone(), ll))
     }
 
@@ -424,11 +446,12 @@ pub fn build_modules_native(
             obj_paths.push(hp)
             cached += 1
         } else {
-            let ll_path = std.path.join(tmp.path(), "mod_${i}_${mname}.ll")
+            let safe_mname = sanitize_filename_component(mname)
+            let ll_path = std.path.join(tmp.path(), "mod_${i}_${safe_mname}.ll")
             let obj_path = if (opts.output_kind is .Object) && ll_texts.len() == 1 {
                 output_path.clone()
             } else {
-                std.path.join(tmp.path(), "mod_${i}_${mname}.o")
+                std.path.join(tmp.path(), "mod_${i}_${safe_mname}.o")
             }
             write_llvm_file(ll_path, ll)?
             let cmd = std.sys.command(clang)
@@ -460,7 +483,8 @@ pub fn build_modules_native(
             let (src_o, dst_o) = pair
             let copied = try {
                 let bytes = std.sys.Fs.read(src_o)?
-                std.sys.Fs.write(dst_o, bytes)?
+                // Exclusive temp file + atomic rename prevents symlink overwrites & partial-read races.
+                std.sys.Fs.write_atomic(dst_o, bytes.view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false
@@ -483,11 +507,12 @@ pub fn build_modules_native(
             }
         }
         .StaticLib => {
+            let _ = try { std.sys.Fs.remove(output_path)?; true } catch { std.sys.IoError { .. } => false }
             let ar = find_archiver(opts.lto)
             let ar_cmd = std.sys.command(ar)
             ar_cmd.args.push("rcs")
-            ar_cmd.args.push(output_path.clone())
-            for op in obj_paths { ar_cmd.args.push(op.clone()) }
+            ar_cmd.args.push(safe_tool_path(output_path))
+            for op in obj_paths { ar_cmd.args.push(safe_tool_path(op)) }
             run_tool(ar_cmd, ar)?
         }
         .Executable | .SharedLib => {
@@ -497,9 +522,11 @@ pub fn build_modules_native(
             let using_lld = false
             let using_mold = false
             if opts.linker is .Some(lk) {
-                ld.args.push("-fuse-ld=$lk")
-                using_lld = lk == "lld"
-                using_mold = lk == "mold"
+                if lk != "default" && lk != "clang" {
+                    ld.args.push("-fuse-ld=$lk")
+                    using_lld = lk == "lld"
+                    using_mold = lk == "mold"
+                }
             } else if target_is_elf(opts) {
                 if !(opts.lto is .None) {
                     if std.sys.which("ld.lld", .AllowScripts) is .Some(_) {
@@ -523,9 +550,13 @@ pub fn build_modules_native(
                         let tdir = std.path.join(cd, "thinlto")
                         let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
                         if target_is_macos(opts) {
-                            ld.args.push("-Wl,-cache_path_lto,$tdir")
+                            ld.args.push("-Xlinker")
+                            ld.args.push("-cache_path_lto")
+                            ld.args.push("-Xlinker")
+                            ld.args.push(tdir.clone())
                         } else if target_is_elf(opts) && using_lld {
-                            ld.args.push("-Wl,--thinlto-cache-dir=$tdir")
+                            ld.args.push("-Xlinker")
+                            ld.args.push("--thinlto-cache-dir=$tdir")
                         }
                     }
                 }

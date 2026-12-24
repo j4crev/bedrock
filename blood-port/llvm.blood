@@ -67,7 +67,8 @@ priv fn LlvmEmitter.ensure_intrinsic(mut e: LlvmEmitter, key: str, decl: str) {
 
 priv fn LlvmEmitter.get_or_add_file(mut e: LlvmEmitter, filename: str) -> u64 {
     if e.file_ids.get_cloned(filename) is .Some(id) { return id }
-    let id = e.alloc_md("!DIFile(filename: \"$filename\", directory: \".\")")
+    let esc = escape_llvm_str_contents(filename)
+    let id = e.alloc_md("!DIFile(filename: \"$esc\", directory: \".\")")
     e.file_ids.insert(filename.clone(), id)
     id
 }
@@ -195,7 +196,8 @@ priv fn LlvmEmitter.setup_fn_regions(mut e: LlvmEmitter, f: Function) {
     }
     if regs.is_empty() { return }
     let dom_id = e.md_next
-    let dom = e.alloc_md("distinct !{!${dom_id}, !\"bedrock.regions.${f.linker_symbol()}\"}")
+    let esc_sym = escape_llvm_str_contents(f.linker_symbol())
+    let dom = e.alloc_md("distinct !{!${dom_id}, !\"bedrock.regions.${esc_sym}\"}")
     let scope_ids: Map<u32, u64> = Map.new()
     for r in regs {
         let sid_n = e.md_next
@@ -291,8 +293,53 @@ priv fn LlvmEmitter.emit_loc_suffix(mut e: LlvmEmitter, loc: Option<SourceLoc>, 
     }
 }
 
+/// Validates all module symbols/identifiers and options before emitting `.ll` text.
+priv fn validate_module_for_llvm(m: Module, opts: LlvmEmitOptions) fails { IrError } {
+    validate_target_options(opts.target_triple, .None, [])?
+    for d in m.data {
+        if !is_valid_ir_ident(d.name) {
+            fail IrError { code: "E_VERIFY_SYM", message: "invalid data name `${d.name}`", span: .None }
+        }
+        if !is_valid_c_symbol(d.symbol) {
+            fail IrError { code: "E_VERIFY_SYM", message: "invalid data linker symbol `${d.symbol}`", span: .None }
+        }
+    }
+    for ext in m.externs {
+        if !is_valid_ir_ident(ext.name) {
+            fail IrError { code: "E_VERIFY_SYM", message: "invalid extern name `${ext.name}`", span: .None }
+        }
+        if !is_valid_c_symbol(ext.symbol) {
+            fail IrError { code: "E_VERIFY_SYM", message: "invalid extern linker symbol `${ext.symbol}`", span: .None }
+        }
+    }
+    for f in m.functions {
+        if !is_valid_ir_ident(f.name) || !is_valid_c_symbol(f.linker_symbol()) {
+            fail IrError { code: "E_VERIFY_SYM", message: "invalid function symbol `${f.name}`", span: .None }
+        }
+        for blk in f.blocks {
+            if !is_valid_ir_ident(blk.name) {
+                fail IrError { code: "E_VERIFY_SYM", message: "invalid block label `${blk.name}`", span: .None }
+            }
+            for inst in blk.insts {
+                match inst {
+                    .RegionEnter { .. } | .RegionAlloc { .. } | .RegionExit { .. }
+                    | .SoaAlloc { .. } | .SoaFree { .. } | .SoaLoad { .. } | .SoaStore { .. }
+                    | .StreamSlice { .. } | .StreamSoa { .. } | .StreamRange { .. }
+                    | .StreamMap { .. } | .StreamFilter { .. } | .StreamReduce { .. }
+                    | .StreamCountEq { .. } | .StreamFindEq { .. } | .StreamFindAny { .. } => {
+                        fail IrError { code: "E_BACKEND", message: "unlowered High-IR instruction in `@${f.name}` before LLVM emission", span: .None }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Emits complete LLVM 17+ opaque-pointer `.ll` text for a verified (and High-IR-lowered) `Module`.
-pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
+pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str fails { IrError } {
+    validate_module_for_llvm(m, opts)?
+    let safe_mod_name = sanitize_filename_component(opts.module_name)
     let e = LlvmEmitter {
         out: std.bytes.Bytes.new(),
         intrinsics: Set.new(),
@@ -326,7 +373,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
     // Initialize DWARF compile unit if `-g` enabled.
     let named_md: Vec<str> = []
     if opts.debug_info {
-        e.default_file_id = e.get_or_add_file(opts.module_name)
+        e.default_file_id = e.get_or_add_file(safe_mod_name)
         let dv_id = e.alloc_md("!{i32 7, !\"Dwarf Version\", i32 4}")
         let di_id = e.alloc_md("!{i32 2, !\"Debug Info Version\", i32 3}")
         e.cu_id = e.alloc_md("distinct !DICompileUnit(language: DW_LANG_C99, file: !${e.default_file_id}, producer: \"bedrock-blood\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
@@ -342,7 +389,8 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
             let parent_id = if tb.parent is .Some(pid) {
                 e.tbaa_scalar_ids.get_cloned(pid.id) ?? e.tbaa_root_id
             } else { e.tbaa_root_id }
-            let sid = e.alloc_md("!{!\"${tb.name}\", !${parent_id}, i64 0}")
+            let esc_tb = escape_llvm_str_contents(tb.name)
+            let sid = e.alloc_md("!{!\"${esc_tb}\", !${parent_id}, i64 0}")
             let aid = e.alloc_md("!{!${sid}, !${sid}, i64 0}")
             let cid = e.alloc_md("!{!${sid}, !${sid}, i64 0, i64 1}")
             e.tbaa_scalar_ids.insert(ti.to_u32(), sid)
@@ -353,13 +401,13 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
 
     // Header (ModuleID, source_filename, target datalayout, optional target triple).
     let hdr = std.bytes.Bytes.new()
-    hdr.push_str("; ModuleID = \""); hdr.push_str(opts.module_name); hdr.push_str("\"\n")
-    hdr.push_str("source_filename = \""); hdr.push_str(opts.module_name); hdr.push_str("\"\n")
+    hdr.push_str("; ModuleID = "); push_llvm_escaped_quoted(mut hdr, safe_mod_name); hdr.push_byte('\n')
+    hdr.push_str("source_filename = "); push_llvm_escaped_quoted(mut hdr, safe_mod_name); hdr.push_byte('\n')
     if opts.target_triple is .Some(triple) {
         if data_layout_for_triple(triple) is .Some(dl) {
             hdr.push_str("target datalayout = \""); hdr.push_str(dl); hdr.push_str("\"\n")
         }
-        hdr.push_str("target triple = \""); hdr.push_str(triple); hdr.push_str("\"\n")
+        hdr.push_str("target triple = "); push_llvm_escaped_quoted(mut hdr, triple); hdr.push_byte('\n')
     } else {
         hdr.push_str("target datalayout = \""); hdr.push_str(host_data_layout()); hdr.push_str("\"\n")
     }
@@ -411,11 +459,14 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
     for ext in m.externs {
         body.push_str("declare ")
         if ext.attrs.ret_noundef && !ext.rets.is_empty() { body.push_str("noundef ") }
+        body.push_str(llvm_ret_ext_prefix(ext.rets))
         body.push_str(llvm_ret_ty(ext.rets))
         body.push_str(" @"); body.push_str(ext.symbol); body.push_byte('(')
         for i in 0..ext.params.len() {
             if i > 0 { body.push_str(", ") }
-            body.push_str(llvm_ty(ext.params[i]))
+            let pty = ext.params[i]
+            body.push_str(llvm_ty(pty))
+            push_llvm_scalar_ext_attr(mut body, pty)
             if i < ext.param_attrs.len() {
                 if ext.param_attrs[i] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
             }
@@ -495,7 +546,9 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
             let ffile = if f.loc is .Some(l) { e.get_or_add_file(l.file) } else { e.default_file_id }
             let fline = if f.loc is .Some(l) { l.line } else { 1u32 }
             let ft_id = e.alloc_md("!DISubroutineType(types: !${e.empty_md_id})")
-            sp_id = e.alloc_md("distinct !DISubprogram(name: \"${f.name}\", linkageName: \"${f.linker_symbol()}\", scope: !${ffile}, file: !${ffile}, line: ${fline}, type: !${ft_id}, scopeLine: ${fline}, spFlags: DISPFlagDefinition, unit: !${e.cu_id})")
+            let esc_fname = escape_llvm_str_contents(f.name)
+            let esc_lsym = escape_llvm_str_contents(f.linker_symbol())
+            sp_id = e.alloc_md("distinct !DISubprogram(name: \"${esc_fname}\", linkageName: \"${esc_lsym}\", scope: !${ffile}, file: !${ffile}, line: ${fline}, type: !${ft_id}, scopeLine: ${fline}, spFlags: DISPFlagDefinition, unit: !${e.cu_id})")
             e.subprog_ids.insert(fi, sp_id)
         }
 
@@ -511,12 +564,15 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
         }
         if f.is_tail { body.push_str("tailcc ") }
         if f.attrs.ret_noundef && !f.rets.is_empty() { body.push_str("noundef ") }
+        body.push_str(llvm_ret_ext_prefix(f.rets))
         body.push_str(llvm_ret_ty(f.rets))
         body.push_str(" @"); body.push_str(f.linker_symbol()); body.push_byte('(')
         for pi in 0..f.params.len() {
             if pi > 0 { body.push_str(", ") }
             let pv = f.params[pi]
-            body.push_str(llvm_ty(f.value_types[pv.id.to_u64()]))
+            let pty = f.value_types[pv.id.to_u64()]
+            body.push_str(llvm_ty(pty))
+            push_llvm_scalar_ext_attr(mut body, pty)
             if pi < f.param_attrs.len() {
                 if f.param_attrs[pi] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
             }
@@ -1116,7 +1172,8 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         if dsts.len() == 1 { push_val_ref(mut body, dsts[0]); body.push_str(" = ") }
                         else if dsts.len() > 1 { body.push_str("$call_tmp = ") }
                         let cc_sp = if is_tail_callee { "tailcc " } else { "" }
-                        body.push_str("call $cc_sp$rty_s")
+                        let ret_ext = llvm_ret_ext_prefix(ret_tys)
+                        body.push_str("call $cc_sp$ret_ext$rty_s")
                         if variadic {
                             body.push_str(" (")
                             for i in 0..fixed_params.len() { if i > 0 { body.push_str(", ") }; body.push_str(llvm_ty(fixed_params[i])) }
@@ -1127,7 +1184,9 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()]))
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
                             if ai < decl_pattrs.len() {
                                 if decl_pattrs[ai] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
                             } else if ai < arg_attrs.len() {
@@ -1144,15 +1203,18 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                     }
                     .CallIndirect { dsts, callee_ptr, param_attrs, ret_tys, args, .. } => {
                         let rty_s = llvm_ret_ty(ret_tys)
+                        let ret_ext = llvm_ret_ext_prefix(ret_tys)
                         let call_tmp = if dsts.len() > 1 { e.fresh_tmp() } else { "" }
                         body.push_str("  ")
                         if dsts.len() == 1 { push_val_ref(mut body, dsts[0]); body.push_str(" = ") }
                         else if dsts.len() > 1 { body.push_str("$call_tmp = ") }
-                        body.push_str("call $rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
+                        body.push_str("call $ret_ext$rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()]))
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
                             if ai < param_attrs.len() {
                                 if param_attrs[ai] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
                             }
@@ -1182,19 +1244,30 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                     }
                     .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect } => {
                         let rty_s = llvm_ret_ty(ret_tys)
+                        let asm_tmp = if dsts.len() > 1 { e.fresh_tmp() } else { "" }
                         body.push_str("  ")
                         if dsts.len() == 1 { push_val_ref(mut body, dsts[0]); body.push_str(" = ") }
+                        else if dsts.len() > 1 { body.push_str("$asm_tmp = ") }
                         body.push_str("call $rty_s asm")
                         if side_effects { body.push_str(" sideeffect") }
                         if align_stack { body.push_str(" alignstack") }
                         if intel_dialect { body.push_str(" inteldialect") }
-                        body.push_str(" \"$template\", \"$constraints\"(")
+                        body.push_byte(' ')
+                        push_llvm_escaped_quoted(mut body, template)
+                        body.push_str(", ")
+                        push_llvm_escaped_quoted(mut body, constraints)
+                        body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
                             body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$dbg_sfx\n")
+                        if dsts.len() > 1 {
+                            for di in 0..dsts.len() {
+                                body.push_str("  "); push_val_ref(mut body, dsts[di]); body.push_str(" = extractvalue $rty_s $asm_tmp, $di\n")
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1266,47 +1339,67 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
                     body.push_str("  ]$tdbg\n")
                 }
                 .TailCall { callee, args } => {
-                    let sym = match callee {
-                        .Func { id } => m.functions[id.id.to_u64()].linker_symbol()
-                        .Extern { id } => m.externs[id.id.to_u64()].symbol.clone()
+                    let (sym, decl_pattrs) = match callee {
+                        .Func { id } => (m.functions[id.id.to_u64()].linker_symbol(), m.functions[id.id.to_u64()].param_attrs.clone())
+                        .Extern { id } => (m.externs[id.id.to_u64()].symbol.clone(), m.externs[id.id.to_u64()].param_attrs.clone())
                     }
                     let rty_s = llvm_ret_ty(f.rets)
+                    let ret_ext = llvm_ret_ext_prefix(f.rets)
                     if f.rets.is_empty() {
                         body.push_str("  musttail call tailcc void @$sym(")
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
+                            if ai < decl_pattrs.len() {
+                                if decl_pattrs[ai] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
+                            }
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret void\n")
                     } else {
                         let tmp = e.fresh_tmp()
-                        body.push_str("  $tmp = musttail call tailcc $rty_s @$sym(")
+                        body.push_str("  $tmp = musttail call tailcc $ret_ext$rty_s @$sym(")
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
+                            if ai < decl_pattrs.len() {
+                                if decl_pattrs[ai] is .Some(pa) { push_llvm_param_attr(mut body, pa) }
+                            }
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret $rty_s $tmp\n")
                     }
                 }
                 .TailCallIndirect { callee_ptr, ret_tys, args, .. } => {
                     let rty_s = llvm_ret_ty(ret_tys)
+                    let ret_ext = llvm_ret_ext_prefix(ret_tys)
                     if ret_tys.is_empty() {
                         body.push_str("  musttail call tailcc void "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret void\n")
                     } else {
                         let tmp = e.fresh_tmp()
-                        body.push_str("  $tmp = musttail call tailcc $rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
+                        body.push_str("  $tmp = musttail call tailcc $ret_ext$rty_s "); push_val_op(mut body, inline_vals, callee_ptr); body.push_byte('(')
                         for ai in 0..args.len() {
                             if ai > 0 { body.push_str(", ") }
                             let av = args[ai]
-                            body.push_str(llvm_ty(f.value_types[av.id.to_u64()])); body.push_byte(' '); push_val_op(mut body, inline_vals, av)
+                            let aty = f.value_types[av.id.to_u64()]
+                            body.push_str(llvm_ty(aty))
+                            push_llvm_scalar_ext_attr(mut body, aty)
+                            body.push_byte(' '); push_val_op(mut body, inline_vals, av)
                         }
                         body.push_str(")$tdbg\n  ret $rty_s $tmp\n")
                     }
@@ -1338,6 +1431,6 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str {
 }
 
 /// Convenience wrapper with default options.
-pub fn emit_llvm_ir(m: Module, module_name: str) -> str {
-    emit_llvm_ir_with_options(m, LlvmEmitOptions { module_name: module_name.clone() })
+pub fn emit_llvm_ir(m: Module, module_name: str) -> str fails { IrError } {
+    emit_llvm_ir_with_options(m, LlvmEmitOptions { module_name: module_name.clone() })?
 }

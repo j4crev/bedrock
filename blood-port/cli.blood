@@ -1,5 +1,12 @@
 namespace bedrock
 
+@derive(std.Json)
+priv struct DoctorOkJson {
+    pub ok: bool
+    pub clang: str
+    pub version: str
+}
+
 priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { DriverError } {
     if path == "-" {
         let buf = std.bytes.Bytes.new()
@@ -64,7 +71,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         }
         let first_line = out.stdout.lines().get_cloned(0) ?? out.stdout
         if json_mode {
-            write_stdout_line("{\"ok\":true,\"clang\":\"$clang\",\"version\":\"$first_line\"}\n")
+            let doc_json = std.json.encode<DoctorOkJson>(DoctorOkJson { ok: true, clang: clang.clone(), version: first_line.clone() })
+            write_stdout_line("$doc_json\n")
         } else {
             write_stdout_line("clang: $clang ($first_line)\n")
         }

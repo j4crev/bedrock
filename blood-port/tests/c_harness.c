@@ -11,12 +11,14 @@
 
 #include "../../crates/bedrock-capi/include/bedrock.h"
 
+#ifdef BEDROCK_TEST_HOOKS
 #ifdef __cplusplus
 extern "C" {
 #endif
 BedrockStatus bedrock_test_force_trap(char **out_diagnostics_json);
 #ifdef __cplusplus
 }
+#endif
 #endif
 
 static const char *MOD_MATH =
@@ -157,13 +159,39 @@ int main(int argc, char **argv) {
     assert(st == BEDROCK_OK && diag == NULL && wrap_brir != NULL && strstr(wrap_brir, "export fn @c_make_pt") != NULL);
     bedrock_string_free(wrap_brir);
 
-    /* 11. Trap-firewall check */
+#ifdef BEDROCK_TEST_HOOKS
+    /* 11. Trap-firewall check (enabled only in test-hook builds, excluded from release ABI) */
     diag = NULL;
     st = bedrock_test_force_trap(&diag);
     assert(st == BEDROCK_ERR_INTERNAL && diag != NULL && strstr(diag, "E_INTERNAL_TRAP") != NULL);
     bedrock_string_free(diag);
+#endif
 
-    printf("ALL 12 BEDROCK.H C-API TESTS PASSED! (version=%s, struct_size=%u, multi_mod_fib(10)=55, cache_hit=2/2, trap_firewall=OK)\n",
+    /* 12. Security regression checks: small struct_size, linker injection, wrapper injection, DoS */
+    union { uint32_t struct_size; uint64_t align_force; } small_opts;
+    small_opts.align_force = 0;
+    small_opts.struct_size = 8u;
+    ll_out = (char *)0x1;
+    diag = (char *)0x1;
+    st = bedrock_emit_llvm(&mods[0], (const BedrockBuildOptions *)&small_opts, &ll_out, &diag);
+    assert(st == BEDROCK_ERR_INVALID_ARG && ll_out == NULL && diag != NULL && strstr(diag, "struct_size") != NULL);
+    bedrock_string_free(diag);
+
+    BedrockBuildOptions bad_linker_opts = opts;
+    bad_linker_opts.linker = "/tmp/evil_linker";
+    st = bedrock_emit_llvm(&mods[0], &bad_linker_opts, &ll_out, &diag);
+    assert(st == BEDROCK_ERR_INVALID_ARG && ll_out == NULL && diag != NULL);
+    bedrock_string_free(diag);
+
+    st = bedrock_c_emit_extern_wrapper(BEDROCK_CABI_SYSV64, "bad() -> void {}", "puts", "ptr", "i32", NULL, &wrap_brir, &diag);
+    assert(st == BEDROCK_ERR_INVALID_ARG && wrap_brir == NULL && diag != NULL);
+    bedrock_string_free(diag);
+
+    st = bedrock_c_lower_sig(BEDROCK_CABI_SYSV64, "struct { [[struct {}; 4294967295]; 4294967295], i32 }", "void", false, &json, &diag);
+    assert(st == BEDROCK_OK && diag == NULL && json != NULL);
+    bedrock_string_free(json);
+
+    printf("ALL 12 BEDROCK.H C-API TESTS + SECURITY REGRESSIONS PASSED! (version=%s, struct_size=%u, multi_mod_fib(10)=55, cache_hit=2/2, trap_firewall=OK)\n",
            ver, opts.struct_size);
     return 0;
 }

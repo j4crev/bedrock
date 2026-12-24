@@ -24,7 +24,7 @@ pub struct CModuleInput {
     pub source_len: u64
 }
 
-/// Matches `struct BedrockBuildOptions` in `bedrock.h` (96 bytes on LP64).
+/// Matches `struct BedrockBuildOptions` in `bedrock.h` (104 bytes on LP64).
 @repr(C)
 @derive(Copy)
 pub struct CBuildOptions {
@@ -56,16 +56,34 @@ pub struct CBuildStats {
 }
 
 priv fn alloc_c_str(s: str) -> std.ffi.MutPtr<u8> needs { CAlloc, std.Unsafe } {
-    let n = s.len()
+    // Sanitize interior NUL bytes so returned C strings are never silently truncated.
+    let has_nul = for i in 0..s.len() {
+        if s.byte(i) == 0u8 { break true }
+    } else { false }
+    let clean: str = if has_nul {
+        let b = std.bytes.Bytes.new()
+        for i in 0..s.len() {
+            if s.byte(i) == 0u8 { b.push_str("\\u0000") } else { b.push_byte(s.byte(i)) }
+        }
+        b.to_str() ?? ""
+    } else {
+        s
+    }
+    let n = clean.len()
     let p = CAlloc.malloc(std.ffi.CSize.from_u64(n + 1))
     if p.is_null() { return p }
-    for i in 0..n { p.write_at(i, s.byte(i)) }
+    for i in 0..n { p.write_at(i, clean.byte(i)) }
     p.write_at(n, 0u8)
     p
 }
 
-priv fn write_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, s: str) needs { CAlloc, std.Unsafe } {
-    if out_slot is .Some(slot) { slot.write(alloc_c_str(s)) }
+priv fn write_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, s: str) -> bool needs { CAlloc, std.Unsafe } {
+    if out_slot is .Some(slot) {
+        let p = alloc_c_str(s)
+        slot.write(p)
+        return !p.is_null()
+    }
+    true
 }
 
 priv fn clear_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs { std.Unsafe } {
@@ -105,43 +123,70 @@ priv fn decode_cabi(abi: u32) -> CAbi fails { IrError } {
 priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> BuildOptions needs { CAlloc, std.Unsafe } fails { IrError } {
     let bopts = BuildOptions { module_name: "capi_module" }
     let .Some(opt_ptr) = options else { return bopts }
-    let opt = opt_ptr.read()
-    let want_sz = std.mem.size_of<CBuildOptions>().to_u32()
-    if opt.struct_size != 0 && opt.struct_size != want_sz {
-        fail IrError { code: "E_INVALID_ARG", message: "BedrockBuildOptions.struct_size mismatch", span: .None }
+    // Read ONLY the leading `struct_size` u32 before reading the full struct to prevent OOB reads
+    // when an ABI-mismatched caller passes a smaller struct.
+    if (opt_ptr.raw() & 7u64) != 0u64 {
+        fail IrError { code: "E_INVALID_ARG", message: "`options` pointer is not properly aligned", span: .None }
     }
+    let sz_ptr: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(opt_ptr.raw())
+    let got_sz = sz_ptr.read()
+    let want_sz = std.mem.size_of<CBuildOptions>().to_u32()
+    if got_sz != 0 && got_sz != want_sz {
+        fail IrError { code: "E_INVALID_ARG", message: "BedrockBuildOptions.struct_size mismatch: expected $want_sz (or 0), got $got_sz", span: .None }
+    }
+    let opt = opt_ptr.read()
     bopts.optimize = opt.optimize
     bopts.debug_info = opt.debug_info
     bopts.strip = opt.strip
-    bopts.output_kind = if opt.output_kind == 1 { .Object }
+    bopts.output_kind = if opt.output_kind == 0 { .Executable }
+        else if opt.output_kind == 1 { .Object }
         else if opt.output_kind == 2 { .StaticLib }
         else if opt.output_kind == 3 { .SharedLib }
-        else { .Executable }
-    bopts.lto = if opt.lto == 1 { .Thin } else if opt.lto == 2 { .Full } else { .None }
-    bopts.opt_level = if opt.opt_level == 1 { .None }
+        else { fail IrError { code: "E_INVALID_ARG", message: "unknown BedrockOutputKind value: ${opt.output_kind}", span: .None } }
+    bopts.lto = if opt.lto == 0 { .None }
+        else if opt.lto == 1 { .Thin }
+        else if opt.lto == 2 { .Full }
+        else { fail IrError { code: "E_INVALID_ARG", message: "unknown BedrockLtoMode value: ${opt.lto}", span: .None } }
+    bopts.opt_level = if opt.opt_level == 0 { if opt.optimize { .Speed } else { .None } }
+        else if opt.opt_level == 1 { .None }
         else if opt.opt_level == 2 { .O1 }
         else if opt.opt_level == 3 { .O2 }
         else if opt.opt_level == 4 { .Speed }
         else if opt.opt_level == 5 { .Size }
         else if opt.opt_level == 6 { .SizeMin }
-        else if opt.optimize { .Speed }
-        else { .None }
-    bopts.pgo_mode = if opt.pgo_mode == 1 { .Generate } else if opt.pgo_mode == 2 { .Use } else { .None }
+        else { fail IrError { code: "E_INVALID_ARG", message: "unknown BedrockOptLevel value: ${opt.opt_level}", span: .None } }
+    if opt.opt_level != 0 {
+        bopts.optimize = !(bopts.opt_level is .None)
+    }
+    bopts.pgo_mode = if opt.pgo_mode == 0 { .None }
+        else if opt.pgo_mode == 1 { .Generate }
+        else if opt.pgo_mode == 2 { .Use }
+        else { fail IrError { code: "E_INVALID_ARG", message: "unknown BedrockPgoMode value: ${opt.pgo_mode}", span: .None } }
     bopts.target_triple = read_opt_c_str(opt.target_triple)?
     bopts.cpu = read_opt_c_str(opt.cpu)?
     bopts.linker = read_opt_c_str(opt.linker)?
     bopts.cache_dir = read_opt_c_str(opt.cache_dir)?
     bopts.pgo_path = read_opt_c_str(opt.pgo_path)?
-    if opt.features_count > 0 && !opt.features.is_null() {
+    if (bopts.pgo_mode is .Use) && (bopts.pgo_path is .None) {
+        fail IrError { code: "E_INVALID_ARG", message: "`options.pgo_path` must be non-empty when `pgo_mode == BEDROCK_PGO_USE`", span: .None }
+    }
+    if opt.features_count > 0 {
+        if opt.features.is_null() {
+            fail IrError { code: "E_INVALID_ARG", message: "`options.features` is NULL while `features_count` > 0", span: .None }
+        }
         for i in 0..opt.features_count {
             bopts.features.push(read_c_bytes(opt.features.read_at(i), 0)?)
         }
     }
-    if opt.extra_link_args_count > 0 && !opt.extra_link_args.is_null() {
+    if opt.extra_link_args_count > 0 {
+        if opt.extra_link_args.is_null() {
+            fail IrError { code: "E_INVALID_ARG", message: "`options.extra_link_args` is NULL while `extra_link_args_count` > 0", span: .None }
+        }
         for i in 0..opt.extra_link_args_count {
             bopts.extra_link_args.push(read_c_bytes(opt.extra_link_args.read_at(i), 0)?)
         }
     }
+    validate_build_options(bopts)?
     bopts
 }
 
@@ -242,6 +287,10 @@ pub fn blood_bedrock_emit_ir(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_ir)
         clear_out_str(out_diagnostics_json)
+        if out_ir is .None {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_ir` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
         let .Some(m_ptr) = module else {
             write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
             return STATUS_ERR_INVALID_ARG
@@ -271,7 +320,10 @@ pub fn blood_bedrock_emit_ir(
                 return STATUS_ERR_VERIFY
             }
         }
-        write_out_str(out_ir, format_module(parsed))
+        if !write_out_str(out_ir, format_module(parsed)) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }
@@ -286,6 +338,10 @@ pub fn blood_bedrock_emit_llvm(
     provide { CAlloc, std.Unsafe } {
         clear_out_str(out_llvm)
         clear_out_str(out_diagnostics_json)
+        if out_llvm is .None {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_llvm` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
         let .Some(m_ptr) = module else {
             write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
             return STATUS_ERR_INVALID_ARG
@@ -310,7 +366,10 @@ pub fn blood_bedrock_emit_llvm(
                 return st
             }
         }
-        write_out_str(out_llvm, ll)
+        if !write_out_str(out_llvm, ll) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }
@@ -326,6 +385,9 @@ pub fn blood_bedrock_build(
 ) -> i32 {
     provide { std.sys.Host, CAlloc, std.Unsafe } {
         clear_out_str(out_diagnostics_json)
+        if out_stats is .Some(st_ptr) {
+            st_ptr.write(CBuildStats { compiled: 0u64, cached: 0u64 })
+        }
         let count = module_count.to_u64()
         let .Some(mods_ptr) = modules else {
             write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`modules` must not be NULL", span: .None }))
@@ -409,7 +471,10 @@ pub fn blood_bedrock_c_layout(
         let json = try { compute_c_layout_json(cabi, spec)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        write_out_str(out_json, json)
+        if !write_out_str(out_json, json) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }
@@ -446,7 +511,10 @@ pub fn blood_bedrock_c_lower_sig(
         let json = try { compute_c_lower_sig_json(cabi, p_str, r_str, variadic)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        write_out_str(out_json, json)
+        if !write_out_str(out_json, json) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }
@@ -472,8 +540,14 @@ pub fn blood_bedrock_c_emit_extern_wrapper(
         let cabi = try { decode_cabi(abi)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        let .Some(wn_p) = wrapper_name else { return STATUS_ERR_INVALID_ARG }
-        let .Some(cs_p) = c_symbol else { return STATUS_ERR_INVALID_ARG }
+        let .Some(wn_p) = wrapper_name else {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`wrapper_name` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let .Some(cs_p) = c_symbol else {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`c_symbol` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
         let wn = try { read_c_bytes(wn_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
         let cs = try { read_c_bytes(cs_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
         let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
@@ -484,7 +558,10 @@ pub fn blood_bedrock_c_emit_extern_wrapper(
         let brir = try { emit_c_extern_wrapper_brir(cabi, wn, cs, ps, rs, vs)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        write_out_str(out_brir, brir)
+        if !write_out_str(out_brir, brir) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }
@@ -509,8 +586,14 @@ pub fn blood_bedrock_c_emit_export_wrapper(
         let cabi = try { decode_cabi(abi)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        let .Some(es_p) = export_c_symbol else { return STATUS_ERR_INVALID_ARG }
-        let .Some(in_p) = internal_fn_name else { return STATUS_ERR_INVALID_ARG }
+        let .Some(es_p) = export_c_symbol else {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`export_c_symbol` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let .Some(in_p) = internal_fn_name else {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`internal_fn_name` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
         let es = try { read_c_bytes(es_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
         let inf = try { read_c_bytes(in_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
         let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
@@ -518,7 +601,10 @@ pub fn blood_bedrock_c_emit_export_wrapper(
         let brir = try { emit_c_export_wrapper_brir(cabi, es, inf, ps, rs)? } catch {
             IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
         }
-        write_out_str(out_brir, brir)
+        if !write_out_str(out_brir, brir) {
+            let _ = write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INTERNAL", message: "out of memory allocating output string", span: .None }))
+            return STATUS_ERR_INTERNAL
+        }
         STATUS_OK
     }
 }

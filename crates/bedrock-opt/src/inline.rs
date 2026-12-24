@@ -729,6 +729,9 @@ fn can_inline_single_block_tail(callee: &Function, callee_idx: usize, max_insts:
                 | Inst::StreamCountEq { .. }
                 | Inst::StreamFindEq { .. }
                 | Inst::StreamFindAny { .. }
+        ) || matches!(
+            i,
+            Inst::Load { attrs, .. } | Inst::Store { attrs, .. } if attrs.alias_region.is_some()
         )
     })
 }
@@ -761,6 +764,9 @@ pub(crate) fn can_inline_single_block(callee: &Function, max_insts: usize) -> bo
                 | Inst::StreamCountEq { .. }
                 | Inst::StreamFindEq { .. }
                 | Inst::StreamFindAny { .. }
+        ) || matches!(
+            i,
+            Inst::Load { attrs, .. } | Inst::Store { attrs, .. } if attrs.alias_region.is_some()
         )
     })
 }

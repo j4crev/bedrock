@@ -67,23 +67,49 @@ resolve_latest_version() {
     printf '%s' "$tag"
 }
 
+validate_repo() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._/-]*|*..*|/*|*/|*//* )
+            err "invalid BEDROCK_REPO value: '$1'"
+            ;;
+        */*) ;;
+        *) err "invalid BEDROCK_REPO value (expected owner/repo): '$1'" ;;
+    esac
+}
+
+validate_version() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._+-]*|*..*|-*)
+            err "invalid release version tag: '$1'"
+            ;;
+    esac
+}
+
 verify_checksum() {
     archive_path="$1"
     archive_name="$2"
     sums_path="$3"
 
-    expected="$(awk -v f="$archive_name" '$2 == f { print $1; exit }' "$sums_path")"
-    if [ -z "$expected" ]; then
-        err "archive '${archive_name}' not found in SHA256SUMS.txt"
-    fi
+    expected="$(awk -v f="$archive_name" '
+        {
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == f) { print tolower($1); exit }
+        }
+    ' "$sums_path")"
+    case "$expected" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) err "valid SHA-256 checksum for '${archive_name}' not found in SHA256SUMS.txt" ;;
+    esac
 
     if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$archive_path" | awk '{ print $1 }')"
+        actual="$(sha256sum "$archive_path" | awk '{ print tolower($1) }')"
     elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$archive_path" | awk '{ print $1 }')"
+        actual="$(shasum -a 256 "$archive_path" | awk '{ print tolower($1) }')"
+    elif command -v openssl >/dev/null 2>&1; then
+        actual="$(openssl dgst -sha256 "$archive_path" | awk '{ print tolower($NF) }')"
     else
-        say "warning: neither sha256sum nor shasum found; skipping checksum verification"
-        return 0
+        err "cannot verify archive integrity: none of sha256sum, shasum, or openssl found on PATH"
     fi
 
     if [ "$actual" != "$expected" ]; then
@@ -96,6 +122,8 @@ main() {
     need_cmd tar
     need_cmd uname
 
+    validate_repo "$REPO"
+
     target="$(detect_target)"
     if [ -z "$VERSION" ]; then
         VERSION="$(resolve_latest_version)"
@@ -104,6 +132,7 @@ main() {
         v*) ;;
         *) VERSION="v${VERSION}" ;;
     esac
+    validate_version "$VERSION"
 
     archive_base="bedrock-${VERSION}-${target}"
     archive_name="${archive_base}.tar.gz"
@@ -114,9 +143,10 @@ main() {
 
     say "Downloading bedrock ${VERSION} for ${target}..."
     curl -fsSL "${base_url}/${archive_name}" -o "${tmp_dir}/${archive_name}"
-    if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"; then
-        verify_checksum "${tmp_dir}/${archive_name}" "${archive_name}" "${tmp_dir}/SHA256SUMS.txt"
+    if ! curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"; then
+        err "failed to download ${base_url}/SHA256SUMS.txt; refusing to install unverified archive"
     fi
+    verify_checksum "${tmp_dir}/${archive_name}" "${archive_name}" "${tmp_dir}/SHA256SUMS.txt"
 
     tar -xzf "${tmp_dir}/${archive_name}" -C "$tmp_dir"
     stage="${tmp_dir}/${archive_base}"

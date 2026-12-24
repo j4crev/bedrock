@@ -33,13 +33,16 @@ blood build bedrock.main -o build/bedrock-blood
 ./build/bedrock-blood doctor
 ./build/bedrock-blood spec | head -n 5
 
-# Build C ABI static & shared libraries
-blood build bedrock --emit staticlib -o build/libbedrock_blood.a
-blood build bedrock --emit cdylib -o build/libbedrock_blood.so
+# Build hardened, single-file C ABI static & shared libraries (exporting ONLY the 12 bedrock.h symbols)
+./build_capi.sh
 
-# Run strict C99 & C++17 tests covering all 12 bedrock.h entrypoints
-clang -std=c99 -Wall -Wextra -Werror tests/c_harness.c build/libbedrock_blood.a -lpthread -ldl -lm -o build/c_static && ./build/c_static build/fib_c_static build/cache_c_static
-clang++ -std=c++17 -Wall -Wextra -Werror -x c++ tests/c_harness.c -x none build/libbedrock_blood.a -lpthread -ldl -lm -o build/cpp_static && ./build/cpp_static build/fib_cpp_static build/cache_cpp_static
-clang -std=c99 -Wall -Wextra -Werror -fPIC -shared capi_shim.c -Lbuild -lbedrock_blood -Wl,-rpath,'$ORIGIN' -o build/libbedrock_capi.so
-clang -std=c99 -Wall -Wextra -Werror tests/c_harness.c -Lbuild -lbedrock_capi -lbedrock_blood -Wl,-rpath,'$ORIGIN' -o build/c_shared && ./build/c_shared build/fib_c_shared build/cache_c_shared
+# Run strict C99 & C++17 tests covering all 12 bedrock.h entrypoints against release libbedrock.{a,so}
+clang -std=c99 -Wall -Wextra -Werror tests/c_harness.c build/libbedrock.a -lpthread -ldl -lm -o build/c_static && ./build/c_static build/fib_c_static build/cache_c_static
+clang++ -std=c++17 -Wall -Wextra -Werror -x c++ tests/c_harness.c -x none build/libbedrock.a -lpthread -ldl -lm -o build/cpp_static && ./build/cpp_static build/fib_cpp_static build/cache_cpp_static
+clang -std=c99 -Wall -Wextra -Werror tests/c_harness.c -Lbuild -lbedrock -Wl,-rpath,'$ORIGIN' -o build/c_shared && ./build/c_shared build/fib_c_shared build/cache_c_shared
+
+# Optional: verify trap-firewall translation (`BEDROCK_TEST_HOOKS` test-only build)
+blood build bedrock --emit cdylib -o build/libbedrock_blood.so
+clang -std=c99 -Wall -Wextra -Werror -DBEDROCK_TEST_HOOKS -fPIC -shared capi_shim.c -Lbuild -lbedrock_blood -Wl,-rpath,'$ORIGIN' -o build/libbedrock_capi_test.so
+clang -std=c99 -Wall -Wextra -Werror -DBEDROCK_TEST_HOOKS tests/c_harness.c -Lbuild -lbedrock_capi_test -lbedrock_blood -Wl,-rpath,'$ORIGIN' -o build/c_trap_test && ./build/c_trap_test build/fib_c_trap build/cache_c_trap
 ```

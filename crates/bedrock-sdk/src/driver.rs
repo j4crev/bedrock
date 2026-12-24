@@ -504,7 +504,10 @@ fn find_archiver() -> String {
 
 fn safe_ar_path(path: &Path) -> std::ffi::OsString {
     let s = path.as_os_str();
-    if path.to_str().is_some_and(|t| t.starts_with('-')) {
+    if path
+        .to_str()
+        .is_some_and(|t| t.starts_with('-') || t.starts_with('@'))
+    {
         let mut out = std::ffi::OsString::from("./");
         out.push(s);
         out
@@ -774,7 +777,10 @@ fn compile_modules_owned(
                         .any(|a| a.contains("-install_name"))
                 {
                     if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
-                        cmd.arg(format!("-Wl,-install_name,@rpath/{fname}"));
+                        // Use `-Xlinker` instead of `-Wl,` so commas in filenames cannot inject
+                        // extra linker flags.
+                        cmd.args(["-Xlinker", "-install_name", "-Xlinker"])
+                            .arg(format!("@rpath/{fname}"));
                     }
                 }
             }
@@ -838,13 +844,13 @@ fn compile_modules_owned(
                     let thinlto_dir = cache_dir.join("thinlto");
                     if fs::create_dir_all(&thinlto_dir).is_ok() {
                         if target_is_macos {
-                            let mut arg = OsString::from("-Wl,-cache_path_lto,");
-                            arg.push(thinlto_dir.as_os_str());
-                            cmd.arg(arg);
+                            // Use `-Xlinker` so commas in `cache_dir` cannot inject linker flags.
+                            cmd.args(["-Xlinker", "-cache_path_lto", "-Xlinker"])
+                                .arg(thinlto_dir.as_os_str());
                         } else if target_is_elf && using_lld {
-                            let mut arg = OsString::from("-Wl,--thinlto-cache-dir=");
+                            let mut arg = OsString::from("--thinlto-cache-dir=");
                             arg.push(thinlto_dir.as_os_str());
-                            cmd.arg(arg);
+                            cmd.arg("-Xlinker").arg(arg);
                         }
                     }
                 }
@@ -920,7 +926,10 @@ fn compile_modules_owned(
             // records `N_OSO` debug-map pointers to the input `.o` files. Run `dsymutil`
             // before `temp_dir` is dropped so debuggers and `dwarfdump` get a `.dSYM` bundle.
             if cfg.debug_info && target_is_macos && cfg!(target_os = "macos") {
-                if let Ok(dsym_out) = Command::new("dsymutil").arg(output_path).output() {
+                if let Ok(dsym_out) = Command::new("dsymutil")
+                    .arg(safe_ar_path(output_path))
+                    .output()
+                {
                     if !dsym_out.status.success() {
                         return Err(DriverError::Linker {
                             linker: "dsymutil".to_string(),
@@ -1065,7 +1074,7 @@ pub fn merge_pgo_profiles<P: AsRef<Path>>(inputs: &[P], output: &Path) -> Result
     let mut cmd = Command::new(&profdata);
     cmd.arg("merge").arg(out_arg);
     for p in inputs {
-        cmd.arg(p.as_ref());
+        cmd.arg(safe_ar_path(p.as_ref()));
     }
     let out = cmd
         .output()

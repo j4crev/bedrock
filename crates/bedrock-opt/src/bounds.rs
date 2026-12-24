@@ -69,8 +69,8 @@ struct ValueFacts {
     max_vals: HashMap<ValueId, u64>,
     /// `dst -> (src, dst_ty)` for `zext`.
     zext_of: HashMap<ValueId, (ValueId, Type)>,
-    /// `dst -> (base, c, flags)` for `add base, const_c` (non-negative `c`).
-    add_const: HashMap<ValueId, (ValueId, u64, IntFlags)>,
+    /// `dst -> (base, c, flags, dst_ty)` for `add base, const_c`.
+    add_const: HashMap<ValueId, (ValueId, u64, IntFlags, Option<Type>)>,
     /// `dst -> (lhs, rhs)` for dynamic `add lhs, rhs` (used for subslice `start + i < end`).
     add_dyn: HashMap<ValueId, (ValueId, ValueId)>,
     /// `canon(base) -> [(sub_dst, k)]` for `sub base, const_k` (non-negative `k`).
@@ -340,9 +340,16 @@ impl FactSet {
                 return true;
             }
         }
-        // `add nsw base, c` with `base >= 0` and `c >= 0` is provably non-negative.
-        if let Some(&(base, c, flags)) = vf.add_const.get(&v) {
-            if flags.nsw && c <= i64::MAX as u64 && self.is_non_neg(base, vf) {
+        // `add nsw base, c` with `base >= 0` and `0 <=s c` (at `v`'s bit width) is provably non-negative.
+        if let Some(&(base, c, flags, ty)) = vf.add_const.get(&v) {
+            let signed_max = ty.and_then(|t| match t {
+                Type::I8 | Type::U8 => Some(i8::MAX as u64),
+                Type::I16 | Type::U16 => Some(i16::MAX as u64),
+                Type::I32 | Type::U32 => Some(i32::MAX as u64),
+                Type::I64 | Type::U64 => Some(i64::MAX as u64),
+                _ => None,
+            });
+            if flags.nsw && signed_max.is_some_and(|m| c <= m) && self.is_non_neg(base, vf) {
                 return true;
             }
         }
@@ -437,7 +444,7 @@ impl FactSet {
         // Safe constant offset: `a = add(i, c)` and:
         // (1) `i <u (b - k)` with `c <= k` and proven `k <=u b`
         // (2) `b` is a constant `bound >= c` and `i <u (bound - c)` (checked via `has_ult` / signed upper bound).
-        if let Some(&(i, c, _)) = vf.add_const.get(&a) {
+        if let Some(&(i, c, _, _)) = vf.add_const.get(&a) {
             let i = vf.canon(i);
             if let Some(subs) = vf.sub_const_by_base.get(&b) {
                 for &(sub_v, k) in subs {
@@ -772,14 +779,10 @@ fn mask_to_u64(ty: Type, v: i128) -> Option<u64> {
 
 fn signed_const(ty: Type, v: i128) -> Option<i64> {
     match ty {
-        Type::I8 => Some((v as i8) as i64),
-        Type::I16 => Some((v as i16) as i64),
-        Type::I32 => Some((v as i32) as i64),
-        Type::I64 => Some(v as i64),
-        Type::U8 => Some((v as u8) as i64),
-        Type::U16 => Some((v as u16) as i64),
-        Type::U32 => Some((v as u32) as i64),
-        Type::U64 if (0..=i64::MAX as i128).contains(&v) => Some(v as i64),
+        Type::I8 | Type::U8 => Some((v as i8) as i64),
+        Type::I16 | Type::U16 => Some((v as i16) as i64),
+        Type::I32 | Type::U32 => Some((v as i32) as i64),
+        Type::I64 | Type::U64 => Some(v as i64),
         _ => None,
     }
 }
@@ -873,9 +876,24 @@ fn back_edge_step_cannot_wrap(
         }
         let then_bi = then_target.block.0 as usize;
         let else_bi = else_target.block.0 as usize;
-        let is_true = if cfg.dominates(then_bi, back_pred) && !cfg.dominates(else_bi, back_pred) {
+        // Require the gated branch target to have `hdr_bi` as its sole reachable predecessor so
+        // the alternate branch cannot merge into it and bypass the upper-bound guard.
+        let sole_hdr_pred = |target_bi: usize| -> bool {
+            cfg.preds[target_bi]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p])
+                .all(|p| p == hdr_bi)
+        };
+        let is_true = if cfg.dominates(then_bi, back_pred)
+            && !cfg.dominates(else_bi, back_pred)
+            && sole_hdr_pred(then_bi)
+        {
             true
-        } else if cfg.dominates(else_bi, back_pred) && !cfg.dominates(then_bi, back_pred) {
+        } else if cfg.dominates(else_bi, back_pred)
+            && !cfg.dominates(then_bi, back_pred)
+            && sole_hdr_pred(else_bi)
+        {
             false
         } else {
             return false;
@@ -1014,10 +1032,11 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                 } => {
                     let l = vf.canon(lhs);
                     let r = vf.canon(rhs);
+                    let dst_ty = func.value_type(dst);
                     if let Some(&c) = vf.u_consts.get(&r) {
-                        vf.add_const.insert(dst, (l, c, flags));
+                        vf.add_const.insert(dst, (l, c, flags, dst_ty));
                     } else if let Some(&c) = vf.u_consts.get(&l) {
-                        vf.add_const.insert(dst, (r, c, flags));
+                        vf.add_const.insert(dst, (r, c, flags, dst_ty));
                     } else {
                         vf.add_dyn.insert(dst, (l, r));
                     }
@@ -1202,7 +1221,7 @@ fn eliminate_bounds_checks_func(func: &mut Function) {
                             let arg = vf.canon(args[pi]);
                             if cfg.dominates(bi, *pred) {
                                 // Back-edge: must be `param + c` (c > 0) without signed wrap.
-                                if let Some(&(base, c, flags)) = vf.add_const.get(&arg) {
+                                if let Some(&(base, c, flags, _)) = vf.add_const.get(&arg) {
                                     if vf.canon(base) == p_canon
                                         && back_edge_step_cannot_wrap(
                                             func, &cfg, bi, *pred, param, pty, c, flags,

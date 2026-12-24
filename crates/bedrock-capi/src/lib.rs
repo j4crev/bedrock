@@ -234,6 +234,39 @@ unsafe fn read_required_cstr(ptr: *const c_char, field: &str) -> Result<String, 
     })
 }
 
+unsafe fn checked_raw_slice<'a, T>(
+    ptr: *const T,
+    count: usize,
+    field: &str,
+) -> Result<&'a [T], ApiError> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            format!("`{field}` is NULL while count is {count}"),
+        ));
+    }
+    if !(ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        return Err(ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            format!("`{field}` pointer is not properly aligned"),
+        ));
+    }
+    let byte_len = count.checked_mul(std::mem::size_of::<T>());
+    if byte_len.is_none_or(|n| n > isize::MAX as usize) {
+        return Err(ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            format!("`{field}` length {count} exceeds maximum addressable slice size"),
+        ));
+    }
+    Ok(slice::from_raw_parts(ptr, count))
+}
+
 unsafe fn read_string_array(
     arr: *const *const c_char,
     count: usize,
@@ -242,15 +275,15 @@ unsafe fn read_string_array(
     if count == 0 {
         return Ok(Vec::new());
     }
-    if arr.is_null() {
-        return Err(ApiError::simple(
+    let ptrs = checked_raw_slice(arr, count, field)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| {
+        ApiError::simple(
             BedrockStatus::ErrInvalidArg,
             "E_INVALID_ARG",
-            format!("`{field}` is NULL while `{field}_count` is {count}"),
-        ));
-    }
-    let ptrs = slice::from_raw_parts(arr, count);
-    let mut out = Vec::with_capacity(count);
+            format!("`{field}` count {count} exceeds available memory"),
+        )
+    })?;
     for (idx, &p) in ptrs.iter().enumerate() {
         let s = read_required_cstr(p, &format!("{field}[{idx}]"))?;
         out.push(s);
@@ -281,7 +314,11 @@ unsafe fn read_module_input(
             })?
             .to_string()
     } else {
-        let bytes = slice::from_raw_parts(input.source as *const u8, input.source_len);
+        let bytes = checked_raw_slice(
+            input.source as *const u8,
+            input.source_len,
+            &format!("modules[{index}].source"),
+        )?;
         std::str::from_utf8(bytes)
             .map_err(|_| {
                 ApiError::simple(
@@ -326,9 +363,16 @@ unsafe fn parse_and_verify_inputs(
         ));
     }
 
-    let inputs = slice::from_raw_parts(modules, module_count);
+    let inputs = checked_raw_slice(modules, module_count, "modules")?;
     let mut sources = SourceMap::new();
-    let mut parsed = Vec::with_capacity(module_count);
+    let mut parsed = Vec::new();
+    parsed.try_reserve_exact(module_count).map_err(|_| {
+        ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            format!("`module_count` {module_count} exceeds available memory"),
+        )
+    })?;
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut had_parse_err = false;
 
@@ -396,22 +440,33 @@ unsafe fn options_to_build_config(
     if options.is_null() {
         return Ok(cfg);
     }
+    if !(options as usize).is_multiple_of(std::mem::align_of::<BedrockBuildOptions>()) {
+        return Err(ApiError::simple(
+            BedrockStatus::ErrInvalidArg,
+            "E_INVALID_ARG",
+            "`options` pointer is not properly aligned",
+        ));
+    }
 
-    let opts = &*options;
+    // Read ONLY the leading `struct_size` field before touching the rest of the struct so an
+    // ABI-mismatched caller passing an older, smaller struct never triggers an OOB read or UB.
+    let struct_size = ptr::read(ptr::addr_of!((*options).struct_size));
     let expected_size = std::mem::size_of::<BedrockBuildOptions>() as u32;
-    if opts.struct_size != 0 && opts.struct_size != expected_size {
+    if struct_size != 0 && struct_size != expected_size {
         return Err(ApiError::simple(
             BedrockStatus::ErrInvalidArg,
             "E_INVALID_ARG",
             format!(
-                "BedrockBuildOptions.struct_size mismatch: expected {expected_size} (or 0), got {}",
-                opts.struct_size
+                "BedrockBuildOptions.struct_size mismatch: expected {expected_size} (or 0), got {struct_size}"
             ),
         ));
     }
 
-    cfg.optimize = opts.optimize;
-    cfg.opt_level = match opts.opt_level {
+    // Read `bool` fields via raw `u8` so a C caller passing a non-0/1 byte cannot cause Rust `bool` UB.
+    let read_c_bool = |p: *const bool| -> bool { ptr::read(p.cast::<u8>()) != 0 };
+    cfg.optimize = read_c_bool(ptr::addr_of!((*options).optimize));
+    let opt_level = ptr::read(ptr::addr_of!((*options).opt_level));
+    cfg.opt_level = match opt_level {
         BEDROCK_OPT_DEFAULT => None,
         BEDROCK_OPT_NONE => Some(OptLevel::None),
         BEDROCK_OPT_O1 => Some(OptLevel::O1),
@@ -427,10 +482,11 @@ unsafe fn options_to_build_config(
             ));
         }
     };
-    cfg.debug_info = opts.debug_info;
-    cfg.strip = opts.strip;
+    cfg.debug_info = read_c_bool(ptr::addr_of!((*options).debug_info));
+    cfg.strip = read_c_bool(ptr::addr_of!((*options).strip));
 
-    cfg.output_kind = match opts.output_kind {
+    let output_kind = ptr::read(ptr::addr_of!((*options).output_kind));
+    cfg.output_kind = match output_kind {
         BEDROCK_OUTPUT_EXECUTABLE => OutputKind::Executable,
         BEDROCK_OUTPUT_OBJECT => OutputKind::Object,
         BEDROCK_OUTPUT_STATIC_LIB => OutputKind::StaticLib,
@@ -444,7 +500,8 @@ unsafe fn options_to_build_config(
         }
     };
 
-    cfg.lto = match opts.lto {
+    let lto = ptr::read(ptr::addr_of!((*options).lto));
+    cfg.lto = match lto {
         BEDROCK_LTO_NONE => LtoMode::None,
         BEDROCK_LTO_THIN => LtoMode::Thin,
         BEDROCK_LTO_FULL => LtoMode::Full,
@@ -457,8 +514,10 @@ unsafe fn options_to_build_config(
         }
     };
 
-    let pgo_path = read_optional_cstr(opts.pgo_path, "options.pgo_path")?;
-    cfg.pgo = match opts.pgo_mode {
+    let pgo_path_ptr = ptr::read(ptr::addr_of!((*options).pgo_path));
+    let pgo_mode = ptr::read(ptr::addr_of!((*options).pgo_mode));
+    let pgo_path = read_optional_cstr(pgo_path_ptr, "options.pgo_path")?;
+    cfg.pgo = match pgo_mode {
         BEDROCK_PGO_NONE => PgoMode::None,
         BEDROCK_PGO_GENERATE => match pgo_path {
             Some(p) if !p.is_empty() => PgoMode::Generate(Some(PathBuf::from(p))),
@@ -483,20 +542,29 @@ unsafe fn options_to_build_config(
         }
     };
 
-    let triple = read_optional_cstr(opts.target_triple, "options.target_triple")?;
+    let target_triple_ptr = ptr::read(ptr::addr_of!((*options).target_triple));
+    let cpu_ptr = ptr::read(ptr::addr_of!((*options).cpu));
+    let features_ptr = ptr::read(ptr::addr_of!((*options).features));
+    let features_count = ptr::read(ptr::addr_of!((*options).features_count));
+    let linker_ptr = ptr::read(ptr::addr_of!((*options).linker));
+    let cache_dir_ptr = ptr::read(ptr::addr_of!((*options).cache_dir));
+    let extra_link_args_ptr = ptr::read(ptr::addr_of!((*options).extra_link_args));
+    let extra_link_args_count = ptr::read(ptr::addr_of!((*options).extra_link_args_count));
+
+    let triple = read_optional_cstr(target_triple_ptr, "options.target_triple")?;
     let mut target = match triple {
         Some(t) if !t.is_empty() => TargetSpec::cross(t),
         _ => TargetSpec::portable_host(),
     };
-    if let Some(cpu) = read_optional_cstr(opts.cpu, "options.cpu")? {
+    if let Some(cpu) = read_optional_cstr(cpu_ptr, "options.cpu")? {
         if !cpu.is_empty() {
             target.cpu = Some(cpu);
         }
     }
-    target.features = read_string_array(opts.features, opts.features_count, "options.features")?;
+    target.features = read_string_array(features_ptr, features_count, "options.features")?;
     cfg.target = target;
 
-    if let Some(linker) = read_optional_cstr(opts.linker, "options.linker")? {
+    if let Some(linker) = read_optional_cstr(linker_ptr, "options.linker")? {
         if !linker.is_empty() {
             cfg.linker = match linker.as_str() {
                 "default" => LinkerKind::Default,
@@ -507,15 +575,15 @@ unsafe fn options_to_build_config(
         }
     }
 
-    if let Some(cache_dir) = read_optional_cstr(opts.cache_dir, "options.cache_dir")? {
+    if let Some(cache_dir) = read_optional_cstr(cache_dir_ptr, "options.cache_dir")? {
         if !cache_dir.is_empty() {
             cfg.cache_dir = Some(PathBuf::from(cache_dir));
         }
     }
 
     cfg.extra_link_args = read_string_array(
-        opts.extra_link_args,
-        opts.extra_link_args_count,
+        extra_link_args_ptr,
+        extra_link_args_count,
         "options.extra_link_args",
     )?;
 
@@ -2410,5 +2478,67 @@ fn @main() -> i32 {
         }
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn security_capi_guards_small_struct_size_slice_bounds_and_zero_sized_array_dos() {
+        let src =
+            CString::new("export fn @f() -> i32 {\n entry:\n %z = iconst i32 0\n ret %z\n}\n")
+                .unwrap();
+        let name = CString::new("ok.brir").unwrap();
+        let mod_in = BedrockModuleInput {
+            name: name.as_ptr(),
+            source: src.as_ptr(),
+            source_len: 0,
+        };
+
+        unsafe {
+            // 1. Small heap-allocated 8-byte aligned buffer with struct_size=8 must fail BEFORE reading 104 bytes.
+            #[repr(C, align(8))]
+            struct SmallOpts {
+                struct_size: u32,
+                _pad: u32,
+            }
+            let small_buf = Box::new(SmallOpts {
+                struct_size: 8,
+                _pad: 0,
+            });
+            let small_ptr = (&*small_buf as *const SmallOpts).cast::<BedrockBuildOptions>();
+            let mut out_ll: *mut c_char = ptr::null_mut();
+            let mut diag: *mut c_char = ptr::null_mut();
+            let st = bedrock_emit_llvm(&mod_in, small_ptr, &mut out_ll, &mut diag);
+            assert_eq!(st, BedrockStatus::ErrInvalidArg);
+            assert!(out_ll.is_null());
+            let msg = take_cstr(diag).unwrap_or_default();
+            assert!(msg.contains("struct_size mismatch"), "{msg}");
+
+            // 2. Oversized `source_len > isize::MAX` must be rejected cleanly without UB.
+            let huge_in = BedrockModuleInput {
+                name: name.as_ptr(),
+                source: src.as_ptr(),
+                source_len: (isize::MAX as usize).saturating_add(1),
+            };
+            diag = ptr::null_mut();
+            let st2 = bedrock_check(&huge_in, 1, &mut diag);
+            assert_eq!(st2, BedrockStatus::ErrInvalidArg);
+            let _ = take_cstr(diag);
+
+            // 3. Nested zero-sized array C ABI spec must finish in O(1) without hanging.
+            let dos_spec =
+                CString::new("struct { [[struct {}; 4294967295]; 4294967295], i32 }").unwrap();
+            let ret_spec = CString::new("void").unwrap();
+            let mut out_json: *mut c_char = ptr::null_mut();
+            diag = ptr::null_mut();
+            let st3 = bedrock_c_lower_sig(
+                BEDROCK_CABI_SYSV64,
+                dos_spec.as_ptr(),
+                ret_spec.as_ptr(),
+                false,
+                &mut out_json,
+                &mut diag,
+            );
+            assert_eq!(st3, BedrockStatus::Ok, "diag={:?}", take_cstr(diag));
+            assert!(take_cstr(out_json).unwrap().contains("\"params\""));
+        }
     }
 }

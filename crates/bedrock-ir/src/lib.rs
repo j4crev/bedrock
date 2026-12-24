@@ -1856,4 +1856,162 @@ fn @f(%n: u64) -> void {
         let rerr = verify_module(&m_reg).unwrap_err();
         assert!(rerr.to_string().contains("must be `ptr`"), "{rerr}");
     }
+
+    #[test]
+    fn security_region_verifier_blocks_must_region_alloc_prov_asm_and_musttail_escapes() {
+        // 1. select(cond, region_ptr, outer_ptr) must NOT satisfy same-region store destination check.
+        let sel_escape = parse_module(
+            r#"
+fn @sel_escape(%outer: ptr, %cond: bool) -> void {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %p = region_alloc %r, %sz, align 8
+    %dst = select %cond, %p, %outer
+    store ptr %dst, %p
+    region_exit %r
+    ret
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_module(&sel_escape).unwrap_err().code(),
+            "E_VERIFY_REGION"
+        );
+
+        // 2. Block parameter merging region_ptr and outer_ptr must NOT allow storing region_ptr.
+        let phi_escape = parse_module(
+            r#"
+fn @phi_escape(%outer: ptr, %cond: bool) -> void {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %p = region_alloc %r, %sz, align 8
+    br_if %cond, merge(%p), merge(%outer)
+  merge(%dst: ptr):
+    store ptr %dst, %p
+    region_exit %r
+    ret
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_module(&phi_escape).unwrap_err().code(),
+            "E_VERIFY_REGION"
+        );
+
+        // 3. Tainted zero offset added to outer_ptr must NOT turn outer_ptr into a must-region target.
+        let zero_off_escape = parse_module(
+            r#"
+fn @zero_off_escape(%outer: ptr) -> void {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %p = region_alloc %r, %sz, align 8
+    %pi = ptr_to_int u64 %p
+    %z = xor %pi, %pi
+    %dst = ptr_add %outer, %z
+    store ptr %dst, %p
+    region_exit %r
+    ret
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_module(&zero_off_escape).unwrap_err().code(),
+            "E_VERIFY_REGION"
+        );
+
+        // 4. Merging Known({p1}) with Unknown alloc_prov on block param must stay Unknown (not drop taint).
+        let alloc_prov_escape = parse_module(
+            r#"
+fn @alloc_prov_escape(%cond: bool) -> ptr {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %p1 = region_alloc %r, %sz, align 8
+    %p2 = region_alloc %r, %sz, align 8
+    %p3 = region_alloc %r, %sz, align 8
+    store ptr %p2, %p3
+    %i2 = ptr_to_int u64 %p2
+    %unk = int_to_ptr %i2
+    br_if %cond, merge(%p1), merge(%unk)
+  merge(%slot: ptr):
+    %leaked = load ptr %slot
+    region_exit %r
+    ret %leaked
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_module(&alloc_prov_escape).unwrap_err().code(),
+            "E_VERIFY_REGION"
+        );
+
+        // 5. Inline asm must not receive region-derived pointers.
+        let asm_escape = parse_module(
+            r#"
+fn @asm_escape(%outer: ptr) -> void {
+  entry:
+    %r = region_enter
+    %sz = iconst u64 8
+    %p = region_alloc %r, %sz, align 8
+    asm sideeffect "", "r,r" (%p, %outer)
+    region_exit %r
+    ret
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_module(&asm_escape).unwrap_err().code(),
+            "E_VERIFY_REGION"
+        );
+
+        // 6. musttail stack_alloc escape via helper call or soa_store/soa_load must be blocked.
+        let tail_call_escape = parse_module(
+            r#"
+fn @id_ptr(%p: ptr) -> ptr {
+  entry:
+    ret %p
+}
+tail fn @sink(%p: ptr) -> void {
+  entry:
+    ret
+}
+tail fn @bad_tail() -> void {
+  entry:
+    %s = stack_alloc 8, align 8
+    %q = call @id_ptr(%s)
+    tail_call @sink(%q)
+}
+"#,
+        )
+        .unwrap();
+        assert!(verify_module(&tail_call_escape).is_err());
+
+        let tail_soa_escape = parse_module(
+            r#"
+soa @Box { p: ptr }
+tail fn @sink(%p: ptr) -> void {
+  entry:
+    ret
+}
+tail fn @bad_soa_tail(%t: soa<@Box>) -> void {
+  entry:
+    %s = stack_alloc 8, align 8
+    %z = iconst u64 0
+    soa_store @Box.p %t, %z, %s
+    %q = soa_load @Box.p %t, %z
+    tail_call @sink(%q)
+}
+"#,
+        )
+        .unwrap();
+        assert!(verify_module(&tail_soa_escape).is_err());
+    }
 }

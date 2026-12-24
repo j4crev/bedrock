@@ -126,11 +126,29 @@ pub fn lower_soa_module(mut m: Module) {
 
     // Build compact live field list per schema, dedicated header region per schema,
     // and (schema, field) -> (compact_slot, region_id).
+    // Scan existing `alias_region` IDs in the module so SoA-generated regions never collide with user IDs.
+    let next_region: u32 = 1000u32
+    for f in m.functions {
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst {
+                    .Load { attrs, .. } | .Store { attrs, .. } => {
+                        if attrs.alias_region is .Some(r) {
+                            if r >= next_region { next_region = r + 1u32 }
+                        }
+                    }
+                    .StreamSlice { alias_region: .Some(r), .. } => {
+                        if r >= next_region { next_region = r + 1u32 }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let live_lists: Vec<Vec<u32>> = []
     let header_regions: Vec<u32> = []
     let field_slot: Map<u64, u64> = Map.new()
     let field_region: Map<u64, u32> = Map.new()
-    let next_region: u32 = 1000u32
     for si in 0..m.soas.len() {
         let sid = SoaId { id: si.to_u32() }
         header_regions.push(next_region)
@@ -230,15 +248,36 @@ pub fn lower_soa_module(mut m: Module) {
                         let c64 = m.functions[fi].alloc_value(.U64)
                         new_insts.push(.IConst { dst: c64, ty: .U64, value: Int128.from_u64(64u64) }); new_locs.push(iloc.clone())
                         if allocator is .Some(alloc_fp) {
-                            new_insts.push(.CallIndirect {
-                                dsts: [dst],
-                                callee_ptr: alloc_fp,
-                                param_tys: [.U64, .U64],
-                                param_attrs: [.None, .None],
-                                ret_tys: [.Ptr],
-                                args: [c64, total],
-                            })
-                            new_locs.push(iloc.clone())
+                            // Runtime null-hook fallback: if `alloc_fp == null`, call libc `aligned_alloc`.
+                            if aligned_alloc_callee is .Some(ac) {
+                                let hook_null = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() }); new_locs.push(iloc.clone())
+                                let is_null_hook = m.functions[fi].alloc_value(.Bool)
+                                new_insts.push(.Icmp { dst: is_null_hook, op: .Eq, lhs: alloc_fp, rhs: hook_null }); new_locs.push(iloc.clone())
+                                let libc_fp = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.FuncAddr { dst: libc_fp, callee: ac }); new_locs.push(iloc.clone())
+                                let eff_fp = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.Select { dst: eff_fp, cond: is_null_hook, on_true: libc_fp, on_false: alloc_fp }); new_locs.push(iloc.clone())
+                                new_insts.push(.CallIndirect {
+                                    dsts: [dst],
+                                    callee_ptr: eff_fp,
+                                    param_tys: [.U64, .U64],
+                                    param_attrs: [.None, .None],
+                                    ret_tys: [.Ptr],
+                                    args: [c64, total],
+                                })
+                                new_locs.push(iloc.clone())
+                            } else {
+                                new_insts.push(.CallIndirect {
+                                    dsts: [dst],
+                                    callee_ptr: alloc_fp,
+                                    param_tys: [.U64, .U64],
+                                    param_attrs: [.None, .None],
+                                    ret_tys: [.Ptr],
+                                    args: [c64, total],
+                                })
+                                new_locs.push(iloc.clone())
+                            }
                         } else if aligned_alloc_callee is .Some(ac) {
                             new_insts.push(.Call { dsts: [dst], callee: ac, args: [c64, total], arg_attrs: [] })
                             new_locs.push(iloc.clone())
@@ -264,15 +303,35 @@ pub fn lower_soa_module(mut m: Module) {
                     }
                     .SoaFree { table, deallocator } => {
                         if deallocator is .Some(free_fp) {
-                            new_insts.push(.CallIndirect {
-                                dsts: [],
-                                callee_ptr: free_fp,
-                                param_tys: [.Ptr],
-                                param_attrs: [.None],
-                                ret_tys: [],
-                                args: [table],
-                            })
-                            new_locs.push(iloc.clone())
+                            if free_callee is .Some(fc) {
+                                let hook_null = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.IConst { dst: hook_null, ty: .Ptr, value: Int128.zero() }); new_locs.push(iloc.clone())
+                                let is_null_hook = m.functions[fi].alloc_value(.Bool)
+                                new_insts.push(.Icmp { dst: is_null_hook, op: .Eq, lhs: free_fp, rhs: hook_null }); new_locs.push(iloc.clone())
+                                let libc_fp = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.FuncAddr { dst: libc_fp, callee: fc }); new_locs.push(iloc.clone())
+                                let eff_fp = m.functions[fi].alloc_value(.Ptr)
+                                new_insts.push(.Select { dst: eff_fp, cond: is_null_hook, on_true: libc_fp, on_false: free_fp }); new_locs.push(iloc.clone())
+                                new_insts.push(.CallIndirect {
+                                    dsts: [],
+                                    callee_ptr: eff_fp,
+                                    param_tys: [.Ptr],
+                                    param_attrs: [.None],
+                                    ret_tys: [],
+                                    args: [table],
+                                })
+                                new_locs.push(iloc.clone())
+                            } else {
+                                new_insts.push(.CallIndirect {
+                                    dsts: [],
+                                    callee_ptr: free_fp,
+                                    param_tys: [.Ptr],
+                                    param_attrs: [.None],
+                                    ret_tys: [],
+                                    args: [table],
+                                })
+                                new_locs.push(iloc.clone())
+                            }
                         } else if free_callee is .Some(fc) {
                             new_insts.push(.Call { dsts: [], callee: fc, args: [table], arg_attrs: [] })
                             new_locs.push(iloc.clone())

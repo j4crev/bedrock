@@ -81,7 +81,97 @@ priv fn remap_inst(vmap: Map<ValueId, ValueId>, inst: Inst) -> Inst {
             dsts: remap_vals(vmap, dsts), template: template.clone(), constraints: constraints.clone(),
             args: remap_vals(vmap, args), ret_tys: ret_tys.clone(), side_effects, align_stack, intel_dialect,
         }
-        other => other.clone()
+        .SoaAlloc { dst, schema, count, allocator } => .SoaAlloc {
+            dst: remap_val(vmap, dst), schema, count: remap_val(vmap, count),
+            allocator: if allocator is .Some(a) { .Some(remap_val(vmap, a)) } else { .None },
+        }
+        .SoaFree { table, deallocator } => .SoaFree {
+            table: remap_val(vmap, table),
+            deallocator: if deallocator is .Some(d) { .Some(remap_val(vmap, d)) } else { .None },
+        }
+        .SoaLoad { dst, schema, field, table, index } => .SoaLoad {
+            dst: remap_val(vmap, dst), schema, field, table: remap_val(vmap, table), index: remap_val(vmap, index),
+        }
+        .SoaStore { schema, field, table, index, val } => .SoaStore {
+            schema, field, table: remap_val(vmap, table), index: remap_val(vmap, index), val: remap_val(vmap, val),
+        }
+        .StreamSlice { dst, elem, base, len, alias_region, align } => .StreamSlice {
+            dst: remap_val(vmap, dst), elem, base: remap_val(vmap, base), len: remap_val(vmap, len), alias_region, align,
+        }
+        .StreamSoa { dst, schema, field, table, len } => .StreamSoa {
+            dst: remap_val(vmap, dst), schema, field, table: remap_val(vmap, table), len: remap_val(vmap, len),
+        }
+        .StreamRange { dst, start, end } => .StreamRange {
+            dst: remap_val(vmap, dst), start: remap_val(vmap, start), end: remap_val(vmap, end),
+        }
+        .StreamMap { dst, stream, func, env } => .StreamMap {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), func, env: remap_vals(vmap, env),
+        }
+        .StreamFilter { dst, stream, pred, env } => .StreamFilter {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), pred, env: remap_vals(vmap, env),
+        }
+        .StreamReduce { dst, stream, init, func, env } => .StreamReduce {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), init: remap_val(vmap, init), func, env: remap_vals(vmap, env),
+        }
+        .StreamCountEq { dst, stream, needle } => .StreamCountEq {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), needle: remap_val(vmap, needle),
+        }
+        .StreamFindEq { dst, stream, needle } => .StreamFindEq {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), needle: remap_val(vmap, needle),
+        }
+        .StreamFindAny { dst, stream, needles } => .StreamFindAny {
+            dst: remap_val(vmap, dst), stream: remap_val(vmap, stream), needles: remap_vals(vmap, needles),
+        }
+        .RegionEnter { dst, allocator, deallocator } => .RegionEnter {
+            dst: remap_val(vmap, dst),
+            allocator: if allocator is .Some(a) { .Some(remap_val(vmap, a)) } else { .None },
+            deallocator: if deallocator is .Some(d) { .Some(remap_val(vmap, d)) } else { .None },
+        }
+        .RegionAlloc { dst, reg, size, align } => .RegionAlloc {
+            dst: remap_val(vmap, dst), reg: remap_val(vmap, reg), size: remap_val(vmap, size), align,
+        }
+        .RegionExit { reg } => .RegionExit { reg: remap_val(vmap, reg) }
+    }
+}
+
+priv fn rewrite_tce_target(vmap: Map<ValueId, ValueId>, loop_bb: BlockId, loop_params: Vec<ValueId>, t: BranchTarget) -> BranchTarget {
+    if t.block.id == 0u32 {
+        BranchTarget { block: loop_bb, args: loop_params.clone() }
+    } else {
+        BranchTarget { block: t.block, args: remap_vals(vmap, t.args) }
+    }
+}
+
+priv fn remap_tce_term(vmap: Map<ValueId, ValueId>, loop_bb: BlockId, loop_params: Vec<ValueId>, term: Term) -> Term {
+    match term {
+        .Ret { values } => .Ret { values: remap_vals(vmap, values) }
+        .Br { target, loop_hint } => .Br { target: rewrite_tce_target(vmap, loop_bb, loop_params, target), loop_hint }
+        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+            cond: remap_val(vmap, cond),
+            then_target: rewrite_tce_target(vmap, loop_bb, loop_params, then_target),
+            else_target: rewrite_tce_target(vmap, loop_bb, loop_params, else_target),
+            loop_hint,
+        }
+        .Switch { scrutinee, default_target, cases } => {
+            let ncases: Vec<SwitchCase> = []
+            for c in cases {
+                ncases.push(SwitchCase { value: c.value, target: rewrite_tce_target(vmap, loop_bb, loop_params, c.target) })
+            }
+            .Switch {
+                scrutinee: remap_val(vmap, scrutinee),
+                default_target: rewrite_tce_target(vmap, loop_bb, loop_params, default_target),
+                cases: move ncases,
+            }
+        }
+        .TailCall { callee, args } => .TailCall { callee, args: remap_vals(vmap, args) }
+        .TailCallIndirect { callee_ptr, param_tys, ret_tys, args } => .TailCallIndirect {
+            callee_ptr: remap_val(vmap, callee_ptr),
+            param_tys: param_tys.clone(),
+            ret_tys: ret_tys.clone(),
+            args: remap_vals(vmap, args),
+        }
+        .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+        .Unreachable => .Unreachable
     }
 }
 
@@ -180,6 +270,7 @@ priv fn eliminate_self_tail_calls(mut m: Module) {
             loop_params.push(lp)
             vmap.insert(pv, lp)
         }
+        let loop_params_copy = loop_params.clone()
         m.functions[fi].blocks[loop_bi].params = move loop_params
 
         // Move block 0's body into `loop_bb` (keeping `StackAlloc`s in entry block 0).
@@ -233,9 +324,9 @@ priv fn eliminate_self_tail_calls(mut m: Module) {
                 }
                 .TailCallIndirect { .. } => {
                     has_remaining_tc = true
-                    remap_term_vals(vmap, m.functions[fi].blocks[bi].term)
+                    remap_tce_term(vmap, loop_bb, loop_params_copy, m.functions[fi].blocks[bi].term)
                 }
-                other => remap_term_vals(vmap, other)
+                other => remap_tce_term(vmap, loop_bb, loop_params_copy, other)
             }
             m.functions[fi].blocks[bi].term = move new_term
         }
@@ -258,7 +349,20 @@ priv fn is_inline_eligible(callee: Function) -> bool {
     for b in callee.blocks {
         total_insts += b.insts.len()
         for inst in b.insts {
-            if (inst is .StackAlloc) || (inst is .RegionEnter) || (inst is .InlineAsm) { return false }
+            if (inst is .StackAlloc) || (inst is .RegionEnter) || (inst is .RegionAlloc)
+                || (inst is .RegionExit) || (inst is .InlineAsm) || (inst is .SoaAlloc)
+                || (inst is .SoaFree) || (inst is .SoaLoad) || (inst is .SoaStore)
+                || (inst is .StreamSlice) || (inst is .StreamSoa) || (inst is .StreamRange)
+                || (inst is .StreamMap) || (inst is .StreamFilter) || (inst is .StreamReduce)
+                || (inst is .StreamCountEq) || (inst is .StreamFindEq) || (inst is .StreamFindAny) {
+                return false
+            }
+            match inst {
+                .Load { attrs, .. } | .Store { attrs, .. } => {
+                    if attrs.alias_region is .Some(_) { return false }
+                }
+                _ => {}
+            }
         }
         if (b.term is .TailCall) || (b.term is .TailCallIndirect) { return false }
     }

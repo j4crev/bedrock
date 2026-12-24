@@ -1900,4 +1900,120 @@ export fn @sum_const_div() -> i32 {
             "constant-divisor loop must NOT be div-strength-reduced"
         );
     }
+
+    #[test]
+    fn security_bounds_preserves_signed_width_and_dominance_and_inline_respects_alias_region() {
+        // 1. u8 255 (-1 signed) must NOT be treated as non-negative to drop `uge %x, %len`.
+        let src_u8 = r#"
+export fn @u8_neg(%len: u8) -> u8 {
+  entry:
+    %x = iconst u8 255
+    %c = icmp slt %x, %len
+    br_if %c, taken(), exit()
+  taken:
+    %oob = icmp uge %x, %len
+    trap_if %oob, "must_keep_u8"
+    ret %x
+  exit:
+    ret %len
+}
+"#;
+        let mut m1 = parse_module(src_u8).unwrap();
+        verify_module(&m1).unwrap();
+        optimize_module(&mut m1, &OptConfig::default());
+        verify_module(&m1).unwrap();
+        assert!(
+            format_module(&m1).contains("must_keep_u8"),
+            "bounds pass must not drop trap for u8 255:\n{}",
+            format_module(&m1)
+        );
+
+        // 2. u32 add nsw with 0xFFFFFFFF (-1 in 32-bit) must NOT be treated as non-negative.
+        let src_u32 = r#"
+export fn @u32_add_nsw(%base: u32, %len: u32) -> u32 {
+  entry:
+    %z = iconst u32 0
+    %pos = icmp sge %base, %z
+    br_if %pos, body(), exit()
+  body:
+    %m1 = iconst u32 4294967295
+    %v = add nsw %base, %m1
+    %lt = icmp slt %v, %len
+    br_if %lt, chk(), exit()
+  chk:
+    %oob = icmp uge %v, %len
+    trap_if %oob, "must_keep_u32"
+    ret %v
+  exit:
+    ret %z
+}
+"#;
+        let mut m2 = parse_module(src_u32).unwrap();
+        verify_module(&m2).unwrap();
+        optimize_module(&mut m2, &OptConfig::default());
+        verify_module(&m2).unwrap();
+        assert!(
+            format_module(&m2).contains("must_keep_u32"),
+            "bounds pass must not drop trap for u32 add nsw -1:\n{}",
+            format_module(&m2)
+        );
+
+        // 3. Merged else -> body back-edge must NOT falsely prove IV cannot wrap past i64::MAX.
+        let src_dom = r#"
+export fn @wrap_dom(%n: i64, %k: i64) -> i64 {
+  entry:
+    %z = iconst i64 0
+    br hdr(%z)
+  hdr(%i: i64):
+    %lt = icmp slt %i, %n
+    br_if %lt, body(), else_blk()
+  else_blk:
+    %stop = icmp eq %i, %k
+    br_if %stop, done(%i), body()
+  body:
+    %neg = icmp slt %i, %z
+    trap_if %neg, "must_keep_wrap"
+    %one = iconst i64 1
+    %next = add %i, %one
+    br hdr(%next)
+  done(%res: i64):
+    ret %res
+}
+"#;
+        let mut m3 = parse_module(src_dom).unwrap();
+        verify_module(&m3).unwrap();
+        optimize_module(&mut m3, &OptConfig::default());
+        verify_module(&m3).unwrap();
+        assert!(
+            format_module(&m3).contains("must_keep_wrap"),
+            "bounds pass must not drop wraparound check when else_blk merges into body:\n{}",
+            format_module(&m3)
+        );
+
+        // 4. General inliner must NOT inline helpers containing `[region=N]` alias annotations.
+        let src_inl = r#"
+fn @swap_load_store(%a: ptr, %b: ptr) -> u64 {
+  entry:
+    %v = load u64 %a [region=1]
+    store u64 %b, %v [region=2]
+    ret %v
+}
+export fn @caller(%x: ptr, %y: ptr) -> u64 {
+  entry:
+    %r1 = call @swap_load_store(%x, %y)
+    %r2 = call @swap_load_store(%y, %x)
+    %s = add %r1, %r2
+    ret %s
+}
+"#;
+        let mut m4 = parse_module(src_inl).unwrap();
+        verify_module(&m4).unwrap();
+        optimize_module(&mut m4, &OptConfig::default());
+        verify_module(&m4).unwrap();
+        let ir4 = format_module(&m4);
+        assert!(
+            ir4.contains("call @swap_load_store("),
+            "inliner must not inline alias_region-annotated callee:\n{ir4}"
+        );
+    }
 }

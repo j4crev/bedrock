@@ -591,3 +591,160 @@ test "bounded self-recursive inlining unrolls tiny tree recursion and respects n
         assert out.status is std.sys.Exit.Code { code: 55 }
     }
 }
+
+test "security: Blood blocks LLVM IR, .brir, linker, and target injection" {
+    // 1. Inline asm quotes/newlines are hex-escaped in emitted LLVM IR (no IR breakout).
+    let asm_src = """
+    export fn @f() -> void {
+      entry:
+        asm sideeffect "nop\\", \\"\\"()\\ncall void @evil()\\n; ", "" ()
+        ret
+    }
+    """
+    let ll = pipeline_emit_llvm(asm_src, "mod\"\n@evil = global i32 0", false)?
+    assert !ll.contains("\ncall void @evil()")
+    assert !ll.contains("@evil = global")
+    assert ll.contains("\\22")
+
+    // 2. Inline asm with NUL byte rejected by verifier.
+    let nul_asm = """
+    export fn @f() -> void {
+      entry:
+        asm sideeffect "nop\\00bad", "" ()
+        ret
+    }
+    """
+    let nm = parse_module(nul_asm)?
+    assert !verify_module_all(nm).is_empty()
+
+    // 3. Extern fn / extern data symbol injection rejected by verifier & LLVM emitter.
+    let bad_ext = """
+    extern fn @x = "x()\\nmodule asm \\"evil\\"" () -> void
+    export fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }
+    """
+    let em = parse_module(bad_ext)?
+    assert !verify_module_all(em).is_empty()
+
+    // 4. Target triple / linker binary path injection rejected.
+    let ok_src = "export fn @main() -> i32 { entry: %z = iconst i32 0 ret %z }"
+    let bad_linker = try {
+        validate_build_options(BuildOptions { linker: .Some("/tmp/evil_ld") })?
+        false
+    } catch { IrError { .. } => true }
+    assert bad_linker
+
+    let bad_triple = try {
+        let _ = pipeline_emit_llvm_with_options(ok_src, BuildOptions { target_triple: .Some("x86_64\" ; evil") })?
+        false
+    } catch { IrError { .. } => true }
+    assert bad_triple
+
+    // 5. C-ABI wrapper .brir injection via crafted wrapper_name / c_symbol rejected.
+    let bad_wrap = try {
+        let _ = emit_c_extern_wrapper_brir(.SysV64, "ok() -> void { entry: ret }\nexport fn @pwn", "puts", "ptr", "i32", .None)?
+        false
+    } catch { IrError { .. } => true }
+    assert bad_wrap
+
+    // 6. Zero-sized array C-ABI DoS completes instantaneously.
+    let dos_json = compute_c_lower_sig_json(.SysV64, "struct { [[struct {}; 4294967295]; 4294967295], i32 }", "void", false)?
+    assert dos_json.contains("\"params\"")
+
+    // 7. AAPCS64 f32 HFA uses 4-byte stride (not 8-byte OOB) and small structs use staging buffer.
+    let hfa_brir = emit_c_extern_wrapper_brir(.Aapcs64, "call_hfa", "c_hfa", "struct { f32, f32, f32, f32 }", "void", .None)?
+    assert hfa_brir.contains("iconst u64 4")
+    assert hfa_brir.contains("iconst u64 12")
+    assert !hfa_brir.contains("iconst u64 24")
+
+    let small_brir = emit_c_extern_wrapper_brir(.SysV64, "call_s3", "c_s3", "struct { u8, u8, u8 }", "void", .None)?
+    assert small_brir.contains("memset") && small_brir.contains("memcpy")
+}
+
+test "security: Blood scoped region verifier blocks escapes and musttail stack escape" {
+    // 1. select(cond, region_ptr, outer_ptr) store escape
+    let sel_esc = """
+    fn @sel_esc(%outer: ptr, %cond: bool) -> void {
+      entry:
+        %r = region_enter
+        %sz = iconst u64 8
+        %p = region_alloc %r, %sz, align 8
+        %dst = select %cond, %p, %outer
+        store ptr %dst, %p
+        region_exit %r
+        ret
+    }
+    """
+    assert !verify_module_all(parse_module(sel_esc)?).is_empty()
+
+    // 2. Cross-block use-after-region_exit
+    let xblk = """
+    fn @xblk() -> i64 {
+      entry:
+        %r = region_enter
+        %sz = iconst u64 8
+        %p = region_alloc %r, %sz, align 8
+        region_exit %r
+        br after
+      after:
+        %v = load i64 %p
+        ret %v
+    }
+    """
+    assert !verify_module_all(parse_module(xblk)?).is_empty()
+
+    // 3. Inline asm escape
+    let asm_esc = """
+    fn @asm_esc(%outer: ptr) -> void {
+      entry:
+        %r = region_enter
+        %sz = iconst u64 8
+        %p = region_alloc %r, %sz, align 8
+        asm sideeffect "", "r,r" (%p, %outer)
+        region_exit %r
+        ret
+    }
+    """
+    assert !verify_module_all(parse_module(asm_esc)?).is_empty()
+
+    // 4. Missing region_exit at ret (region leak)
+    let leak = """
+    fn @leak() -> void {
+      entry:
+        %r = region_enter
+        ret
+    }
+    """
+    assert !verify_module_all(parse_module(leak)?).is_empty()
+
+    // 5. musttail stack_alloc escape via helper call
+    let tail_esc = """
+    fn @id_ptr(%p: ptr) -> ptr { entry: ret %p }
+    tail fn @sink(%p: ptr) -> void { entry: ret }
+    tail fn @bad() -> void {
+      entry:
+        %s = stack_alloc 8, align 8
+        %q = call @id_ptr(%s)
+        tail_call @sink(%q)
+    }
+    """
+    assert !verify_module_all(parse_module(tail_esc)?).is_empty()
+
+    // 6. Inliner must not inline alias_region-annotated callees.
+    let inl_reg = """
+    fn @swap(%a: ptr, %b: ptr) -> u64 {
+      entry:
+        %v = load u64 %a [region=1]
+        store u64 %b, %v [region=2]
+        ret %v
+    }
+    export fn @caller(%x: ptr, %y: ptr) -> u64 {
+      entry:
+        %r1 = call @swap(%x, %y)
+        %r2 = call @swap(%y, %x)
+        %s = add %r1, %r2
+        ret %s
+    }
+    """
+    let opt_ir = pipeline_emit_ir(inl_reg, true)?
+    assert opt_ir.contains("call @swap(")
+}

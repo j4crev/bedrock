@@ -1,0 +1,12 @@
+_bedrock_version
+_bedrock_spec
+_bedrock_build_options_default
+_bedrock_string_free
+_bedrock_check
+_bedrock_emit_ir
+_bedrock_emit_llvm
+_bedrock_build
+_bedrock_c_layout
+_bedrock_c_lower_sig
+_bedrock_c_emit_extern_wrapper
+_bedrock_c_emit_export_wrapper

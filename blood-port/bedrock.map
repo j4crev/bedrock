@@ -1,0 +1,17 @@
+BEDROCK_1 {
+  global:
+    bedrock_version;
+    bedrock_spec;
+    bedrock_build_options_default;
+    bedrock_string_free;
+    bedrock_check;
+    bedrock_emit_ir;
+    bedrock_emit_llvm;
+    bedrock_build;
+    bedrock_c_layout;
+    bedrock_c_lower_sig;
+    bedrock_c_emit_extern_wrapper;
+    bedrock_c_emit_export_wrapper;
+  local:
+    *;
+};

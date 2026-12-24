@@ -127,7 +127,10 @@ typedef struct BedrockBuildOptions {
     const char        *linker;
     /** Optional directory path for content-hashed incremental `.o` caching. */
     const char        *cache_dir;
-    /** Optional array of extra linker arguments (e.g. "-lm", "helper.o"). */
+    /**
+     * Optional array of trusted clang-driver / linker arguments (e.g. "-lm", "helper.o").
+     * SECURITY: Forwarded directly to `clang` during linking; never populate from untrusted input.
+     */
     const char *const *extra_link_args;
     /** Number of entries in `extra_link_args`. */
     size_t             extra_link_args_count;

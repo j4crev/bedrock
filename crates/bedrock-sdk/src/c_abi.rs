@@ -308,7 +308,13 @@ fn has_unaligned_field(ty: &CType, base_off: u32, abi: CAbi) -> bool {
                 return false;
             }
             let stride = elem.layout(abi).size;
-            (0..*len).any(|i| has_unaligned_field(elem, base_off.saturating_add(i * stride), abi))
+            if stride == 0 {
+                return has_unaligned_field(elem, base_off, abi);
+            }
+            // Alignment of `base_off + i * stride` modulo any power-of-2 alignment is fully
+            // determined by `i = 0` and (when `len > 1`) `i = 1`.
+            has_unaligned_field(elem, base_off, abi)
+                || (*len > 1 && has_unaligned_field(elem, base_off.saturating_add(stride), abi))
         }
         CType::Struct(fields) => {
             let sl = CStructLayout::compute(fields, abi);
@@ -604,10 +610,16 @@ fn lower_param_with_regs(
         if effective.is_float() {
             *fp_rem = fp_rem.saturating_sub(1);
         } else if matches!(effective, Type::I128 | Type::U128) {
-            if abi.is_aapcs64() && (*gp_rem % 2 == 1) {
-                *gp_rem -= 1;
+            if abi.is_aapcs64() {
+                if *gp_rem % 2 == 1 {
+                    *gp_rem -= 1;
+                }
+                *gp_rem = gp_rem.saturating_sub(2);
+            } else if *gp_rem >= 2 {
+                // SysV64 §3.2.3: an `i128` requires 2 GP registers atomically; if only 1 remains,
+                // it spills to memory without consuming the remaining GP register.
+                *gp_rem -= 2;
             }
-            *gp_rem = gp_rem.saturating_sub(2);
         } else {
             *gp_rem = gp_rem.saturating_sub(1);
         }
