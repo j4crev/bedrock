@@ -6,6 +6,10 @@ use bedrock_ir::{
 };
 
 const MAX_INLINE_INSTS: usize = 24;
+const SELF_INLINE_MAX_INITIAL_INSTS: usize = 16;
+const SELF_INLINE_MAX_INITIAL_BLOCKS: usize = 4;
+const SELF_INLINE_MAX_ROUNDS: usize = 2;
+const SELF_INLINE_MAX_RESULT_INSTS: usize = 96;
 
 /// Returns `true` if `func` carries an ABI-layout parameter attribute (`byval`/`sret`) that
 /// changes calling-convention semantics and prevents naive inlining / self-TCE without copying.
@@ -128,6 +132,307 @@ pub fn inline_small_functions(module: &mut Module) {
     }
 
     inline_tail_calls_and_eliminate_self_tail_calls(module);
+    inline_small_self_recursive_functions(module);
+}
+
+/// Bounded self-recursive inlining for tiny multi-block recursive functions (e.g., tree-recursive
+/// kernels like `fibonacci`, AST/tree base cases, small divide-and-conquer helpers).
+///
+/// Unrolls direct self-calls up to `SELF_INLINE_MAX_ROUNDS` levels deep using an immutable snapshot
+/// of the original function body, capped at `SELF_INLINE_MAX_RESULT_INSTS` to avoid I-cache bloat.
+fn inline_small_self_recursive_functions(module: &mut Module) {
+    for fi in 0..module.functions.len() {
+        let orig_insts = {
+            let f = &module.functions[fi];
+            if !can_self_inline(f, fi) {
+                continue;
+            }
+            f.blocks.iter().map(|b| b.insts.len()).sum::<usize>()
+        };
+
+        let orig = module.functions[fi].clone();
+        let mut is_param = vec![false; orig.value_types.len()];
+        for &p in &orig.params {
+            is_param[p.0 as usize] = true;
+        }
+
+        let func = &mut module.functions[fi];
+        let mut existing_names: HashSet<String> =
+            func.blocks.iter().map(|b| b.name.clone()).collect();
+        let mut seq: usize = 0;
+        let mut cur_insts = orig_insts;
+
+        for _round in 0..SELF_INLINE_MAX_ROUNDS {
+            let mut worklist: Vec<usize> = (0..func.blocks.len()).collect();
+            let mut wi = 0;
+            let mut did_any = false;
+
+            while wi < worklist.len() {
+                let bi = worklist[wi];
+                wi += 1;
+
+                if cur_insts + orig_insts > SELF_INLINE_MAX_RESULT_INSTS {
+                    break;
+                }
+
+                let call_pos = func.blocks[bi].insts.iter().position(|inst| {
+                    matches!(
+                        inst,
+                        Inst::Call {
+                            callee: Callee::Func(cid),
+                            ..
+                        } if cid.0 as usize == fi
+                    )
+                });
+                let Some(ci) = call_pos else {
+                    continue;
+                };
+
+                let (old_insts, old_locs) = {
+                    let pairs = func.blocks[bi].take_insts_with_locs();
+                    let mut is = Vec::with_capacity(pairs.len());
+                    let mut ls = Vec::with_capacity(pairs.len());
+                    for (i, l) in pairs {
+                        is.push(i);
+                        ls.push(l);
+                    }
+                    (is, ls)
+                };
+                let orig_term = std::mem::replace(&mut func.blocks[bi].term, Term::Unreachable);
+                let orig_term_loc = func.blocks[bi].term_loc.take();
+                let orig_loop_hint = func.blocks[bi].loop_hint.take();
+
+                let mut prefix_insts = Vec::with_capacity(ci);
+                let mut prefix_locs = Vec::with_capacity(ci);
+                let mut suffix_insts = Vec::with_capacity(old_insts.len().saturating_sub(ci + 1));
+                let mut suffix_locs = Vec::with_capacity(old_insts.len().saturating_sub(ci + 1));
+                let mut call_dsts = Vec::new();
+                let mut call_args = Vec::new();
+                let mut call_loc: Option<SourceLoc> = None;
+
+                for (idx, (inst, loc)) in old_insts.into_iter().zip(old_locs).enumerate() {
+                    if idx < ci {
+                        prefix_insts.push(inst);
+                        prefix_locs.push(loc);
+                    } else if idx == ci {
+                        if let Inst::Call { dsts, args, .. } = inst {
+                            call_dsts = dsts;
+                            call_args = args;
+                        }
+                        call_loc = loc;
+                    } else {
+                        suffix_insts.push(inst);
+                        suffix_locs.push(loc);
+                    }
+                }
+
+                // Allocate unique continuation block holding the suffix of `bi`.
+                let cont_name = fresh_block_name(&mut existing_names, &mut seq, "self_inl_cont");
+                let cont_id = BlockId(func.blocks.len() as u32);
+                let mut cont_block =
+                    Block::with_parts(cont_name, call_dsts.clone(), Vec::new(), orig_term);
+                cont_block.set_insts_with_locs(suffix_insts, suffix_locs);
+                cont_block.term_loc = orig_term_loc;
+                cont_block.loop_hint = orig_loop_hint;
+                func.blocks.push(cont_block);
+
+                // Remap values and blocks of `orig` into `func`.
+                let mut vmap: Vec<ValueId> = vec![ValueId(0); orig.value_types.len()];
+                for (&p, &a) in orig.params.iter().zip(call_args.iter()) {
+                    vmap[p.0 as usize] = a;
+                }
+                for (vi, &ty) in orig.value_types.iter().enumerate() {
+                    if !is_param[vi] {
+                        vmap[vi] = func.alloc_value(ty, None);
+                    }
+                }
+
+                let mut bmap: Vec<BlockId> = Vec::with_capacity(orig.blocks.len());
+                for cbi in 0..orig.blocks.len() {
+                    let bname = fresh_block_name(
+                        &mut existing_names,
+                        &mut seq,
+                        &format!("self_inl_b{cbi}"),
+                    );
+                    let nid = BlockId(func.blocks.len() as u32);
+                    bmap.push(nid);
+                    func.blocks.push(Block::with_parts(
+                        bname,
+                        Vec::new(),
+                        Vec::new(),
+                        Term::Unreachable,
+                    ));
+                }
+
+                let entry_id = bmap[0];
+                func.blocks[bi].set_insts_with_locs(prefix_insts, prefix_locs);
+                func.blocks[bi].term = Term::Br(BranchTarget {
+                    block: entry_id,
+                    args: Vec::new(),
+                });
+                func.blocks[bi].term_loc = call_loc.clone();
+
+                let remap_target = |t: &BranchTarget| BranchTarget {
+                    block: bmap[t.block.0 as usize],
+                    args: t.args.iter().map(|v| vmap[v.0 as usize]).collect(),
+                };
+
+                for cbi in 0..orig.blocks.len() {
+                    let dst_bi = bmap[cbi].0 as usize;
+                    let src_blk = &orig.blocks[cbi];
+                    let params: Vec<ValueId> =
+                        src_blk.params.iter().map(|v| vmap[v.0 as usize]).collect();
+                    let mut cloned_insts = Vec::with_capacity(src_blk.insts.len());
+                    let mut cloned_locs = Vec::with_capacity(src_blk.insts.len());
+                    for (ii, inst) in src_blk.insts.iter().enumerate() {
+                        let mut c = inst.clone();
+                        c.visit_uses_mut(|v| *v = vmap[v.0 as usize]);
+                        c.visit_defs_mut(|d| *d = vmap[d.0 as usize]);
+                        cloned_insts.push(c);
+                        cloned_locs
+                            .push(src_blk.inst_loc(ii).cloned().or_else(|| call_loc.clone()));
+                    }
+                    let new_term = match &src_blk.term {
+                        Term::Ret(vals) => Term::Br(BranchTarget {
+                            block: cont_id,
+                            args: if call_dsts.is_empty() {
+                                Vec::new()
+                            } else {
+                                vals.iter().map(|v| vmap[v.0 as usize]).collect()
+                            },
+                        }),
+                        Term::Br(t) => Term::Br(remap_target(t)),
+                        Term::BrIf {
+                            cond,
+                            then_target,
+                            else_target,
+                        } => Term::BrIf {
+                            cond: vmap[cond.0 as usize],
+                            then_target: remap_target(then_target),
+                            else_target: remap_target(else_target),
+                        },
+                        Term::Switch {
+                            scrutinee,
+                            default,
+                            cases,
+                        } => Term::Switch {
+                            scrutinee: vmap[scrutinee.0 as usize],
+                            default: remap_target(default),
+                            cases: cases
+                                .iter()
+                                .map(|(val, t)| (*val, remap_target(t)))
+                                .collect(),
+                        },
+                        Term::Trap { message, loc } => Term::Trap {
+                            message: message.clone(),
+                            loc: loc.clone(),
+                        },
+                        Term::Unreachable => Term::Unreachable,
+                        Term::Unterminated
+                        | Term::TailCall { .. }
+                        | Term::TailCallIndirect { .. } => unreachable!(),
+                    };
+                    func.blocks[dst_bi].params = params;
+                    func.blocks[dst_bi].set_insts_with_locs(cloned_insts, cloned_locs);
+                    func.blocks[dst_bi].term = new_term;
+                    func.blocks[dst_bi].term_loc =
+                        src_blk.term_loc.clone().or_else(|| call_loc.clone());
+                    func.blocks[dst_bi].loop_hint = src_blk.loop_hint;
+                }
+
+                // Suffix of `bi` moved into `cont_id`; scan it in the same round for sibling self-calls.
+                worklist.push(cont_id.0 as usize);
+                cur_insts = cur_insts.saturating_sub(1) + orig_insts;
+                did_any = true;
+            }
+
+            if !did_any || cur_insts + orig_insts > SELF_INLINE_MAX_RESULT_INSTS {
+                break;
+            }
+        }
+    }
+}
+
+fn fresh_block_name(existing: &mut HashSet<String>, seq: &mut usize, prefix: &str) -> String {
+    loop {
+        let cand = format!("{prefix}_{}", *seq);
+        *seq += 1;
+        if existing.insert(cand.clone()) {
+            return cand;
+        }
+    }
+}
+
+fn can_self_inline(func: &Function, fi: usize) -> bool {
+    if func.is_tail
+        || func.attrs.inline == InlineHint::NoInline
+        || func.attrs.cold
+        || func.blocks.is_empty()
+        || func.blocks.len() > SELF_INLINE_MAX_INITIAL_BLOCKS
+        || !func.blocks[0].params.is_empty()
+        || has_inlining_blocking_param_attr(func)
+    {
+        return false;
+    }
+
+    let mut total_insts = 0usize;
+    let mut has_self_call = false;
+    let mut has_ret = false;
+
+    for block in &func.blocks {
+        total_insts += block.insts.len();
+        if total_insts > SELF_INLINE_MAX_INITIAL_INSTS {
+            return false;
+        }
+        match block.term {
+            Term::Ret(_) => has_ret = true,
+            Term::TailCall { .. } | Term::TailCallIndirect { .. } | Term::Unterminated => {
+                return false
+            }
+            _ => {}
+        }
+        for inst in &block.insts {
+            if matches!(
+                inst,
+                Inst::StackAlloc { .. }
+                    | Inst::RegionEnter { .. }
+                    | Inst::RegionAlloc { .. }
+                    | Inst::RegionExit { .. }
+                    | Inst::InlineAsm { .. }
+                    | Inst::SoaAlloc { .. }
+                    | Inst::SoaFree { .. }
+                    | Inst::SoaLoad { .. }
+                    | Inst::SoaStore { .. }
+                    | Inst::StreamSlice { .. }
+                    | Inst::StreamSoa { .. }
+                    | Inst::StreamRange { .. }
+                    | Inst::StreamMap { .. }
+                    | Inst::StreamFilter { .. }
+                    | Inst::StreamReduce { .. }
+                    | Inst::StreamCountEq { .. }
+                    | Inst::StreamFindEq { .. }
+            ) {
+                return false;
+            }
+            if matches!(
+                inst,
+                Inst::Load { attrs, .. } | Inst::Store { attrs, .. } if attrs.alias_region.is_some()
+            ) {
+                return false;
+            }
+            if let Inst::Call {
+                callee: Callee::Func(cid),
+                ..
+            } = *inst
+            {
+                if cid.0 as usize == fi {
+                    has_self_call = true;
+                }
+            }
+        }
+    }
+
+    has_self_call && has_ret
 }
 
 /// Inlines small single-block local `tail fn` callees at `tail_call` sites, converts self-recursive

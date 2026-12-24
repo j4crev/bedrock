@@ -1668,4 +1668,69 @@ export fn @check_eq_ne(%i: u64, %len: u64, %x: u64) -> u64 {
             "x == 5 branch should eliminate redundant x != 5 trap:\n{ir_b}"
         );
     }
+
+    #[test]
+    fn bounded_self_recursive_inlining_unrolls_tiny_tree_recursion_and_respects_noinline() {
+        let src = r#"
+export fn @fib(%n: i32) -> i32 @loc("fib.src":1:1) {
+  entry:
+    %two = iconst i32 2
+    %base = icmp slt %n, %two
+    br_if %base, ret_n(), rec()
+  ret_n:
+    ret %n
+  rec:
+    %one = iconst i32 1
+    %n1 = sub nsw %n, %one
+    %n2 = sub nsw %n, %two
+    %a = call @fib(%n1) @loc("fib.src":9:5)
+    %b = call @fib(%n2) @loc("fib.src":10:5)
+    %s = add nsw %a, %b
+    ret %s
+}
+
+export fn @fib_noinline(%n: i32) -> i32 [noinline] {
+  entry:
+    %two = iconst i32 2
+    %base = icmp slt %n, %two
+    br_if %base, ret_n(), rec()
+  ret_n:
+    ret %n
+  rec:
+    %one = iconst i32 1
+    %n1 = sub nsw %n, %one
+    %n2 = sub nsw %n, %two
+    %a = call @fib_noinline(%n1)
+    %b = call @fib_noinline(%n2)
+    %s = add nsw %a, %b
+    ret %s
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        optimize_module(&mut m, &OptConfig::default());
+        verify_module(&m).expect("bounded self-inlining must preserve all IR & loc invariants");
+
+        let fib = m.functions.iter().find(|f| f.name == "fib").unwrap();
+        assert!(
+            fib.blocks.len() > 3,
+            "tiny self-recursive @fib should be unrolled across bounded rounds"
+        );
+        let total_insts: usize = fib.blocks.iter().map(|b| b.insts.len()).sum();
+        assert!(
+            total_insts <= 96,
+            "bounded self-inlining must stay within instruction cap (got {total_insts})"
+        );
+
+        let fib_no = m
+            .functions
+            .iter()
+            .find(|f| f.name == "fib_noinline")
+            .unwrap();
+        assert_eq!(
+            fib_no.blocks.len(),
+            3,
+            "[noinline] recursive function must NOT be self-inlined"
+        );
+    }
 }

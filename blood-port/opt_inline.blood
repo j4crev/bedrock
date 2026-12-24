@@ -263,9 +263,186 @@ priv fn is_inline_eligible(callee: Function) -> bool {
     total_insts <= 24 && callee.blocks.len() <= 4
 }
 
-/// Self-TCE + cost-guided function inliner (respects `noinline`/`alwaysinline`/`cold`, avoids self-recursion).
+priv fn can_self_inline(func: Function, fi: u64) -> bool {
+    if func.is_tail || (func.attrs.inline is .NoInline) || func.attrs.cold { return false }
+    if func.blocks.is_empty() || func.blocks.len() > 4 || !func.blocks[0].params.is_empty() { return false }
+    if has_byval_or_sret(func.param_attrs) { return false }
+
+    let total_insts: u64 = 0
+    let has_self_call = false
+    let has_ret = false
+    for b in func.blocks {
+        total_insts += b.insts.len()
+        if total_insts > 16 { return false }
+        match b.term {
+            .Ret { .. } => has_ret = true
+            .TailCall { .. } | .TailCallIndirect { .. } => return false
+            _ => {}
+        }
+        for inst in b.insts {
+            if (inst is .StackAlloc) || (inst is .RegionEnter) || (inst is .RegionAlloc)
+                || (inst is .RegionExit) || (inst is .InlineAsm) || (inst is .SoaAlloc)
+                || (inst is .SoaFree) || (inst is .SoaLoad) || (inst is .SoaStore)
+                || (inst is .StreamSlice) || (inst is .StreamSoa) || (inst is .StreamRange)
+                || (inst is .StreamMap) || (inst is .StreamFilter) || (inst is .StreamReduce)
+                || (inst is .StreamCountEq) || (inst is .StreamFindEq) {
+                return false
+            }
+            match inst {
+                .Load { attrs, .. } | .Store { attrs, .. } => {
+                    if attrs.alias_region is .Some(_) { return false }
+                }
+                _ => {}
+            }
+            if inst is .Call { callee: .Func { id }, .. } {
+                if id.id.to_u64() == fi { has_self_call = true }
+            }
+        }
+    }
+    has_self_call && has_ret
+}
+
+priv fn fresh_self_inl_name(mut existing: Set<str>, mut seq: u32, prefix: str) -> str {
+    loop {
+        let cand = "${prefix}_${seq}"
+        seq += 1
+        if existing.insert(cand.clone()) { return cand }
+    }
+}
+
+/// Bounded self-recursive inlining (up to 2 rounds, capped at 96 insts) for tiny recursive functions.
+priv fn inline_small_self_recursive_functions(mut m: Module) {
+    let seq: u32 = 0
+    for fi in 0..m.functions.len() {
+        if !can_self_inline(m.functions[fi], fi) { continue }
+        let orig = m.functions[fi].clone()
+        let existing_names: Set<str> = Set.new()
+        for b in orig.blocks { let _ = existing_names.insert(b.name.clone()) }
+        let orig_insts: u64 = 0
+        for b in orig.blocks { orig_insts += b.insts.len() }
+        let cur_insts = orig_insts
+
+        for _round in 0..2u64 {
+            let worklist: Vec<u64> = []
+            for bi in 0..m.functions[fi].blocks.len() { worklist.push(bi) }
+            let wi: u64 = 0
+            let did_any = false
+
+            while wi < worklist.len() {
+                let bi = worklist[wi]
+                wi += 1
+                if cur_insts + orig_insts > 96u64 { break }
+
+                let call_pos: Option<u64> = for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                    if m.functions[fi].blocks[bi].insts[ii] is .Call { callee: .Func { id }, .. } {
+                        if id.id.to_u64() == fi { break .Some(ii) }
+                    }
+                } else { .None }
+                let .Some(ci) = call_pos else { continue }
+
+                let (call_dsts, call_args) = match m.functions[fi].blocks[bi].insts[ci] {
+                    .Call { dsts, args, .. } => (dsts.clone(), args.clone())
+                    _ => continue
+                }
+                let call_loc: Option<SourceLoc> = if ci < m.functions[fi].blocks[bi].inst_locs.len() {
+                    m.functions[fi].blocks[bi].inst_locs[ci].clone()
+                } else { .None }
+
+                let prefix_i: Vec<Inst> = []
+                let prefix_l: Vec<Option<SourceLoc>> = []
+                let suffix_i: Vec<Inst> = []
+                let suffix_l: Vec<Option<SourceLoc>> = []
+                for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                    let iloc: Option<SourceLoc> = if ii < m.functions[fi].blocks[bi].inst_locs.len() {
+                        m.functions[fi].blocks[bi].inst_locs[ii].clone()
+                    } else { .None }
+                    if ii < ci {
+                        prefix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); prefix_l.push(iloc)
+                    } else if ii > ci {
+                        suffix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); suffix_l.push(iloc)
+                    }
+                }
+                let orig_term = m.functions[fi].blocks[bi].term.clone()
+                let orig_tloc = m.functions[fi].blocks[bi].term_loc.clone()
+
+                let cont_name = fresh_self_inl_name(mut existing_names, mut seq, "self_inl_cont")
+                let cont_bb = m.functions[fi].add_block(cont_name)
+                m.functions[fi].blocks[cont_bb.id.to_u64()].params = call_dsts.clone()
+                m.functions[fi].blocks[cont_bb.id.to_u64()].insts = move suffix_i
+                m.functions[fi].blocks[cont_bb.id.to_u64()].inst_locs = move suffix_l
+                m.functions[fi].blocks[cont_bb.id.to_u64()].term = move orig_term
+                m.functions[fi].blocks[cont_bb.id.to_u64()].term_loc = move orig_tloc
+
+                let vmap: Map<ValueId, ValueId> = Map.new()
+                for pi in 0..orig.params.len() { vmap.insert(orig.params[pi], call_args[pi]) }
+                for vi in 0..orig.value_types.len() {
+                    let cv = ValueId { id: vi.to_u32() }
+                    if !vmap.contains(cv) {
+                        let nv = m.functions[fi].alloc_value(orig.value_types[vi])
+                        vmap.insert(cv, nv)
+                    }
+                }
+                let bmap: Map<BlockId, BlockId> = Map.new()
+                for cbi in 0..orig.blocks.len() {
+                    let bname = fresh_self_inl_name(mut existing_names, mut seq, "self_inl_b${cbi}")
+                    let nb = m.functions[fi].add_block(bname)
+                    bmap.insert(BlockId { id: cbi.to_u32() }, nb)
+                }
+
+                let entry_nb = bmap.get_cloned(BlockId { id: 0 }) ?? cont_bb
+                m.functions[fi].blocks[bi].insts = move prefix_i
+                m.functions[fi].blocks[bi].inst_locs = move prefix_l
+                m.functions[fi].blocks[bi].term = .Br { target: BranchTarget { block: entry_nb, args: [] }, loop_hint: LoopHint {} }
+                m.functions[fi].blocks[bi].term_loc = call_loc.clone()
+
+                for cbi in 0..orig.blocks.len() {
+                    let nb = bmap.get_cloned(BlockId { id: cbi.to_u32() }) ?? cont_bb
+                    let nbi = nb.id.to_u64()
+                    m.functions[fi].blocks[nbi].params = remap_vals(vmap, orig.blocks[cbi].params)
+                    for ii in 0..orig.blocks[cbi].insts.len() {
+                        m.functions[fi].blocks[nbi].insts.push(remap_inst(vmap, orig.blocks[cbi].insts[ii]))
+                        let loc: Option<SourceLoc> = if ii < orig.blocks[cbi].inst_locs.len() {
+                            orig.blocks[cbi].inst_locs[ii].clone()
+                        } else { call_loc.clone() }
+                        m.functions[fi].blocks[nbi].inst_locs.push(loc)
+                    }
+                    let new_term: Term = match orig.blocks[cbi].term {
+                        .Ret { values } => {
+                            let rvals = if call_dsts.is_empty() { [] } else { remap_vals(vmap, values) }
+                            .Br { target: BranchTarget { block: cont_bb, args: move rvals }, loop_hint: LoopHint {} }
+                        }
+                        .Br { target, loop_hint } => .Br { target: remap_branch(bmap, vmap, target), loop_hint }
+                        .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+                            cond: remap_val(vmap, cond),
+                            then_target: remap_branch(bmap, vmap, then_target),
+                            else_target: remap_branch(bmap, vmap, else_target),
+                            loop_hint,
+                        }
+                        .Switch { scrutinee, default_target, cases } => {
+                            let ncases: Vec<SwitchCase> = []
+                            for c in cases { ncases.push(SwitchCase { value: c.value, target: remap_branch(bmap, vmap, c.target) }) }
+                            .Switch { scrutinee: remap_val(vmap, scrutinee), default_target: remap_branch(bmap, vmap, default_target), cases: move ncases }
+                        }
+                        .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+                        _ => .Unreachable
+                    }
+                    m.functions[fi].blocks[nbi].term = move new_term
+                    m.functions[fi].blocks[nbi].term_loc = orig.blocks[cbi].term_loc.clone()
+                }
+
+                worklist.push(cont_bb.id.to_u64())
+                cur_insts = cur_insts - 1 + orig_insts
+                did_any = true
+            }
+            if !did_any || cur_insts + orig_insts > 96u64 { break }
+        }
+    }
+}
+
+/// Self-TCE + cost-guided function inliner + bounded self-recursive inlining.
 pub fn inline_module(mut m: Module) {
     eliminate_self_tail_calls(mut m)
+    inline_small_self_recursive_functions(mut m)
     let seq: u32 = 0
     for fi in 0..m.functions.len() {
         let inlines_done: u32 = 0
