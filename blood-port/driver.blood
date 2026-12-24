@@ -149,10 +149,21 @@ priv fn check_modules_sources(inputs: Vec<(str, str)>) -> Vec<Module> fails { Ch
     mods
 }
 
+priv fn effective_target_cpu(opts: BuildOptions, host_is_arm64: bool) -> Option<str> {
+    if opts.cpu is .Some(cpu) { return .Some(cpu.clone()) }
+    if opts.target_triple is .Some(tr) {
+        if tr.starts_with("x86_64") || tr.starts_with("amd64") { return .Some("x86-64-v2") }
+        if tr.starts_with("aarch64") || tr.starts_with("arm64") { return .Some("generic") }
+        return .None
+    }
+    if host_is_arm64 { .Some("generic") } else { .Some("x86-64-v2") }
+}
+
 priv fn lower_and_emit_llvm_mod(
     mut m: Module,
     opts: BuildOptions,
     mod_name: str,
+    host_is_arm64: bool,
     x86_bf16_dot: bool,
     x86_bf16_dot_vl: bool,
     arm_bf16_dot: bool,
@@ -166,6 +177,8 @@ priv fn lower_and_emit_llvm_mod(
     emit_llvm_ir_with_options(m, LlvmEmitOptions {
         module_name: mod_name.clone(),
         target_triple: opts.target_triple.clone(),
+        target_cpu: effective_target_cpu(opts, host_is_arm64),
+        target_features: opts.features.clone(),
         debug_info: opts.debug_info,
         dso_local: opts.output_kind is .Executable,
         x86_bf16_dot,
@@ -192,7 +205,7 @@ pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fail
     verify_module(m)?
     let host_is_arm64 = std.os.target() is .MacOs
     let (x86_bf16, x86_vl, arm_bf16) = resolve_bf16_dot_caps_pure(opts, host_is_arm64)
-    lower_and_emit_llvm_mod(mut m, opts, opts.module_name, x86_bf16, x86_vl, arm_bf16)?
+    lower_and_emit_llvm_mod(mut m, opts, opts.module_name, host_is_arm64, x86_bf16, x86_vl, arm_bf16)?
 }
 
 pub fn pipeline_emit_llvm(src: str, module_name: str, optimize: bool) -> str fails { IrError } {
@@ -292,7 +305,7 @@ priv fn push_pgo_flags(mut args: Vec<str>, opts: BuildOptions) {
 }
 
 priv fn push_cpu_and_feature_flags(mut args: Vec<str>, opts: BuildOptions, host_is_arm64: bool) {
-    if opts.cpu is .Some(cpu) {
+    if effective_target_cpu(opts, host_is_arm64) is .Some(cpu) {
         if target_is_arm64(opts, host_is_arm64) { args.push("-mcpu=$cpu") }
         else { args.push("-march=$cpu") }
     }
@@ -415,7 +428,7 @@ pub fn build_modules_native(
     for i in 0..parsed_mods.len() {
         let (mname, _) = inputs[i]
         let m = parsed_mods[i]
-        let ll = lower_and_emit_llvm_mod(mut m, opts, mname, x86_bf16_dot, x86_bf16_dot_vl, arm_bf16_dot)?
+        let ll = lower_and_emit_llvm_mod(mut m, opts, mname, host_is_arm64, x86_bf16_dot, x86_bf16_dot_vl, arm_bf16_dot)?
         ll_texts.push((mname.clone(), ll))
     }
 
@@ -439,7 +452,7 @@ pub fn build_modules_native(
         sb.push_str(if opts.debug_info { "g1" } else { "g0" }); sb.push_byte('|')
         sb.push_str(if opts.output_kind is .Executable { "dso1" } else { "dso0" }); sb.push_byte('|')
         sb.push_str(opts.target_triple ?? ""); sb.push_byte('|')
-        sb.push_str(opts.cpu ?? ""); sb.push_byte('|')
+        sb.push_str(effective_target_cpu(opts, host_is_arm64) ?? ""); sb.push_byte('|')
         for f in opts.features { sb.push_str(f); sb.push_byte(',') }
         sb.push_byte('|')
         sb.push_str(lto_tag(opts.lto)); sb.push_byte('|')

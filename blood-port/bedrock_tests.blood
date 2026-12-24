@@ -231,13 +231,38 @@ test "property: random valid .brir survives parse -> verify -> opt -> print -> r
 // ---- 4. Effect-based MemFs testing (no real filesystem touched!) ----
 
 test "write_llvm_file and CLI check work under MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
-        std.sys.write_text("fib.brir", FIB_BRIR)?
-        let ll = pipeline_emit_llvm(FIB_BRIR, "fib", true)?
-        write_llvm_file("fib.ll", ll)?
-        let stored = std.sys.Fs.read_text("fib.ll")?
-        assert stored.contains("define dso_local i64 @fib(")
-        assert stored.contains("phi i64")
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+            std.sys.write_text("fib.brir", FIB_BRIR)?
+            let ll = pipeline_emit_llvm(FIB_BRIR, "fib", true)?
+            write_llvm_file("fib.ll", ll)?
+            let stored = std.sys.Fs.read_text("fib.ll")?
+            assert stored.contains("define dso_local i64 @fib(")
+            assert stored.contains("phi i64")
+            // Portable default emits target-cpu attribute group (x86-64-v2 on Linux x86_64, generic on aarch64).
+            let arm_ll = pipeline_emit_llvm_with_options(FIB_BRIR, BuildOptions {
+                module_name: "fib",
+                target_triple: .Some("aarch64-unknown-linux-gnu"),
+            })?
+            assert arm_ll.contains("attributes #0 = { \"target-cpu\"=\"generic\" }")
+            let x86_ll = pipeline_emit_llvm_with_options(FIB_BRIR, BuildOptions {
+                module_name: "fib",
+                target_triple: .Some("x86_64-unknown-linux-gnu"),
+                features: ["avx2", "fma"],
+            })?
+            assert x86_ll.contains("attributes #0 = { \"target-cpu\"=\"x86-64-v2\" \"target-features\"=\"+avx2,+fma\" }")
+            let nat_ll = pipeline_emit_llvm_with_options(FIB_BRIR, BuildOptions {
+                module_name: "fib",
+                cpu: .Some("native"),
+            })?
+            assert !nat_ll.contains("attributes #0")
+
+            // CLI accepts both `--flag value` and `--flag=value` and rejects unknown flags.
+            assert run_cli(["emit-llvm", "--cpu=native", "--lto=thin", "--opt-level=3", "fib.brir"]) == 0u8
+            assert run_cli(["emit-llvm", "--cpu", "native", "--lto", "full", "--opt-level", "2", "fib.brir"]) == 0u8
+            assert run_cli(["emit-llvm", "--unknown-flag", "fib.brir"]) == 2u8
+            assert run_cli(["emit-llvm", "--cpu"]) == 2u8
+        }
     }
 }
 

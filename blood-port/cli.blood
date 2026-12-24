@@ -46,6 +46,44 @@ priv fn parse_opt_level(val: str) -> Option<OptLevel> {
     .None
 }
 
+priv enum FlagMatch {
+    NoMatch
+    Val { val: str, next: u64 }
+    Missing
+}
+
+priv fn match_flag_val(args: Vec<str>, i: u64, flag: str) -> FlagMatch {
+    let a = args[i]
+    if a == flag {
+        if i + 1 < args.len() {
+            return .Val { val: args[i + 1].clone(), next: i + 2 }
+        }
+        return .Missing
+    }
+    let prefix = "$flag="
+    if a.starts_with(prefix) {
+        return .Val { val: a[prefix.len()..a.len()].clone(), next: i + 1 }
+    }
+    .NoMatch
+}
+
+priv fn apply_opt_level(mut opts: BuildOptions, val: str) -> bool {
+    if parse_opt_level(val) is .Some(lv) {
+        opts.opt_level = lv
+        opts.optimize = !(lv is .None)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_lto_mode(val: str) -> Option<LtoMode> {
+    if val == "none" || val == "off" || val == "false" { return .Some(.None) }
+    if val == "thin" { return .Some(.Thin) }
+    if val == "full" || val == "fat" { return .Some(.Full) }
+    .None
+}
+
 /// Complete Bedrock CLI (`spec`, `doctor`, `check`, `emit-ir`, `emit-llvm`, `build`, `pgo-merge`).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if args.is_empty() {
@@ -103,47 +141,102 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--no-opt" { opts.optimize = false; opts.opt_level = .None; i += 1 }
-        else if a == "--json" || a == "--diagnostics=json" { json_mode = true; i += 1 }
-        else if a == "-g" || a == "--debug" { opts.debug_info = true; i += 1 }
-        else if a == "--strip" { opts.strip = true; i += 1 }
-        else if a == "-Oz" { opts.opt_level = .SizeMin; opts.optimize = true; i += 1 }
-        else if a == "-Os" { opts.opt_level = .Size; opts.optimize = true; i += 1 }
-        else if a == "-O0" { opts.opt_level = .None; opts.optimize = false; i += 1 }
-        else if a == "-O1" { opts.opt_level = .O1; opts.optimize = true; i += 1 }
-        else if a == "-O2" { opts.opt_level = .O2; opts.optimize = true; i += 1 }
-        else if a == "-O3" { opts.opt_level = .Speed; opts.optimize = true; i += 1 }
-        else if a == "-o" && i + 1 < args.len() { out_path = args[i + 1].clone(); i += 2 }
-        else if a == "--target" && i + 1 < args.len() { opts.target_triple = .Some(args[i + 1].clone()); i += 2 }
-        else if a == "--cpu" && i + 1 < args.len() { opts.cpu = .Some(args[i + 1].clone()); i += 2 }
-        else if a == "--linker" && i + 1 < args.len() { opts.linker = .Some(args[i + 1].clone()); i += 2 }
-        else if a == "--cache-dir" && i + 1 < args.len() { opts.cache_dir = .Some(args[i + 1].clone()); i += 2 }
-        else if a == "--opt-level" && i + 1 < args.len() {
-            if parse_opt_level(args[i + 1]) is .Some(lv) {
-                opts.opt_level = lv
-                opts.optimize = !(lv is .None)
+        if a == "--no-opt" { opts.optimize = false; opts.opt_level = .None; i += 1; continue }
+        if a == "--json" || a == "--diagnostics=json" { json_mode = true; i += 1; continue }
+        if a == "-g" || a == "--debug" { opts.debug_info = true; i += 1; continue }
+        if a == "--strip" { opts.strip = true; i += 1; continue }
+        if a.starts_with("-O") && a.len() > 2 {
+            let lv_s = a[2..a.len()]
+            if !apply_opt_level(mut opts, lv_s) {
+                std.sys.Stdio.eprintln("error: invalid optimization level `$lv_s`")
+                return 2u8
             }
-            i += 2
-        } else if a.starts_with("--lto=") {
-            let v = a[6..a.len()].clone()
-            opts.lto = if v == "full" { .Full } else if v == "thin" { .Thin } else { .None }
             i += 1
-        } else if a == "--pgo-generate" && i + 1 < args.len() {
-            opts.pgo_mode = .Generate; opts.pgo_path = .Some(args[i + 1].clone()); i += 2
-        } else if a == "--pgo-use" && i + 1 < args.len() {
-            opts.pgo_mode = .Use; opts.pgo_path = .Some(args[i + 1].clone()); i += 2
-        } else if a == "--emit" && i + 1 < args.len() {
-            let k = args[i + 1]
-            opts.output_kind = if k == "obj" || k == "object" { .Object }
-                else if k == "staticlib" { .StaticLib }
-                else if k == "sharedlib" || k == "cdylib" { .SharedLib }
-                else { .Executable }
-            i += 2
-        } else if a.starts_with("-l") || a.starts_with("-L") {
-            opts.extra_link_args.push(a.clone()); i += 1
-        } else {
-            files.push(a.clone()); i += 1
+            continue
         }
+        if a == "-o" {
+            if i + 1 >= args.len() { std.sys.Stdio.eprintln("error: missing value for `-o`"); return 2u8 }
+            out_path = args[i + 1].clone(); i += 2; continue
+        }
+        match match_flag_val(args, i, "--target") {
+            .Val { val, next } => { opts.target_triple = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--target`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--cpu") {
+            .Val { val, next } => { opts.cpu = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--cpu`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--feature") {
+            .Val { val, next } => { opts.features.push(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--feature`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--linker") {
+            .Val { val, next } => { opts.linker = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--linker`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--cache-dir") {
+            .Val { val, next } => { opts.cache_dir = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--cache-dir`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--opt-level") {
+            .Val { val, next } => {
+                if !apply_opt_level(mut opts, val) {
+                    std.sys.Stdio.eprintln("error: invalid optimization level `$val`")
+                    return 2u8
+                }
+                i = next; continue
+            }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--opt-level`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--lto") {
+            .Val { val, next } => {
+                let .Some(m) = parse_lto_mode(val) else {
+                    std.sys.Stdio.eprintln("error: invalid --lto mode `$val` (expected none, thin, or full)")
+                    return 2u8
+                }
+                opts.lto = m; i = next; continue
+            }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--lto`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--pgo-generate") {
+            .Val { val, next } => { opts.pgo_mode = .Generate; opts.pgo_path = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--pgo-generate`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--pgo-use") {
+            .Val { val, next } => { opts.pgo_mode = .Use; opts.pgo_path = .Some(val); i = next; continue }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--pgo-use`"); return 2u8 }
+            .NoMatch => {}
+        }
+        match match_flag_val(args, i, "--emit") {
+            .Val { val, next } => {
+                opts.output_kind = if val == "obj" || val == "object" { .Object }
+                    else if val == "staticlib" { .StaticLib }
+                    else if val == "sharedlib" || val == "cdylib" { .SharedLib }
+                    else { .Executable }
+                i = next; continue
+            }
+            .Missing => { std.sys.Stdio.eprintln("error: missing value for `--emit`"); return 2u8 }
+            .NoMatch => {}
+        }
+        if (a == "-l" || a == "-L") && i + 1 < args.len() {
+            opts.extra_link_args.push("$a${args[i + 1]}"); i += 2; continue
+        }
+        if a.starts_with("-l") || a.starts_with("-L") || a.starts_with("-Wl,") {
+            opts.extra_link_args.push(a.clone()); i += 1; continue
+        }
+        if a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("error: unknown flag `$a`")
+            return 2u8
+        }
+        files.push(a.clone()); i += 1
     }
 
     if files.is_empty() {

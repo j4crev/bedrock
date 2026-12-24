@@ -3,6 +3,8 @@ namespace bedrock
 pub struct LlvmEmitOptions {
     pub module_name: str = "bedrock_module"
     pub target_triple: Option<str> = .None
+    pub target_cpu: Option<str> = .None
+    pub target_features: Vec<str> = []
     pub debug_info: bool = false
     pub dso_local: bool = false
     pub x86_bf16_dot: bool = false
@@ -403,7 +405,7 @@ priv fn LlvmEmitter.emit_loc_suffix(mut e: LlvmEmitter, loc: Option<SourceLoc>, 
 
 /// Validates all module symbols/identifiers and options before emitting `.ll` text.
 priv fn validate_module_for_llvm(m: Module, opts: LlvmEmitOptions) fails { IrError } {
-    validate_target_options(opts.target_triple, .None, [])?
+    validate_target_options(opts.target_triple, opts.target_cpu, opts.target_features)?
     let sym_errs: Vec<IrError> = []
     verify_module_symbols(m, mut sym_errs)
     if !sym_errs.is_empty() { fail sym_errs[0].clone() }
@@ -563,6 +565,27 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str fails 
     }
     if !m.externs.is_empty() { body.push_byte('\n') }
 
+    // Build optional function attribute group `#0` carrying `"target-cpu"` / `"target-features"`
+    // so portable defaults (e.g. `x86-64-v2`) and ThinLTO bitcode preserve target CPU/features.
+    let target_attrs: Vec<str> = []
+    if opts.target_cpu is .Some(cpu) {
+        if cpu != "native" {
+            target_attrs.push("\"target-cpu\"=\"$cpu\"")
+        }
+    }
+    if !opts.target_features.is_empty() {
+        let fb = std.bytes.Bytes.new()
+        for fi in 0..opts.target_features.len() {
+            if fi > 0 { fb.push_byte(',') }
+            let feat = opts.target_features[fi]
+            if !feat.starts_with("+") && !feat.starts_with("-") { fb.push_byte('+') }
+            fb.push_str(feat)
+        }
+        let fstr = fb.to_str() ?? ""
+        target_attrs.push("\"target-features\"=\"$fstr\"")
+    }
+    let has_target_attr_group = !target_attrs.is_empty()
+
     // Emit defined functions.
     for fi in 0..m.functions.len() {
         if fi > 0 { body.push_byte('\n') }
@@ -658,6 +681,7 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str fails 
         }
         body.push_str(") nounwind")
         push_llvm_fn_attrs(mut body, f.attrs)
+        if has_target_attr_group { body.push_str(" #0") }
         if sp_id != 0 { body.push_str(" !dbg !"); body.push_u64(sp_id) }
         body.push_str(" {\n")
 
@@ -1312,6 +1336,14 @@ pub fn emit_llvm_ir_with_options(m: Module, opts: LlvmEmitOptions) -> str fails 
     }
     if !e.intrinsic_decls.is_empty() { final_out.push_byte('\n') }
     final_out.push_bytes(body.view_of())
+    if has_target_attr_group {
+        final_out.push_str("\nattributes #0 = { ")
+        for ti in 0..target_attrs.len() {
+            if ti > 0 { final_out.push_byte(' ') }
+            final_out.push_str(target_attrs[ti])
+        }
+        final_out.push_str(" }\n")
+    }
     if !named_md.is_empty() || !e.md_lines.is_empty() {
         final_out.push_byte('\n')
         for nm in named_md { final_out.push_str(nm); final_out.push_byte('\n') }
