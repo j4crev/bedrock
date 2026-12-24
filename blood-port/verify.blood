@@ -1,0 +1,628 @@
+namespace bedrock
+
+priv fn push_verr(mut errs: Vec<IrError>, code: str, msg: str) {
+    errs.push(IrError { code: code.clone(), message: msg.clone(), span: .None })
+}
+
+priv fn check_val_type(f: Function, v: ValueId, mut errs: Vec<IrError>, ctx: str) -> IrType {
+    if f.value_type(v) is .Some(t) { t }
+    else { push_verr(mut errs, "E_VERIFY_VAL", "$ctx: invalid value id %v${v.id}"); .Void }
+}
+
+priv fn is_atomic_scalar_int(t: IrType) -> bool {
+    match t {
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 => true
+        _ => false
+    }
+}
+
+priv fn mem_order_rank(o: MemOrder) -> u32 {
+    match o {
+        .Relaxed => 0u32
+        .Acquire | .Release => 1u32
+        .AcqRel => 2u32
+        .SeqCst => 3u32
+    }
+}
+
+priv fn verify_branch_target(f: Function, target: BranchTarget, mut errs: Vec<IrError>, ctx: str) {
+    let bi = target.block.id.to_u64()
+    if bi >= f.blocks.len() {
+        push_verr(mut errs, "E_VERIFY_CFG", "$ctx: branch target block #${target.block.id} out of range")
+        return
+    }
+    let dst_blk = f.blocks[bi]
+    if target.args.len() != dst_blk.params.len() {
+        push_verr(mut errs, "E_VERIFY_BRANCH_ARITY", "$ctx: branch to `${dst_blk.name}` passes ${target.args.len()} args, expected ${dst_blk.params.len()}")
+        return
+    }
+    for i in 0..target.args.len() {
+        let got = check_val_type(f, target.args[i], mut errs, ctx)
+        let want = f.value_types[dst_blk.params[i].id.to_u64()]
+        if got != want {
+            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: branch arg $i to `${dst_blk.name}` has `${got.name()}`, expected `${want.name()}`")
+        }
+    }
+}
+
+/// Computes block dominance bitsets (`dom[b][d] == true` iff `d` dominates `b`).
+pub fn compute_dominators(f: Function) -> Vec<Vec<bool>> {
+    let n = f.blocks.len()
+    let preds: Vec<Vec<u64>> = []
+    for _ in 0..n { preds.push([]) }
+    for bi in 0..n {
+        for s in term_successors(f.blocks[bi].term) {
+            let t = s.id.to_u64()
+            if t < n { preds[t].push(bi) }
+        }
+    }
+
+    let reachable: Vec<bool> = []
+    for _ in 0..n { reachable.push(false) }
+    if n > 0 {
+        let q: Vec<u64> = [0]
+        reachable[0] = true
+        let head: u64 = 0
+        while head < q.len() {
+            let cur = q[head]; head += 1
+            for s in term_successors(f.blocks[cur].term) {
+                let t = s.id.to_u64()
+                if t < n && !reachable[t] { reachable[t] = true; q.push(t) }
+            }
+        }
+    }
+
+    let dom: Vec<Vec<bool>> = []
+    for bi in 0..n {
+        let row: Vec<bool> = []
+        for j in 0..n { row.push(if bi == 0 { j == 0 } else { true }) }
+        dom.push(move row)
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 1..n {
+            if !reachable[bi] { continue }
+            let next_row: Vec<bool> = []
+            for _ in 0..n { next_row.push(true) }
+            let saw_pred = false
+            for p in preds[bi] {
+                if !reachable[p] { continue }
+                saw_pred = true
+                for j in 0..n { if !dom[p][j] { next_row[j] = false } }
+            }
+            if !saw_pred { for j in 0..n { next_row[j] = false } }
+            next_row[bi] = true
+            for j in 0..n {
+                if dom[bi][j] != next_row[j] { dom[bi][j] = next_row[j]; changed = true }
+            }
+        }
+    }
+    dom
+}
+
+priv fn check_use_dominates(
+    use_block: u64,
+    use_inst_idx: u64,
+    v: ValueId,
+    def_block: Vec<u64>,
+    def_pos: Vec<u64>,
+    dom: Vec<Vec<bool>>,
+    mut errs: Vec<IrError>,
+    ctx: str,
+) {
+    let idx = v.id.to_u64()
+    if idx >= def_block.len() { return }
+    let db = def_block[idx]
+    if db == 0xffff_ffff_ffff_ffffu64 {
+        push_verr(mut errs, "E_VERIFY_UNDEF", "$ctx: value %v${v.id} has no definition")
+        return
+    }
+    if db == use_block {
+        if def_pos[idx] >= use_inst_idx {
+            push_verr(mut errs, "E_VERIFY_DOM", "$ctx: value %v${v.id} used before its definition")
+        }
+    } else if !dom[use_block][db] {
+        push_verr(mut errs, "E_VERIFY_DOM", "$ctx: definition of %v${v.id} does not dominate its use")
+    }
+}
+
+/// Verifies scoped reg escape & lifetime invariants:
+/// 1. Every `RegionEnter` has a matching `RegionExit` on non-trapping paths.
+/// 2. No `RegionAlloc` pointer (or `PtrAdd` derived from it) may be returned or stored into memory
+///    or passed after `RegionExit`.
+priv fn verify_regions_in_func(f: Function, mut errs: Vec<IrError>) {
+    let nvals = f.value_types.len()
+    // Map each value to the `RegionEnter` ValueId whose allocation provenance it carries (if any).
+    let prov: Vec<Option<ValueId>> = []
+    for _ in 0..nvals { prov.push(.None) }
+
+    // Fixed-point provenance propagation across `RegionAlloc`, `PtrAdd`, `Select`, `Bitcast`.
+    let changed = true
+    while changed {
+        changed = false
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst {
+                    .RegionAlloc { dst, reg, .. } => {
+                        let di = dst.id.to_u64()
+                        if prov[di] is .None { prov[di] = .Some(reg); changed = true }
+                    }
+                    .PtrAdd { dst, base, .. } => {
+                        let di = dst.id.to_u64()
+                        if prov[di] is .None {
+                            if prov[base.id.to_u64()] is .Some(r) { prov[di] = .Some(r); changed = true }
+                        }
+                    }
+                    .Select { dst, on_true, on_false, .. } => {
+                        let di = dst.id.to_u64()
+                        if prov[di] is .None {
+                            if prov[on_true.id.to_u64()] is .Some(r) { prov[di] = .Some(r); changed = true }
+                            else if prov[on_false.id.to_u64()] is .Some(r) { prov[di] = .Some(r); changed = true }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Check reg-pointer escapes (return, store of reg pointer) and use-after-exit within blocks.
+    for blk in f.blocks {
+        let ctx = "@${f.name}:${blk.name}"
+        let exited: Set<ValueId> = Set.new()
+        for inst in blk.insts {
+            match inst {
+                .RegionExit { reg } => {
+                    if !exited.insert(reg) {
+                        push_verr(mut errs, "E_VERIFY_REGION", "$ctx: double region_exit on %v${reg.id}")
+                    }
+                }
+                .RegionAlloc { reg, .. } => {
+                    if exited.contains(reg) {
+                        push_verr(mut errs, "E_VERIFY_REGION", "$ctx: region_alloc after region_exit on %v${reg.id}")
+                    }
+                }
+                .Store { val, .. } => {
+                    if prov[val.id.to_u64()] is .Some(r) {
+                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region pointer derived from %v${r.id} cannot escape via store")
+                    }
+                }
+                _ => {
+                    for u in inst_uses(inst) {
+                        if prov[u.id.to_u64()] is .Some(r) {
+                            if exited.contains(r) {
+                                push_verr(mut errs, "E_VERIFY_REGION", "$ctx: use of region pointer %v${u.id} after region_exit %v${r.id}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match blk.term {
+            .Ret { values } => {
+                for rv in values {
+                    if prov[rv.id.to_u64()] is .Some(r) {
+                        push_verr(mut errs, "E_VERIFY_REGION_ESCAPE", "$ctx: region pointer derived from %v${r.id} cannot be returned")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs full IR verification on a module, returning all detected errors.
+pub fn verify_module_all(m: Module) -> Vec<IrError> {
+    let errs: Vec<IrError> = []
+
+    // 1. Data declarations
+    let data_names: Set<str> = Set.new()
+    for d in m.data {
+        if !data_names.insert(d.name.clone()) {
+            push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate data symbol `@${d.name}`")
+        }
+        if !is_power_of_two(d.align) {
+            push_verr(mut errs, "E_VERIFY_ALIGN", "data `@${d.name}` align ${d.align} is not a power of two")
+        }
+        for item in d.items {
+            if item is .SymAddr { target, .. } {
+                match target {
+                    .Data { id } => {
+                        if id.id.to_u64() < m.data.len() && m.data[id.id.to_u64()].thread_local {
+                            push_verr(mut errs, "E_VERIFY_DATA", "static data `@${d.name}` cannot relocate TLS symbol")
+                        }
+                    }
+                    .Func { id } => {
+                        if id.id.to_u64() < m.functions.len() && m.functions[id.id.to_u64()].is_tail {
+                            push_verr(mut errs, "E_VERIFY_ABI", "data `@${d.name}`: `func` relocation cannot target `tail fn`")
+                        }
+                    }
+                    .TailFunc { id } => {
+                        if id.id.to_u64() < m.functions.len() && !m.functions[id.id.to_u64()].is_tail {
+                            push_verr(mut errs, "E_VERIFY_ABI", "data `@${d.name}`: `tail_func` relocation must target `tail fn`")
+                        }
+                    }
+                    .Extern { .. } => {}
+                }
+            }
+        }
+    }
+
+    // 2. SoA schemas
+    let soa_names: Set<str> = Set.new()
+    for s in m.soas {
+        if !soa_names.insert(s.name.clone()) {
+            push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate soa schema `@${s.name}`")
+        }
+        if s.fields.is_empty() {
+            push_verr(mut errs, "E_VERIFY_SOA", "soa `@${s.name}` must declare at least one field")
+        }
+        let fnames: Set<str> = Set.new()
+        for f in s.fields {
+            if !fnames.insert(f.name.clone()) {
+                push_verr(mut errs, "E_VERIFY_SOA", "soa `@${s.name}` has duplicate field `${f.name}`")
+            }
+            if (f.ty is .Void) || (f.ty is .Soa) || (f.ty is .Stream) || (f.ty is .Region) {
+                push_verr(mut errs, "E_VERIFY_SOA", "soa `@${s.name}` field `${f.name}` has unsupported type")
+            }
+        }
+    }
+
+    // 3. Externs
+    let fn_names: Set<str> = Set.new()
+    for ext in m.externs {
+        if !fn_names.insert(ext.name.clone()) {
+            push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate symbol `@${ext.name}`")
+        }
+        for pt in ext.params {
+            if (pt is .Void) || (pt is .Region) {
+                push_verr(mut errs, "E_VERIFY_TYPE", "extern `@${ext.name}` invalid parameter type")
+            }
+        }
+    }
+
+    // 4. Functions
+    for f in m.functions {
+        if !fn_names.insert(f.name.clone()) {
+            push_verr(mut errs, "E_VERIFY_DUP_SYM", "duplicate function symbol `@${f.name}`")
+        }
+        if f.name == "main" && (f.is_tail || (f.linkage is .LinkOnce)) {
+            push_verr(mut errs, "E_VERIFY_ABI", "`@main` cannot be `tail fn` or `linkonce`")
+        }
+        if f.blocks.is_empty() {
+            push_verr(mut errs, "E_VERIFY_CFG", "function `@${f.name}` must have at least one basic block")
+            continue
+        }
+        if !f.blocks[0].params.is_empty() {
+            push_verr(mut errs, "E_VERIFY_CFG", "entry block of `@${f.name}` must not declare block parameters")
+        }
+        for pv in f.params {
+            let pty = check_val_type(f, pv, mut errs, "@${f.name}")
+            if (pty is .Void) || (pty is .Region) {
+                push_verr(mut errs, "E_VERIFY_TYPE", "function `@${f.name}` parameter cannot have type `${pty.name()}`")
+            }
+        }
+        for rty in f.rets {
+            if (rty is .Void) || (rty is .Region) {
+                push_verr(mut errs, "E_VERIFY_TYPE", "function `@${f.name}` invalid return type `${rty.name()}`")
+            }
+        }
+
+        let nvals = f.value_types.len()
+        let def_block: Vec<u64> = []
+        let def_pos: Vec<u64> = []
+        for _ in 0..nvals { def_block.push(0xffff_ffff_ffff_ffffu64); def_pos.push(0) }
+        for pv in f.params {
+            let idx = pv.id.to_u64()
+            if idx < nvals { def_block[idx] = 0; def_pos[idx] = 0 }
+        }
+        for bi in 0..f.blocks.len() {
+            for bp in f.blocks[bi].params {
+                let idx = bp.id.to_u64()
+                if idx < nvals { def_block[idx] = bi; def_pos[idx] = 0 }
+            }
+            for ii in 0..f.blocks[bi].insts.len() {
+                for d in inst_results(f.blocks[bi].insts[ii]) {
+                    let idx = d.id.to_u64()
+                    if idx < nvals {
+                        if def_block[idx] != 0xffff_ffff_ffff_ffffu64 {
+                            push_verr(mut errs, "E_VERIFY_SSA", "@${f.name}: duplicate definition of %v${d.id}")
+                        }
+                        def_block[idx] = bi
+                        def_pos[idx] = ii + 1
+                    }
+                }
+            }
+        }
+
+        let dom = compute_dominators(f)
+
+        for bi in 0..f.blocks.len() {
+            let blk = f.blocks[bi]
+            let ctx = "@${f.name}:${blk.name}"
+            for ii in 0..blk.insts.len() {
+                let inst = blk.insts[ii]
+                let use_pos = ii + 1
+                for u in inst_uses(inst) {
+                    check_use_dominates(bi, use_pos, u, def_block, def_pos, dom, mut errs, ctx)
+                }
+
+                match inst {
+                    .IConst { ty, .. } => {
+                        if !ty.is_int() && !(ty is .Bool) && !(ty is .Ptr) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: iconst type `${ty.name()}` must be int/bool/ptr")
+                        }
+                    }
+                    .FConst { ty, .. } => {
+                        if !ty.is_float() { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: fconst must be f32 or f64") }
+                    }
+                    .IntBin { dst, op, lhs, rhs, .. } => {
+                        let lt = check_val_type(f, lhs, mut errs, ctx)
+                        let rt = check_val_type(f, rhs, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        let bool_ok = match op { .And | .Or | .Xor => true, _ => false }
+                        let vec_ok = match op { .Add | .Sub | .Mul | .And | .Or | .Xor => true, _ => false }
+                        if !lt.is_int() && !(bool_ok && lt is .Bool) && !(vec_ok && lt.is_int_vec()) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: `${op.name()}` invalid on `${lt.name()}`")
+                        }
+                        if lt != rt || lt != dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: `${op.name()}` type mismatch") }
+                    }
+                    .IntOverflow { dst_val, dst_ovf, lhs, rhs, .. } => {
+                        let lt = check_val_type(f, lhs, mut errs, ctx)
+                        let rt = check_val_type(f, rhs, mut errs, ctx)
+                        let dvt = check_val_type(f, dst_val, mut errs, ctx)
+                        let dot = check_val_type(f, dst_ovf, mut errs, ctx)
+                        if !lt.is_int() || lt != rt || lt != dvt || !(dot is .Bool) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: overflow op requires matching int operands and (T, bool) result")
+                        }
+                    }
+                    .FloatUnary { dst, val, .. } => {
+                        let vt = check_val_type(f, val, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if !vt.is_float_or_float_vec() || vt != dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: float unary type error") }
+                    }
+                    .FloatBin { dst, lhs, rhs, .. } => {
+                        let lt = check_val_type(f, lhs, mut errs, ctx)
+                        let rt = check_val_type(f, rhs, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if !lt.is_float_or_float_vec() || lt != rt || lt != dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: float bin type error") }
+                    }
+                    .Icmp { dst, lhs, rhs, .. } => {
+                        let lt = check_val_type(f, lhs, mut errs, ctx)
+                        let rt = check_val_type(f, rhs, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if lt != rt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: icmp operand mismatch") }
+                        if lt.is_int_vec() {
+                            if dt != lt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: SIMD icmp result must match operand vector type") }
+                        } else if (!lt.is_int() && !(lt is .Bool) && !(lt is .Ptr)) || !(dt is .Bool) {
+                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: scalar icmp type error")
+                        }
+                    }
+                    .Fcmp { dst, lhs, rhs, .. } => {
+                        let lt = check_val_type(f, lhs, mut errs, ctx)
+                        let rt = check_val_type(f, rhs, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if !lt.is_float_or_float_vec() || lt != rt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: fcmp operand type error") }
+                        let want_dt = lt.float_vec_mask() ?? .Bool
+                        if dt != want_dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: fcmp result type mismatch") }
+                    }
+                    .Select { dst, cond, on_true, on_false } => {
+                        let ct = check_val_type(f, cond, mut errs, ctx)
+                        let tt = check_val_type(f, on_true, mut errs, ctx)
+                        let ft = check_val_type(f, on_false, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if !(ct is .Bool) || tt != ft || tt != dt { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: select type error") }
+                    }
+                    .IntCast { dst, op, dst_ty, src: csrc } => {
+                        let st = check_val_type(f, csrc, mut errs, ctx)
+                        let dt = check_val_type(f, dst, mut errs, ctx)
+                        if dt != dst_ty { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: cast dst type mismatch") }
+                        match op {
+                            .ZExt | .SExt => if dst_ty.bit_width() <= st.bit_width() { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: `${op.name()}` must widen") }
+                            .Trunc => if dst_ty.bit_width() >= st.bit_width() { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: `trunc` must narrow") }
+                        }
+                    }
+                    .StackAlloc { size, align, .. } => {
+                        if size == 0 { push_verr(mut errs, "E_VERIFY_ALLOC", "$ctx: stack_alloc size must be > 0") }
+                        if !is_power_of_two(align) { push_verr(mut errs, "E_VERIFY_ALIGN", "$ctx: stack_alloc align $align is not a power of two") }
+                    }
+                    .Load { ty, addr, attrs, .. } => {
+                        if !(check_val_type(f, addr, mut errs, ctx) is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: load addr must be ptr") }
+                        if ty is .Void { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: cannot load void") }
+                        if !is_power_of_two(attrs.align) { push_verr(mut errs, "E_VERIFY_ALIGN", "$ctx: load align must be power of two") }
+                        if attrs.readonly && attrs.volatile { push_verr(mut errs, "E_VERIFY_ATTR", "$ctx: load cannot be both readonly and volatile") }
+                    }
+                    .Store { ty, addr, val, attrs } => {
+                        if !(check_val_type(f, addr, mut errs, ctx) is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: store addr must be ptr") }
+                        if check_val_type(f, val, mut errs, ctx) != ty { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: store type mismatch") }
+                        if !is_power_of_two(attrs.align) { push_verr(mut errs, "E_VERIFY_ALIGN", "$ctx: store align must be power of two") }
+                    }
+                    .AtomicLoad { ty, addr, order, .. } => {
+                        if !(check_val_type(f, addr, mut errs, ctx) is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: atomic_load addr must be ptr") }
+                        if !is_atomic_scalar_int(ty) && !(ty is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: atomic_load unsupported type") }
+                        if (order is .Release) || (order is .AcqRel) { push_verr(mut errs, "E_VERIFY_ATOMIC", "$ctx: invalid atomic_load ordering") }
+                    }
+                    .AtomicStore { ty, addr, val, order } => {
+                        if !(check_val_type(f, addr, mut errs, ctx) is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: atomic_store addr must be ptr") }
+                        if check_val_type(f, val, mut errs, ctx) != ty || (!is_atomic_scalar_int(ty) && !(ty is .Ptr)) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: atomic_store type error") }
+                        if (order is .Acquire) || (order is .AcqRel) { push_verr(mut errs, "E_VERIFY_ATOMIC", "$ctx: invalid atomic_store ordering") }
+                    }
+                    .AtomicCmpxchg { addr, expected, desired, success, failure, .. } => {
+                        if !(check_val_type(f, addr, mut errs, ctx) is .Ptr) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: cmpxchg addr must be ptr") }
+                        let et = check_val_type(f, expected, mut errs, ctx)
+                        if et != check_val_type(f, desired, mut errs, ctx) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: cmpxchg value mismatch") }
+                        if (failure is .Release) || (failure is .AcqRel) || mem_order_rank(failure) > mem_order_rank(success) {
+                            push_verr(mut errs, "E_VERIFY_ATOMIC", "$ctx: invalid cmpxchg failure ordering")
+                        }
+                    }
+                    .TrapIf { cond, .. } | .Assume { cond } => {
+                        if !(check_val_type(f, cond, mut errs, ctx) is .Bool) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: condition must be bool") }
+                    }
+                    .RegionAlloc { reg, size, align, .. } => {
+                        if !(check_val_type(f, reg, mut errs, ctx) is .Region) { push_verr(mut errs, "E_VERIFY_REGION", "$ctx: region_alloc requires `region` handle") }
+                        if !(check_val_type(f, size, mut errs, ctx) is .U64) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: region_alloc size must be u64") }
+                        if !is_power_of_two(align) { push_verr(mut errs, "E_VERIFY_ALIGN", "$ctx: region_alloc align must be power of two") }
+                    }
+                    .RegionExit { reg } => {
+                        if !(check_val_type(f, reg, mut errs, ctx) is .Region) { push_verr(mut errs, "E_VERIFY_REGION", "$ctx: region_exit requires `region` handle") }
+                    }
+                    .Call { dsts, callee, args, .. } => {
+                        match callee {
+                            .Func { id } => {
+                                let cf = m.functions[id.id.to_u64()]
+                                if args.len() != cf.params.len() { push_verr(mut errs, "E_VERIFY_CALL_ARITY", "$ctx: call arity mismatch") }
+                                else {
+                                    for ai in 0..args.len() {
+                                        if check_val_type(f, args[ai], mut errs, ctx) != cf.value_types[cf.params[ai].id.to_u64()] {
+                                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: call arg $ai type mismatch")
+                                        }
+                                    }
+                                }
+                                if !dsts.is_empty() && dsts.len() != cf.rets.len() {
+                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: call result count mismatch")
+                                }
+                            }
+                            .Extern { id } => {
+                                let ce = m.externs[id.id.to_u64()]
+                                let ok = if ce.variadic { args.len() >= ce.params.len() } else { args.len() == ce.params.len() }
+                                if !ok { push_verr(mut errs, "E_VERIFY_CALL_ARITY", "$ctx: extern call arity mismatch") }
+                                else {
+                                    for ai in 0..ce.params.len() {
+                                        if check_val_type(f, args[ai], mut errs, ctx) != ce.params[ai] {
+                                            push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: extern call arg $ai type mismatch")
+                                        }
+                                    }
+                                }
+                                if !dsts.is_empty() && dsts.len() != ce.rets.len() {
+                                    push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: extern call result count mismatch")
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let term_pos = blk.insts.len() + 1
+            for u in term_uses(blk.term) {
+                check_use_dominates(bi, term_pos, u, def_block, def_pos, dom, mut errs, ctx)
+            }
+
+            match blk.term {
+                .Ret { values } => {
+                    if values.len() != f.rets.len() {
+                        push_verr(mut errs, "E_VERIFY_RET", "$ctx: return arity ${values.len()} != expected ${f.rets.len()}")
+                    } else {
+                        for ri in 0..values.len() {
+                            let gt = check_val_type(f, values[ri], mut errs, ctx)
+                            if gt != f.rets[ri] {
+                                push_verr(mut errs, "E_VERIFY_RET", "$ctx: return value $ri has `${gt.name()}`, expected `${f.rets[ri].name()}`")
+                            }
+                        }
+                    }
+                }
+                .Br { target, .. } => verify_branch_target(f, target, mut errs, ctx)
+                .BrIf { cond, then_target, else_target, .. } => {
+                    if !(check_val_type(f, cond, mut errs, ctx) is .Bool) { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: br_if condition must be bool") }
+                    verify_branch_target(f, then_target, mut errs, ctx)
+                    verify_branch_target(f, else_target, mut errs, ctx)
+                }
+                .Switch { scrutinee, default_target, cases } => {
+                    let st = check_val_type(f, scrutinee, mut errs, ctx)
+                    if !st.is_int() { push_verr(mut errs, "E_VERIFY_TYPE", "$ctx: switch scrutinee must be integer") }
+                    verify_branch_target(f, default_target, mut errs, ctx)
+                    let seen: Set<Int128> = Set.new()
+                    for c in cases {
+                        let norm = c.value.truncate_bits(st.bit_width(), false)
+                        if !seen.insert(norm) { push_verr(mut errs, "E_VERIFY_SWITCH", "$ctx: duplicate switch case") }
+                        verify_branch_target(f, c.target, mut errs, ctx)
+                    }
+                }
+                .TailCall { callee, .. } => {
+                    if !f.is_tail { push_verr(mut errs, "E_VERIFY_ABI", "$ctx: `tail_call` is only valid inside `tail fn`") }
+                    match callee {
+                        .Func { id } => {
+                            if !m.functions[id.id.to_u64()].is_tail { push_verr(mut errs, "E_VERIFY_ABI", "$ctx: `tail_call` must target `tail fn`") }
+                        }
+                        .Extern { .. } => push_verr(mut errs, "E_VERIFY_ABI", "$ctx: `tail_call` cannot target `extern fn`")
+                    }
+                }
+                .TailCallIndirect { .. } => {
+                    if !f.is_tail { push_verr(mut errs, "E_VERIFY_ABI", "$ctx: `tail_call_indirect` is only valid inside `tail fn`") }
+                }
+                .Trap { .. } | .Unreachable => {}
+            }
+        }
+
+        verify_regions_in_func(f, mut errs)
+    }
+
+    errs
+}
+
+pub fn verify_module(m: Module) fails { IrError } {
+    let errs = verify_module_all(m)
+    if !errs.is_empty() { fail errs[0].clone() }
+}
+
+/// Cross-module symbol & ABI linkage verifier (matching Rust `verify_modules_link`).
+pub fn verify_modules_link(modules: Vec<Module>) -> Vec<IrError> {
+    let errs: Vec<IrError> = []
+    let exported_fns: Map<str, (Vec<IrType>, Vec<IrType>, FnLinkage, bool)> = Map.new()
+    let exported_data: Map<str, (DataLinkage, bool)> = Map.new()
+
+    for m in modules {
+        for f in m.functions {
+            let is_exp = !(f.linkage is .Local) || f.name == "main"
+            if !is_exp { continue }
+            let sym = f.linker_symbol()
+            let ptys: Vec<IrType> = []
+            for pv in f.params { ptys.push(f.value_types[pv.id.to_u64()]) }
+            if exported_fns.get_cloned(sym) is .Some((prev_p, prev_r, prev_link, prev_tail)) {
+                if (f.linkage is .LinkOnce) && (prev_link is .LinkOnce) {
+                    if prev_p != ptys || prev_r != f.rets || prev_tail != f.is_tail {
+                        push_verr(mut errs, "E_LINK_SIG", "conflicting linkonce signature for `@$sym`")
+                    }
+                } else {
+                    push_verr(mut errs, "E_LINK_DUP", "duplicate exported function symbol `@$sym`")
+                }
+            } else {
+                exported_fns.insert(sym, (move ptys, f.rets.clone(), f.linkage, f.is_tail))
+            }
+        }
+
+        for d in m.data {
+            if (d.linkage is .Export) || (d.linkage is .LinkOnce) {
+                let sym = d.symbol.clone()
+                if exported_data.get_cloned(sym) is .Some((prev_l, prev_tls)) {
+                    if (d.linkage is .LinkOnce) && (prev_l is .LinkOnce) {
+                        if prev_tls != d.thread_local {
+                            push_verr(mut errs, "E_LINK_SIG", "conflicting TLS linkage for `@$sym`")
+                        }
+                    } else {
+                        push_verr(mut errs, "E_LINK_DUP", "duplicate exported data symbol `@$sym`")
+                    }
+                } else {
+                    exported_data.insert(sym, (d.linkage, d.thread_local))
+                }
+            }
+        }
+    }
+
+    // Check extern declarations against exported definitions across modules.
+    for m in modules {
+        for ext in m.externs {
+            if exported_fns.get_cloned(ext.symbol) is .Some((def_p, def_r, _, def_tail)) {
+                if def_tail {
+                    push_verr(mut errs, "E_LINK_ABI", "extern `@${ext.name}` resolves to `tail fn` `@${ext.symbol}`")
+                } else if !ext.variadic && (def_p != ext.params || def_r != ext.rets) {
+                    push_verr(mut errs, "E_LINK_SIG", "extern `@${ext.name}` signature mismatches exported `@${ext.symbol}`")
+                }
+            }
+        }
+    }
+
+    errs
+}

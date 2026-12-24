@@ -1,0 +1,531 @@
+namespace bedrock
+
+priv extern service CAlloc {
+    fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn free(p: std.ffi.MutPtr<u8>) = "free";
+    fn strlen(p: std.ffi.Ptr<u8>) -> std.ffi.CSize = "strlen";
+}
+
+// Status codes matching `enum BedrockStatus` in `crates/bedrock-capi/include/bedrock.h`.
+pub const STATUS_OK: i32 = 0
+pub const STATUS_ERR_INVALID_ARG: i32 = 1
+pub const STATUS_ERR_PARSE: i32 = 2
+pub const STATUS_ERR_VERIFY: i32 = 3
+pub const STATUS_ERR_BACKEND: i32 = 4
+pub const STATUS_ERR_IO: i32 = 5
+pub const STATUS_ERR_INTERNAL: i32 = 6
+
+/// Matches `struct BedrockModuleInput` in `bedrock.h`.
+@repr(C)
+@derive(Copy)
+pub struct CModuleInput {
+    pub name: std.ffi.Ptr<u8>
+    pub source: std.ffi.Ptr<u8>
+    pub source_len: u64
+}
+
+/// Matches `struct BedrockBuildOptions` in `bedrock.h` (96 bytes on LP64).
+@repr(C)
+@derive(Copy)
+pub struct CBuildOptions {
+    pub struct_size: u32
+    pub optimize: bool
+    pub debug_info: bool
+    pub output_kind: u32
+    pub lto: u32
+    pub target_triple: std.ffi.Ptr<u8>
+    pub cpu: std.ffi.Ptr<u8>
+    pub features: std.ffi.Ptr<std.ffi.Ptr<u8>>
+    pub features_count: u64
+    pub linker: std.ffi.Ptr<u8>
+    pub cache_dir: std.ffi.Ptr<u8>
+    pub extra_link_args: std.ffi.Ptr<std.ffi.Ptr<u8>>
+    pub extra_link_args_count: u64
+    pub opt_level: u32
+    pub pgo_mode: u32
+    pub pgo_path: std.ffi.Ptr<u8>
+}
+
+/// Matches `struct BedrockBuildStats` in `bedrock.h`.
+@repr(C)
+@derive(Copy)
+pub struct CBuildStats {
+    pub compiled: u64
+    pub cached: u64
+}
+
+priv fn alloc_c_str(s: str) -> std.ffi.MutPtr<u8> needs { CAlloc, std.Unsafe } {
+    let n = s.len()
+    let p = CAlloc.malloc(std.ffi.CSize.from_u64(n + 1))
+    if p.is_null() { return p }
+    for i in 0..n { p.write_at(i, s.byte(i)) }
+    p.write_at(n, 0u8)
+    p
+}
+
+priv fn write_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>, s: str) needs { CAlloc, std.Unsafe } {
+    if out_slot is .Some(slot) { slot.write(alloc_c_str(s)) }
+}
+
+priv fn clear_out_str(out_slot: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs { std.Unsafe } {
+    if out_slot is .Some(slot) { slot.write(std.ffi.MutPtr.null()) }
+}
+
+priv fn read_c_bytes(ptr: std.ffi.Ptr<u8>, explicit_len: u64) -> str needs { CAlloc, std.Unsafe } fails { IrError } {
+    if ptr.is_null() { fail IrError { code: "E_INVALID_ARG", message: "null C string pointer", span: .None } }
+    let len = if explicit_len == 0 { CAlloc.strlen(ptr).to_u64() } else { explicit_len }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { buf.push(ptr.read_at(i)) }
+    try { std.text.from_utf8(buf)? } catch {
+        std.Malformed { .. } => fail IrError { code: "E_INVALID_ARG", message: "input buffer is not valid UTF-8", span: .None }
+    }
+}
+
+priv fn read_opt_c_str(ptr: std.ffi.Ptr<u8>) -> Option<str> needs { CAlloc, std.Unsafe } fails { IrError } {
+    if ptr.is_null() { return .None }
+    let s = read_c_bytes(ptr, 0)?
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn read_module_input(m: CModuleInput, idx: u64) -> (str, str) needs { CAlloc, std.Unsafe } fails { IrError } {
+    let name = read_opt_c_str(m.name)? ?? "module_${idx}.brir"
+    let src = read_c_bytes(m.source, m.source_len)?
+    (name, src)
+}
+
+priv fn decode_cabi(abi: u32) -> CAbi fails { IrError } {
+    if abi == 0 { return CAbi.host() }
+    if abi == 1 { return .SysV64 }
+    if abi == 2 { return .Aapcs64 }
+    if abi == 3 { return .Aapcs64Darwin }
+    fail IrError { code: "E_INVALID_ARG", message: "invalid BedrockCAbi value $abi", span: .None }
+}
+
+priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> BuildOptions needs { CAlloc, std.Unsafe } fails { IrError } {
+    let bopts = BuildOptions { module_name: "capi_module" }
+    let .Some(opt_ptr) = options else { return bopts }
+    let opt = opt_ptr.read()
+    let want_sz = std.mem.size_of<CBuildOptions>().to_u32()
+    if opt.struct_size != 0 && opt.struct_size != want_sz {
+        fail IrError { code: "E_INVALID_ARG", message: "BedrockBuildOptions.struct_size mismatch", span: .None }
+    }
+    bopts.optimize = opt.optimize
+    bopts.debug_info = opt.debug_info
+    bopts.output_kind = if opt.output_kind == 1 { .Object }
+        else if opt.output_kind == 2 { .StaticLib }
+        else if opt.output_kind == 3 { .SharedLib }
+        else { .Executable }
+    bopts.lto = if opt.lto == 1 { .Thin } else if opt.lto == 2 { .Full } else { .None }
+    bopts.opt_level = if opt.opt_level == 1 { .None }
+        else if opt.opt_level == 2 { .O1 }
+        else if opt.opt_level == 3 { .O2 }
+        else if opt.opt_level == 4 { .Speed }
+        else if opt.opt_level == 5 { .Size }
+        else if opt.optimize { .Speed }
+        else { .None }
+    bopts.pgo_mode = if opt.pgo_mode == 1 { .Generate } else if opt.pgo_mode == 2 { .Use } else { .None }
+    bopts.target_triple = read_opt_c_str(opt.target_triple)?
+    bopts.cpu = read_opt_c_str(opt.cpu)?
+    bopts.linker = read_opt_c_str(opt.linker)?
+    bopts.cache_dir = read_opt_c_str(opt.cache_dir)?
+    bopts.pgo_path = read_opt_c_str(opt.pgo_path)?
+    if opt.features_count > 0 && !opt.features.is_null() {
+        for i in 0..opt.features_count {
+            bopts.features.push(read_c_bytes(opt.features.read_at(i), 0)?)
+        }
+    }
+    if opt.extra_link_args_count > 0 && !opt.extra_link_args.is_null() {
+        for i in 0..opt.extra_link_args_count {
+            bopts.extra_link_args.push(read_c_bytes(opt.extra_link_args.read_at(i), 0)?)
+        }
+    }
+    bopts
+}
+
+// ---- Direct exports matching bedrock.h ----
+
+@export("bedrock_version")
+pub fn bedrock_version() -> std.ffi.CStr { c"0.3.0-blood" }
+
+@export("bedrock_spec")
+pub fn bedrock_spec() -> std.ffi.CStr { brir_spec_cstr() }
+
+@export("bedrock_string_free")
+pub fn bedrock_string_free(p: Option<std.ffi.MutPtr<u8>>) needs { CAlloc } {
+    if p is .Some(ptr) { CAlloc.free(ptr) }
+}
+
+@export("bedrock_build_options_default")
+pub fn bedrock_build_options_default() -> CBuildOptions {
+    CBuildOptions {
+        struct_size: std.mem.size_of<CBuildOptions>().to_u32(),
+        optimize: true,
+        debug_info: false,
+        output_kind: 0u32,
+        lto: 0u32,
+        target_triple: std.ffi.Ptr.null(),
+        cpu: std.ffi.Ptr.null(),
+        features: std.ffi.Ptr.null(),
+        features_count: 0u64,
+        linker: std.ffi.Ptr.null(),
+        cache_dir: std.ffi.Ptr.null(),
+        extra_link_args: std.ffi.Ptr.null(),
+        extra_link_args_count: 0u64,
+        opt_level: 0u32,
+        pgo_mode: 0u32,
+        pgo_path: std.ffi.Ptr.null(),
+    }
+}
+
+// ---- Trap-firewall-shimmed exports (wrapped in capi_shim.c) ----
+
+@export("blood_bedrock_check")
+pub fn blood_bedrock_check(
+    modules: Option<std.ffi.Ptr<CModuleInput>>,
+    module_count: std.ffi.CSize,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_diagnostics_json)
+        let count = module_count.to_u64()
+        let .Some(mods_ptr) = modules else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`modules` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        if count == 0 {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module_count` must be > 0", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let parsed_all: Vec<Module> = []
+        for i in 0..count {
+            let (name, src) = try { read_module_input(mods_ptr.read_at(i), i)? } catch {
+                IrError { code, message, span } => {
+                    write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                    return STATUS_ERR_INVALID_ARG
+                }
+            }
+            let parsed = try { parse_module(src)? } catch {
+                IrError { code, message, span } => {
+                    write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
+                    return STATUS_ERR_PARSE
+                }
+            }
+            let verrs = verify_module_all(parsed)
+            if !verrs.is_empty() {
+                write_out_str(out_diagnostics_json, errors_to_json(name, verrs))
+                return STATUS_ERR_VERIFY
+            }
+            parsed_all.push(move parsed)
+        }
+        if parsed_all.len() > 1 {
+            let lerrs = verify_modules_link(parsed_all)
+            if !lerrs.is_empty() {
+                write_out_str(out_diagnostics_json, errors_to_json("<link>", lerrs))
+                return STATUS_ERR_VERIFY
+            }
+        }
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_emit_ir")
+pub fn blood_bedrock_emit_ir(
+    module: Option<std.ffi.Ptr<CModuleInput>>,
+    optimize: bool,
+    out_ir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_ir)
+        clear_out_str(out_diagnostics_json)
+        let .Some(m_ptr) = module else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let (name, src) = try { read_module_input(m_ptr.read(), 0)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return STATUS_ERR_INVALID_ARG
+            }
+        }
+        let parsed = try { parse_module(src)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
+                return STATUS_ERR_PARSE
+            }
+        }
+        let verrs = verify_module_all(parsed)
+        if !verrs.is_empty() {
+            write_out_str(out_diagnostics_json, errors_to_json(name, verrs))
+            return STATUS_ERR_VERIFY
+        }
+        if optimize {
+            optimize_module(mut parsed)
+            let post = verify_module_all(parsed)
+            if !post.is_empty() {
+                write_out_str(out_diagnostics_json, errors_to_json(name, post))
+                return STATUS_ERR_VERIFY
+            }
+        }
+        write_out_str(out_ir, format_module(parsed))
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_emit_llvm")
+pub fn blood_bedrock_emit_llvm(
+    module: Option<std.ffi.Ptr<CModuleInput>>,
+    options: Option<std.ffi.Ptr<CBuildOptions>>,
+    out_llvm: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_llvm)
+        clear_out_str(out_diagnostics_json)
+        let .Some(m_ptr) = module else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let bopts = try { decode_build_options(options)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return STATUS_ERR_INVALID_ARG
+            }
+        }
+        let (name, src) = try { read_module_input(m_ptr.read(), 0)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return STATUS_ERR_INVALID_ARG
+            }
+        }
+        bopts.module_name = name.clone()
+        let ll = try { pipeline_emit_llvm_with_options(src, bopts)? } catch {
+            IrError { code, message, span } => {
+                let st = if code.starts_with("E_VERIFY") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
+                write_out_str(out_diagnostics_json, single_error_json(name, IrError { code, message, span }))
+                return st
+            }
+        }
+        write_out_str(out_llvm, ll)
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_build")
+pub fn blood_bedrock_build(
+    modules: Option<std.ffi.Ptr<CModuleInput>>,
+    module_count: std.ffi.CSize,
+    output_path: Option<std.ffi.Ptr<u8>>,
+    options: Option<std.ffi.Ptr<CBuildOptions>>,
+    out_stats: Option<std.ffi.MutPtr<CBuildStats>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { std.sys.Host, CAlloc, std.Unsafe } {
+        clear_out_str(out_diagnostics_json)
+        let count = module_count.to_u64()
+        let .Some(mods_ptr) = modules else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`modules` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        if count == 0 {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`module_count` must be > 0", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let .Some(out_path_ptr) = output_path else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`output_path` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let out_path = try { read_c_bytes(out_path_ptr, 0)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return STATUS_ERR_INVALID_ARG
+            }
+        }
+        let bopts = try { decode_build_options(options)? } catch {
+            IrError { code, message, span } => {
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return STATUS_ERR_INVALID_ARG
+            }
+        }
+        let mod_inputs: Vec<(str, str)> = []
+        for i in 0..count {
+            let pair = try { read_module_input(mods_ptr.read_at(i), i)? } catch {
+                IrError { code, message, span } => {
+                    write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                    return STATUS_ERR_INVALID_ARG
+                }
+            }
+            mod_inputs.push(move pair)
+        }
+
+        let stats = try { build_modules_native(mod_inputs, out_path, bopts)? } catch {
+            IrError { code, message, span } => {
+                let st = if code.starts_with("E_VERIFY") || code.starts_with("E_LINK") { STATUS_ERR_VERIFY } else { STATUS_ERR_PARSE }
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span }))
+                return st
+            }
+            DriverError { code, message } => {
+                let st = if code == "E_IO" { STATUS_ERR_IO } else { STATUS_ERR_BACKEND }
+                write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span: .None }))
+                return st
+            }
+        }
+
+        if out_stats is .Some(st_ptr) {
+            st_ptr.write(CBuildStats { compiled: stats.compiled, cached: stats.cached })
+        }
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_c_layout")
+pub fn blood_bedrock_c_layout(
+    abi: u32,
+    type_spec: Option<std.ffi.Ptr<u8>>,
+    out_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_json)
+        clear_out_str(out_diagnostics_json)
+        if out_json is .None {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_json` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let cabi = try { decode_cabi(abi)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        let .Some(ts_ptr) = type_spec else {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`type_spec` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let spec = try { read_c_bytes(ts_ptr, 0)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        let json = try { compute_c_layout_json(cabi, spec)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        write_out_str(out_json, json)
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_c_lower_sig")
+pub fn blood_bedrock_c_lower_sig(
+    abi: u32,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    variadic: bool,
+    out_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_json)
+        clear_out_str(out_diagnostics_json)
+        if out_json is .None {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_json` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let cabi = try { decode_cabi(abi)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        let p_str = if params_spec is .Some(p) {
+            try { read_c_bytes(p, 0)? } catch {
+                IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+            }
+        } else { "" }
+        let r_str = if ret_spec is .Some(r) {
+            try { read_c_bytes(r, 0)? } catch {
+                IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+            }
+        } else { "" }
+        let json = try { compute_c_lower_sig_json(cabi, p_str, r_str, variadic)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        write_out_str(out_json, json)
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_c_emit_extern_wrapper")
+pub fn blood_bedrock_c_emit_extern_wrapper(
+    abi: u32,
+    wrapper_name: Option<std.ffi.Ptr<u8>>,
+    c_symbol: Option<std.ffi.Ptr<u8>>,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    variadic_arg_specs: Option<std.ffi.Ptr<u8>>,
+    out_brir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_brir)
+        clear_out_str(out_diagnostics_json)
+        if out_brir is .None {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_brir` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let cabi = try { decode_cabi(abi)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        let .Some(wn_p) = wrapper_name else { return STATUS_ERR_INVALID_ARG }
+        let .Some(cs_p) = c_symbol else { return STATUS_ERR_INVALID_ARG }
+        let wn = try { read_c_bytes(wn_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
+        let cs = try { read_c_bytes(cs_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
+        let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
+        let rs = if ret_spec is .Some(r) { try { read_c_bytes(r, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
+        let vs: Option<str> = if variadic_arg_specs is .Some(v) {
+            .Some(try { read_c_bytes(v, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } })
+        } else { .None }
+        let brir = try { emit_c_extern_wrapper_brir(cabi, wn, cs, ps, rs, vs)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        write_out_str(out_brir, brir)
+        STATUS_OK
+    }
+}
+
+@export("blood_bedrock_c_emit_export_wrapper")
+pub fn blood_bedrock_c_emit_export_wrapper(
+    abi: u32,
+    export_c_symbol: Option<std.ffi.Ptr<u8>>,
+    internal_fn_name: Option<std.ffi.Ptr<u8>>,
+    params_spec: Option<std.ffi.Ptr<u8>>,
+    ret_spec: Option<std.ffi.Ptr<u8>>,
+    out_brir: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+    out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
+) -> i32 {
+    provide { CAlloc, std.Unsafe } {
+        clear_out_str(out_brir)
+        clear_out_str(out_diagnostics_json)
+        if out_brir is .None {
+            write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code: "E_INVALID_ARG", message: "`out_brir` must not be NULL", span: .None }))
+            return STATUS_ERR_INVALID_ARG
+        }
+        let cabi = try { decode_cabi(abi)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        let .Some(es_p) = export_c_symbol else { return STATUS_ERR_INVALID_ARG }
+        let .Some(in_p) = internal_fn_name else { return STATUS_ERR_INVALID_ARG }
+        let es = try { read_c_bytes(es_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
+        let inf = try { read_c_bytes(in_p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } }
+        let ps = if params_spec is .Some(p) { try { read_c_bytes(p, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
+        let rs = if ret_spec is .Some(r) { try { read_c_bytes(r, 0)? } catch { IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG } } } else { "" }
+        let brir = try { emit_c_export_wrapper_brir(cabi, es, inf, ps, rs)? } catch {
+            IrError { code, message, span } => { write_out_str(out_diagnostics_json, single_error_json("<capi>", IrError { code, message, span })); return STATUS_ERR_INVALID_ARG }
+        }
+        write_out_str(out_brir, brir)
+        STATUS_OK
+    }
+}
+
+/// Intentional trap hook used by `tests/c_harness.c` to prove trap -> BEDROCK_ERR_INTERNAL translation.
+@export("blood_bedrock_force_trap")
+pub fn blood_bedrock_force_trap(out_diagnostics_json: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) -> i32 {
+    provide { std.Unsafe } {
+        clear_out_str(out_diagnostics_json)
+        let xs: Vec<u64> = [1, 2, 3]
+        let _ = xs[99]
+        STATUS_OK
+    }
+}

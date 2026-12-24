@@ -1,0 +1,1561 @@
+namespace bedrock
+
+priv fn parse_int_bin_op(op: str) -> Option<IntBinOp> {
+    if op == "add" { return .Some(.Add) }
+    if op == "sub" { return .Some(.Sub) }
+    if op == "mul" { return .Some(.Mul) }
+    if op == "sdiv" { return .Some(.SDiv) }
+    if op == "udiv" { return .Some(.UDiv) }
+    if op == "srem" { return .Some(.SRem) }
+    if op == "urem" { return .Some(.URem) }
+    if op == "and" { return .Some(.And) }
+    if op == "or" { return .Some(.Or) }
+    if op == "xor" { return .Some(.Xor) }
+    if op == "shl" { return .Some(.Shl) }
+    if op == "ushr" { return .Some(.UShr) }
+    if op == "sshr" { return .Some(.SShr) }
+    if op == "rotl" { return .Some(.Rotl) }
+    if op == "rotr" { return .Some(.Rotr) }
+    .None
+}
+
+priv fn parse_overflow_op(op: str) -> Option<OverflowOp> {
+    if op == "sadd_overflow" { return .Some(.SAdd) }
+    if op == "uadd_overflow" { return .Some(.UAdd) }
+    if op == "ssub_overflow" { return .Some(.SSub) }
+    if op == "usub_overflow" { return .Some(.USub) }
+    if op == "smul_overflow" { return .Some(.SMul) }
+    if op == "umul_overflow" { return .Some(.UMul) }
+    .None
+}
+
+priv fn parse_float_unary_op(op: str) -> Option<FloatUnaryOp> {
+    if op == "fneg" { return .Some(.FNeg) }
+    if op == "fabs" { return .Some(.FAbs) }
+    if op == "fsqrt" { return .Some(.FSqrt) }
+    .None
+}
+
+priv fn parse_float_bin_op(op: str) -> Option<FloatBinOp> {
+    if op == "fadd" { return .Some(.FAdd) }
+    if op == "fsub" { return .Some(.FSub) }
+    if op == "fmul" { return .Some(.FMul) }
+    if op == "fdiv" { return .Some(.FDiv) }
+    if op == "fmin" { return .Some(.FMin) }
+    if op == "fmax" { return .Some(.FMax) }
+    .None
+}
+
+priv fn parse_half_convert_op(op: str) -> Option<HalfConvertOp> {
+    if op == "f16_to_f32" { return .Some(.F16ToF32) }
+    if op == "f32_to_f16" { return .Some(.F32ToF16) }
+    if op == "bf16_to_f32" { return .Some(.Bf16ToF32) }
+    if op == "f32_to_bf16" { return .Some(.F32ToBf16) }
+    .None
+}
+
+priv fn parse_icmp_op(op: str) -> Option<IcmpOp> {
+    if op == "eq" { return .Some(.Eq) }
+    if op == "ne" { return .Some(.Ne) }
+    if op == "slt" { return .Some(.Slt) }
+    if op == "sle" { return .Some(.Sle) }
+    if op == "sgt" { return .Some(.Sgt) }
+    if op == "sge" { return .Some(.Sge) }
+    if op == "ult" { return .Some(.Ult) }
+    if op == "ule" { return .Some(.Ule) }
+    if op == "ugt" { return .Some(.Ugt) }
+    if op == "uge" { return .Some(.Uge) }
+    .None
+}
+
+priv fn parse_fcmp_op(op: str) -> Option<FcmpOp> {
+    if op == "eq" { return .Some(.Eq) }
+    if op == "ne" { return .Some(.Ne) }
+    if op == "lt" { return .Some(.Lt) }
+    if op == "le" { return .Some(.Le) }
+    if op == "gt" { return .Some(.Gt) }
+    if op == "ge" { return .Some(.Ge) }
+    .None
+}
+
+priv fn parse_atomic_rmw_op(op: str) -> Option<AtomicRmwOp> {
+    if op == "xchg" { return .Some(.Xchg) }
+    if op == "add" { return .Some(.Add) }
+    if op == "sub" { return .Some(.Sub) }
+    if op == "and" { return .Some(.And) }
+    if op == "or" { return .Some(.Or) }
+    if op == "xor" { return .Some(.Xor) }
+    if op == "smin" { return .Some(.Smin) }
+    if op == "smax" { return .Some(.Smax) }
+    if op == "umin" { return .Some(.Umin) }
+    if op == "umax" { return .Some(.Umax) }
+    .None
+}
+
+priv fn Parser.parse_iconst_val(mut p: Parser, ty: IrType) -> Int128 fails { IrError } {
+    if p.eat_ident("true") { return Int128.one() }
+    if p.eat_ident("false") { return Int128.zero() }
+    if p.eat_ident("null") { return Int128.zero() }
+    let raw = p.parse_i128_lit()?
+    if ty is .Bool {
+        if raw.is_zero() { Int128.zero() } else { Int128.one() }
+    } else if ty is .Ptr {
+        Int128 { lo: raw.lo, hi: 0 }
+    } else {
+        raw.truncate_bits(ty.bit_width(), ty.is_signed_int())
+    }
+}
+
+priv fn Parser.parse_branch_target(mut p: Parser) -> RawBranchTarget fails { IrError } {
+    let sp = p.peek_span()
+    let label = p.expect_ident("block label")?
+    let args: Vec<str> = []
+    if p.tokens[p.pos].kind is .LParen {
+        p.pos += 1
+        while !(p.tokens[p.pos].kind is .RParen) {
+            args.push(p.expect_local()?)
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        }
+        p.expect_rparen()?
+    }
+    RawBranchTarget { label, args, span: sp }
+}
+
+priv fn Parser.parse_call_args_with_attrs(mut p: Parser) -> (Vec<str>, Vec<Option<ParamAttr>>) fails { IrError } {
+    p.expect_lparen()?
+    let args: Vec<str> = []
+    let attrs: Vec<Option<ParamAttr>> = []
+    let any_attr = false
+    while !(p.tokens[p.pos].kind is .RParen) {
+        args.push(p.expect_local()?)
+        let a = p.parse_opt_param_attr()?
+        if a is .Some(_) { any_attr = true }
+        attrs.push(a)
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rparen()?
+    if !any_attr { (move args, []) } else { (move args, move attrs) }
+}
+
+priv fn Parser.parse_opt_env_args(mut p: Parser) -> Vec<str> fails { IrError } {
+    let env: Vec<str> = []
+    if p.tokens[p.pos].kind is .LParen {
+        p.pos += 1
+        while !(p.tokens[p.pos].kind is .RParen) {
+            env.push(p.expect_local()?)
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        }
+        p.expect_rparen()?
+    }
+    env
+}
+
+priv fn Parser.parse_sig_params_and_rets(mut p: Parser) -> (Vec<IrType>, Vec<Option<ParamAttr>>, Vec<IrType>) fails { IrError } {
+    p.expect_lparen()?
+    let ptys: Vec<IrType> = []
+    let pattrs: Vec<Option<ParamAttr>> = []
+    while !(p.tokens[p.pos].kind is .RParen) {
+        ptys.push(p.parse_type()?)
+        pattrs.push(p.parse_opt_param_attr()?)
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rparen()?
+    p.expect_arrow()?
+    let rtys = p.parse_ret_types()?
+    (move ptys, move pattrs, move rtys)
+}
+
+priv fn Parser.parse_lhs_bindings(mut p: Parser) -> Vec<Option<str>> fails { IrError } {
+    let dsts: Vec<Option<str>> = []
+    loop {
+        if p.eat_ident("_") {
+            dsts.push(.None)
+        } else {
+            dsts.push(.Some(p.expect_local()?))
+        }
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_eq()?
+    dsts
+}
+
+priv fn opt_name_or(v: Option<str>, fallback: str) -> str {
+    if v is .Some(s) { s.clone() } else { fallback.clone() }
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> RawBlock fails { IrError } {
+    let sp = p.peek_span()
+    let name = p.expect_ident("block label")?
+    let params: Vec<RawParam> = []
+    if p.tokens[p.pos].kind is .LParen {
+        p.pos += 1
+        while !(p.tokens[p.pos].kind is .RParen) {
+            let psp = p.peek_span()
+            let pname = p.expect_local()?
+            p.expect_colon()?
+            let pty = p.parse_type()?
+            params.push(RawParam { name: pname, ty: pty, attr: .None, span: psp })
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        }
+        p.expect_rparen()?
+    }
+    p.expect_colon()?
+
+    let insts: Vec<RawInst> = []
+    let inst_locs: Vec<Option<SourceLoc>> = []
+
+    loop {
+        let isp = p.peek_span()
+
+        // Terminators
+        if p.eat_ident("ret") {
+            let vals: Vec<str> = []
+            if p.tokens[p.pos].kind is .Local {
+                loop {
+                    vals.push(p.expect_local()?)
+                    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+                }
+            }
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .Ret { values: move vals, span: isp }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("br") {
+            let target = p.parse_branch_target()?
+            let lh = p.parse_opt_loop_hint()?
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .Br { target, loop_hint: lh }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("br_if") {
+            let cond = p.expect_local()?
+            p.expect_comma()?
+            let tt = p.parse_branch_target()?
+            p.expect_comma()?
+            let et = p.parse_branch_target()?
+            let lh = p.parse_opt_loop_hint()?
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .BrIf { cond, then_target: tt, else_target: et, loop_hint: lh, span: isp }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("switch") {
+            let scrut = p.expect_local()?
+            p.expect_comma()?
+            if !p.eat_ident("default") { fail IrError { code: "E_PARSE", message: "expected `default` in `switch`", span: .Some(p.peek_span()) } }
+            let def_t = p.parse_branch_target()?
+            p.expect_comma()?
+            p.expect_lbracket()?
+            let cases: Vec<RawSwitchCase> = []
+            while !(p.tokens[p.pos].kind is .RBracket) {
+                let cv = p.parse_i128_lit()?
+                if !(p.tokens[p.pos].kind is .FatArrow) { fail IrError { code: "E_PARSE", message: "expected `=>` in switch case", span: .Some(p.peek_span()) } }
+                p.pos += 1
+                let ct = p.parse_branch_target()?
+                cases.push(RawSwitchCase { value: cv, target: ct })
+                if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+            }
+            p.expect_rbracket()?
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .Switch { scrutinee: scrut, default_target: def_t, cases: move cases, span: isp }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("tail_call") {
+            let callee = p.expect_global()?
+            let (args, _) = p.parse_call_args_with_attrs()?
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .TailCall { callee, args: move args, span: isp }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("tail_call_indirect") {
+            let fp = p.expect_local()?
+            let (args, _) = p.parse_call_args_with_attrs()?
+            p.expect_colon()?
+            let (ptys, _, rtys) = p.parse_sig_params_and_rets()?
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .TailCallIndirect { callee_ptr: fp, param_tys: move ptys, ret_tys: move rtys, args: move args, span: isp }, term_loc: tloc, span: sp }
+        }
+        if p.eat_ident("trap") {
+            let msg = p.expect_str()?
+            let loc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .Trap { msg, loc: loc.clone(), span: isp }, term_loc: loc, span: sp }
+        }
+        if p.eat_ident("unreachable") {
+            let tloc = p.parse_opt_loc()?
+            return RawBlock { name, params, insts, inst_locs, term: .Unreachable { span: isp }, term_loc: tloc, span: sp }
+        }
+
+        // Void / side-effecting instructions
+        if p.eat_ident("store") {
+            let ty = p.parse_type()?
+            let addr = p.expect_local()?
+            p.expect_comma()?
+            let val = p.expect_local()?
+            let attrs = p.parse_mem_attrs()?
+            let iloc = p.parse_opt_loc()?
+            insts.push(.Store { ty, addr, val, attrs, span: isp })
+            inst_locs.push(iloc)
+            continue
+        }
+        if p.eat_ident("memcpy") {
+            let d = p.expect_local()?; p.expect_comma()?
+            let s = p.expect_local()?; p.expect_comma()?
+            let l = p.expect_local()?
+            insts.push(.Memcpy { dst: d, src: s, len: l, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("memmove") {
+            let d = p.expect_local()?; p.expect_comma()?
+            let s = p.expect_local()?; p.expect_comma()?
+            let l = p.expect_local()?
+            insts.push(.Memmove { dst: d, src: s, len: l, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("memset") {
+            let d = p.expect_local()?; p.expect_comma()?
+            let v = p.expect_local()?; p.expect_comma()?
+            let l = p.expect_local()?
+            insts.push(.Memset { dst: d, val: v, len: l, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("atomic_store") {
+            let ty = p.parse_type()?
+            let addr = p.expect_local()?; p.expect_comma()?
+            let val = p.expect_local()?; p.expect_comma()?
+            let order = p.parse_mem_order()?
+            insts.push(.AtomicStore { ty, addr, val, order, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("fence") {
+            let order = p.parse_mem_order()?
+            insts.push(.Fence { order, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("trap_if") {
+            let cond = p.expect_local()?; p.expect_comma()?
+            let msg = p.expect_str()?
+            let loc = p.parse_opt_loc()?
+            insts.push(.TrapIf { cond, msg, loc: loc.clone(), span: isp }); inst_locs.push(loc); continue
+        }
+        if p.eat_ident("assume") {
+            let cond = p.expect_local()?
+            insts.push(.Assume { cond, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("soa_free") {
+            let tbl = p.expect_local()?
+            let dealloc: Option<str> = if p.tokens[p.pos].kind is .Comma { p.pos += 1; .Some(p.expect_local()?) } else { .None }
+            insts.push(.SoaFree { table: tbl, deallocator: dealloc, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("soa_store") {
+            let sf = p.expect_global()?
+            let tbl = p.expect_local()?; p.expect_comma()?
+            let idx = p.expect_local()?; p.expect_comma()?
+            let val = p.expect_local()?
+            insts.push(.SoaStore { schema_field: sf, table: tbl, index: idx, val, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("region_exit") {
+            let r = p.expect_local()?
+            insts.push(.RegionExit { reg: r, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+        }
+        if p.eat_ident("call") {
+            let callee = p.expect_global()?
+            let (args, arg_attrs) = p.parse_call_args_with_attrs()?
+            insts.push(.Call { dsts: [], callee, args: move args, arg_attrs: move arg_attrs, span: isp })
+            inst_locs.push(p.parse_opt_loc()?)
+            continue
+        }
+        if p.eat_ident("call_indirect") {
+            let fp = p.expect_local()?
+            let (args, _) = p.parse_call_args_with_attrs()?
+            p.expect_colon()?
+            let (ptys, pattrs, rtys) = p.parse_sig_params_and_rets()?
+            insts.push(.CallIndirect { dsts: [], callee_ptr: fp, param_tys: move ptys, param_attrs: move pattrs, ret_tys: move rtys, args: move args, span: isp })
+            inst_locs.push(p.parse_opt_loc()?)
+            continue
+        }
+        if p.eat_ident("asm") {
+            let se = false; let al = false; let intel = false
+            loop {
+                if p.eat_ident("sideeffect") { se = true; continue }
+                if p.eat_ident("alignstack") { al = true; continue }
+                if p.eat_ident("inteldialect") { intel = true; continue }
+                break
+            }
+            let tpl = p.expect_str()?; p.expect_comma()?
+            let cons = p.expect_str()?
+            let (args, _) = p.parse_call_args_with_attrs()?
+            let rtys: Vec<IrType> = if p.tokens[p.pos].kind is .Arrow { p.pos += 1; p.parse_ret_types()? } else { [] }
+            insts.push(.InlineAsm { dsts: [], template: tpl, constraints: cons, args: move args, ret_tys: move rtys, side_effects: se, align_stack: al, intel_dialect: intel, span: isp })
+            inst_locs.push(p.parse_opt_loc()?)
+            continue
+        }
+
+        // Value-producing instruction(s): `%d0[, %d1...] = op ...` or `_, %ok = ...`
+        if (p.tokens[p.pos].kind is .Local) || p.is_ident("_") {
+            let dsts = p.parse_lhs_bindings()?
+            let op_sp = p.peek_span()
+            let op = p.expect_ident("instruction opcode")?
+
+            if op == "call" {
+                let callee = p.expect_global()?
+                let (args, arg_attrs) = p.parse_call_args_with_attrs()?
+                insts.push(.Call { dsts: move dsts, callee, args: move args, arg_attrs: move arg_attrs, span: isp })
+                inst_locs.push(p.parse_opt_loc()?)
+                continue
+            }
+            if op == "call_indirect" {
+                let fp = p.expect_local()?
+                let (args, _) = p.parse_call_args_with_attrs()?
+                p.expect_colon()?
+                let (ptys, pattrs, rtys) = p.parse_sig_params_and_rets()?
+                insts.push(.CallIndirect { dsts: move dsts, callee_ptr: fp, param_tys: move ptys, param_attrs: move pattrs, ret_tys: move rtys, args: move args, span: isp })
+                inst_locs.push(p.parse_opt_loc()?)
+                continue
+            }
+            if op == "asm" {
+                let se = false; let al = false; let intel = false
+                loop {
+                    if p.eat_ident("sideeffect") { se = true; continue }
+                    if p.eat_ident("alignstack") { al = true; continue }
+                    if p.eat_ident("inteldialect") { intel = true; continue }
+                    break
+                }
+                let tpl = p.expect_str()?; p.expect_comma()?
+                let cons = p.expect_str()?
+                let (args, _) = p.parse_call_args_with_attrs()?
+                let rtys: Vec<IrType> = if p.tokens[p.pos].kind is .Arrow { p.pos += 1; p.parse_ret_types()? } else { [] }
+                insts.push(.InlineAsm { dsts: move dsts, template: tpl, constraints: cons, args: move args, ret_tys: move rtys, side_effects: se, align_stack: al, intel_dialect: intel, span: isp })
+                inst_locs.push(p.parse_opt_loc()?)
+                continue
+            }
+            if parse_overflow_op(op) is .Some(ovf_op) {
+                if dsts.len() != 2 { fail IrError { code: "E_PARSE", message: "`$op` requires 2 destination bindings", span: .Some(isp) } }
+                let d0 = opt_name_or(dsts[0], "_ovf_v_${insts.len()}")
+                let d1 = opt_name_or(dsts[1], "_ovf_f_${insts.len()}")
+                let lhs = p.expect_local()?; p.expect_comma()?
+                let rhs = p.expect_local()?
+                insts.push(.IntOverflow { dst_val: d0, dst_ovf: d1, op: ovf_op, lhs, rhs, span: isp })
+                inst_locs.push(p.parse_opt_loc()?)
+                continue
+            }
+            if op == "atomic_cmpxchg" {
+                if dsts.len() != 2 { fail IrError { code: "E_PARSE", message: "`atomic_cmpxchg` requires 2 destination bindings", span: .Some(isp) } }
+                let d0 = opt_name_or(dsts[0], "_cas_v_${insts.len()}")
+                let d1 = opt_name_or(dsts[1], "_cas_f_${insts.len()}")
+                let addr = p.expect_local()?; p.expect_comma()?
+                let exp = p.expect_local()?; p.expect_comma()?
+                let des = p.expect_local()?; p.expect_comma()?
+                let succ = p.parse_mem_order()?; p.expect_comma()?
+                let fail_o = p.parse_mem_order()?
+                insts.push(.AtomicCmpxchg { dst_old: d0, dst_ok: d1, addr, expected: exp, desired: des, success: succ, failure: fail_o, span: isp })
+                inst_locs.push(p.parse_opt_loc()?)
+                continue
+            }
+
+            if dsts.len() != 1 {
+                fail IrError { code: "E_PARSE", message: "`$op` produces a single value", span: .Some(isp) }
+            }
+            let dst = opt_name_or(dsts[0], "_discard_${insts.len()}")
+
+            if op == "iconst" {
+                let ty = p.parse_type()?
+                let val = p.parse_iconst_val(ty)?
+                insts.push(.IConst { dst, ty, value: val, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fconst" {
+                let ty = p.parse_type()?
+                let bits = p.parse_fconst_bits(ty)?
+                insts.push(.FConst { dst, ty, bits, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if parse_int_bin_op(op) is .Some(bop) {
+                let flags = IntFlags {}
+                loop {
+                    if p.eat_ident("nsw") { flags.nsw = true; continue }
+                    if p.eat_ident("nuw") { flags.nuw = true; continue }
+                    break
+                }
+                let lhs = p.expect_local()?; p.expect_comma()?
+                let rhs = p.expect_local()?
+                insts.push(.IntBin { dst, op: bop, lhs, rhs, flags, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if parse_float_unary_op(op) is .Some(fuo) {
+                let fmf = p.parse_fmf()
+                let val = p.expect_local()?
+                insts.push(.FloatUnary { dst, op: fuo, val, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if parse_float_bin_op(op) is .Some(fbo) {
+                let fmf = p.parse_fmf()
+                let lhs = p.expect_local()?; p.expect_comma()?
+                let rhs = p.expect_local()?
+                insts.push(.FloatBin { dst, op: fbo, lhs, rhs, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fma" {
+                let fmf = p.parse_fmf()
+                let a = p.expect_local()?; p.expect_comma()?
+                let b = p.expect_local()?; p.expect_comma()?
+                let c = p.expect_local()?
+                insts.push(.Fma { dst, a, b, c, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vreduce_add" {
+                let fmf = p.parse_fmf()
+                let val = p.expect_local()?
+                insts.push(.VReduceAdd { dst, val, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if parse_half_convert_op(op) is .Some(hco) {
+                let val = p.expect_local()?
+                insts.push(.HalfConvert { dst, op: hco, val, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "icmp" {
+                let psp = p.peek_span()
+                let pn = p.expect_ident("icmp predicate")?
+                let .Some(pred) = parse_icmp_op(pn) else { fail IrError { code: "E_PARSE", message: "unknown icmp predicate `$pn`", span: .Some(psp) } }
+                let lhs = p.expect_local()?; p.expect_comma()?
+                let rhs = p.expect_local()?
+                insts.push(.Icmp { dst, op: pred, lhs, rhs, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fcmp" {
+                let fmf = p.parse_fmf()
+                let psp = p.peek_span()
+                let pn = p.expect_ident("fcmp predicate")?
+                let .Some(pred) = parse_fcmp_op(pn) else { fail IrError { code: "E_PARSE", message: "unknown fcmp predicate `$pn`", span: .Some(psp) } }
+                let lhs = p.expect_local()?; p.expect_comma()?
+                let rhs = p.expect_local()?
+                insts.push(.Fcmp { dst, op: pred, lhs, rhs, fmf, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "select" {
+                let cond = p.expect_local()?; p.expect_comma()?
+                let t = p.expect_local()?; p.expect_comma()?
+                let f_v = p.expect_local()?
+                insts.push(.Select { dst, cond, on_true: t, on_false: f_v, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "zext" || op == "sext" || op == "trunc" {
+                let cop: IntCastOp = if op == "zext" { .ZExt } else if op == "sext" { .SExt } else { .Trunc }
+                let dty = p.parse_type()?
+                let s = p.expect_local()?
+                insts.push(.IntCast { dst, op: cop, dst_ty: dty, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "sitofp" || op == "uitofp" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.IntToFloat { dst, dst_ty: dty, src: s, signed: op == "sitofp", span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fptosi" || op == "fptoui" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.FloatToInt { dst, dst_ty: dty, src: s, signed: op == "fptosi", span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fpext" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.FpExt { dst, dst_ty: dty, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "fptrunc" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.FpTrunc { dst, dst_ty: dty, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "bitcast" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.Bitcast { dst, dst_ty: dty, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "ptr_to_int" {
+                let dty = p.parse_type()?; let s = p.expect_local()?
+                insts.push(.PtrToInt { dst, dst_ty: dty, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "int_to_ptr" {
+                let s = p.expect_local()?
+                insts.push(.IntToPtr { dst, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "bswap" { let s = p.expect_local()?; insts.push(.Bswap { dst, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "popcnt" { let s = p.expect_local()?; insts.push(.Popcnt { dst, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "ctz" { let s = p.expect_local()?; insts.push(.Ctz { dst, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "clz" { let s = p.expect_local()?; insts.push(.Clz { dst, src: s, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "vsplat" {
+                let dty = p.parse_type()?; let v = p.expect_local()?
+                insts.push(.VSplat { dst, dst_ty: dty, val: v, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vscale" {
+                let dty = p.parse_type()?
+                insts.push(.VScale { dst, dst_ty: dty, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vbitmask" { let v = p.expect_local()?; insts.push(.VBitmask { dst, val: v, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "vextract" {
+                let v = p.expect_local()?; p.expect_comma()?; let lane = p.parse_u64_lit()?.to_u32()
+                insts.push(.VExtract { dst, vec: v, lane, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vinsert" {
+                let v = p.expect_local()?; p.expect_comma()?; let val = p.expect_local()?; p.expect_comma()?; let lane = p.parse_u64_lit()?.to_u32()
+                insts.push(.VInsert { dst, vec: v, val, lane, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vshuffle" {
+                let a = p.expect_local()?; p.expect_comma()?; let b = p.expect_local()?; p.expect_comma()?
+                p.expect_lbracket()?
+                let lanes: Vec<u32> = []
+                while !(p.tokens[p.pos].kind is .RBracket) {
+                    lanes.push(p.parse_u64_lit()?.to_u32())
+                    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+                }
+                p.expect_rbracket()?
+                insts.push(.VShuffle { dst, a, b, lanes: move lanes, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "vselect" {
+                let m = p.expect_local()?; p.expect_comma()?; let t = p.expect_local()?; p.expect_comma()?; let f_v = p.expect_local()?
+                insts.push(.VSelect { dst, mask: m, on_true: t, on_false: f_v, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stack_alloc" {
+                let size = p.parse_u64_lit()?
+                let align: u32 = 8
+                if p.tokens[p.pos].kind is .Comma {
+                    p.pos += 1
+                    if !p.eat_ident("align") { fail IrError { code: "E_PARSE", message: "expected `align`", span: .Some(p.peek_span()) } }
+                    align = p.parse_u64_lit()?.to_u32()
+                }
+                insts.push(.StackAlloc { dst, size, align, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "data_addr" { let sym = p.expect_global()?; insts.push(.DataAddr { dst, sym, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "func_addr" { let sym = p.expect_global()?; insts.push(.FuncAddr { dst, sym, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "tail_func_addr" { let sym = p.expect_global()?; insts.push(.TailFuncAddr { dst, sym, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue }
+            if op == "ptr_add" {
+                let inbounds = p.eat_ident("inbounds")
+                let base = p.expect_local()?; p.expect_comma()?
+                let off = p.expect_local()?
+                insts.push(.PtrAdd { dst, base, offset: off, inbounds, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "load" {
+                let ty = p.parse_type()?; let addr = p.expect_local()?; let attrs = p.parse_mem_attrs()?
+                insts.push(.Load { dst, ty, addr, attrs, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "atomic_load" {
+                let ty = p.parse_type()?; let addr = p.expect_local()?; p.expect_comma()?; let order = p.parse_mem_order()?
+                insts.push(.AtomicLoad { dst, ty, addr, order, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "atomic_rmw" {
+                let asp = p.peek_span()
+                let rname = p.expect_ident("atomic_rmw op")?
+                let .Some(rop) = parse_atomic_rmw_op(rname) else { fail IrError { code: "E_PARSE", message: "unknown atomic_rmw op `$rname`", span: .Some(asp) } }
+                let addr = p.expect_local()?; p.expect_comma()?
+                let val = p.expect_local()?; p.expect_comma()?
+                let order = p.parse_mem_order()?
+                insts.push(.AtomicRmw { dst, op: rop, addr, val, order, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "soa_alloc" {
+                let sc = p.expect_global()?; p.expect_comma()?
+                let cnt = p.expect_local()?
+                let al: Option<str> = if p.tokens[p.pos].kind is .Comma { p.pos += 1; .Some(p.expect_local()?) } else { .None }
+                insts.push(.SoaAlloc { dst, schema: sc, count: cnt, allocator: al, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "soa_load" {
+                let sf = p.expect_global()?
+                let tbl = p.expect_local()?; p.expect_comma()?
+                let idx = p.expect_local()?
+                insts.push(.SoaLoad { dst, schema_field: sf, table: tbl, index: idx, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_slice" {
+                let ty = p.parse_type()?
+                let .Some(elem) = StreamElem.from_type(ty) else { fail IrError { code: "E_PARSE", message: "invalid stream_slice type", span: .Some(isp) } }
+                let base = p.expect_local()?; p.expect_comma()?
+                let len = p.expect_local()?
+                let attrs = p.parse_mem_attrs()?
+                insts.push(.StreamSlice { dst, elem, base, len, alias_region: attrs.alias_region, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_soa" {
+                let sf = p.expect_global()?
+                let tbl = p.expect_local()?; p.expect_comma()?
+                let len = p.expect_local()?
+                insts.push(.StreamSoa { dst, schema_field: sf, table: tbl, len, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_range" {
+                let s = p.expect_local()?; p.expect_comma()?; let e = p.expect_local()?
+                insts.push(.StreamRange { dst, start: s, end: e, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_map" {
+                let s = p.expect_local()?; p.expect_comma()?; let f = p.expect_global()?; let env = p.parse_opt_env_args()?
+                insts.push(.StreamMap { dst, stream: s, func: f, env: move env, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_filter" {
+                let s = p.expect_local()?; p.expect_comma()?; let pr = p.expect_global()?; let env = p.parse_opt_env_args()?
+                insts.push(.StreamFilter { dst, stream: s, pred: pr, env: move env, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_reduce" {
+                let s = p.expect_local()?; p.expect_comma()?; let init = p.expect_local()?; p.expect_comma()?
+                let f = p.expect_global()?; let env = p.parse_opt_env_args()?
+                insts.push(.StreamReduce { dst, stream: s, init, func: f, env: move env, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_count_eq" {
+                let s = p.expect_local()?; p.expect_comma()?; let n = p.expect_local()?
+                insts.push(.StreamCountEq { dst, stream: s, needle: n, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "stream_find_eq" {
+                let s = p.expect_local()?; p.expect_comma()?; let n = p.expect_local()?
+                insts.push(.StreamFindEq { dst, stream: s, needle: n, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "region_enter" {
+                let al: Option<str> = .None
+                let dl: Option<str> = .None
+                if p.tokens[p.pos].kind is .LParen {
+                    p.pos += 1
+                    al = .Some(p.expect_local()?)
+                    p.expect_comma()?
+                    dl = .Some(p.expect_local()?)
+                    p.expect_rparen()?
+                }
+                insts.push(.RegionEnter { dst, allocator: al, deallocator: dl, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+            if op == "region_alloc" {
+                let r = p.expect_local()?; p.expect_comma()?
+                let sz = p.expect_local()?; p.expect_comma()?
+                if !p.eat_ident("align") { fail IrError { code: "E_PARSE", message: "expected `align` in region_alloc", span: .Some(p.peek_span()) } }
+                let align = p.parse_u64_lit()?.to_u32()
+                insts.push(.RegionAlloc { dst, reg: r, size: sz, align, span: isp }); inst_locs.push(p.parse_opt_loc()?); continue
+            }
+
+            fail IrError { code: "E_PARSE", message: "unknown instruction `$op`", span: .Some(op_sp) }
+        }
+
+        fail IrError { code: "E_PARSE", message: "expected instruction or terminator in block `$name`", span: .Some(isp) }
+    }
+}
+
+priv fn Parser.parse_data_item(mut p: Parser) -> RawDataInit fails { IrError } {
+    let sp = p.peek_span()
+    if p.tokens[p.pos].kind is .StrLit {
+        return .Bytes { bytes: p.expect_str_bytes()? }
+    }
+    if p.eat_ident("zero") {
+        return .Zero { len: p.parse_u64_lit()? }
+    }
+    if p.is_ident("data") || p.is_ident("func") || p.is_ident("tail_func") || p.is_ident("extern") {
+        let kind = p.expect_ident("reloc kind")?
+        let sym = p.expect_global()?
+        let addend: i64 = 0
+        if p.tokens[p.pos].kind is .Plus {
+            p.pos += 1
+            addend = p.parse_u64_lit()?.to_i64()
+        } else if p.tokens[p.pos].kind is .Minus {
+            p.pos += 1
+            addend = -p.parse_u64_lit()?.to_i64()
+        }
+        return .SymAddr { kind, name: sym, addend, span: sp }
+    }
+    let ty = p.parse_type()?
+    if ty.is_float() {
+        return .FloatScalar { ty, bits: p.parse_fconst_bits(ty)? }
+    }
+    if ty.is_int() {
+        return .IntScalar { ty, value: p.parse_iconst_val(ty)? }
+    }
+    fail IrError { code: "E_PARSE", message: "invalid data item type `${ty.name()}`", span: .Some(sp) }
+}
+
+priv fn Parser.parse_data_decl(mut p: Parser, linkage: DataLinkage) -> RawDataDecl fails { IrError } {
+    let sp = p.peek_span()
+    let tls = p.eat_ident("tls")
+    let writable = p.eat_ident("mut")
+    let name = p.expect_global()?
+    if linkage is .Extern {
+        let symbol = if p.tokens[p.pos].kind is .Eq { p.pos += 1; p.expect_str()? } else { default_linker_symbol(name) }
+        return RawDataDecl { name, symbol, linkage, thread_local: tls, writable, align: 1, items: [], span: sp }
+    }
+    let align: u32 = 1
+    if p.eat_ident("align") { align = p.parse_u64_lit()?.to_u32() }
+    p.expect_eq()?
+    let items: Vec<RawDataInit> = []
+    if p.tokens[p.pos].kind is .LBracket {
+        p.pos += 1
+        while !(p.tokens[p.pos].kind is .RBracket) {
+            items.push(p.parse_data_item()?)
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        }
+        p.expect_rbracket()?
+    } else {
+        items.push(p.parse_data_item()?)
+    }
+    RawDataDecl { name, symbol: default_linker_symbol(name), linkage, thread_local: tls, writable, align, items: move items, span: sp }
+}
+
+priv fn Parser.parse_extern_fn(mut p: Parser) -> ExternDecl fails { IrError } {
+    let name = p.expect_global()?
+    let symbol = if p.tokens[p.pos].kind is .Eq { p.pos += 1; p.expect_str()? } else { default_linker_symbol(name) }
+    p.expect_lparen()?
+    let params: Vec<IrType> = []
+    let param_attrs: Vec<Option<ParamAttr>> = []
+    let variadic = false
+    while !(p.tokens[p.pos].kind is .RParen) {
+        if p.tokens[p.pos].kind is .Ellipsis { p.pos += 1; variadic = true; break }
+        params.push(p.parse_type()?)
+        param_attrs.push(p.parse_opt_param_attr()?)
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rparen()?
+    p.expect_arrow()?
+    let rets = p.parse_ret_types()?
+    let attrs = p.parse_opt_fn_attrs()?
+    ExternDecl { name, symbol, params: move params, param_attrs: move param_attrs, rets: move rets, variadic, attrs }
+}
+
+priv fn Parser.parse_function(mut p: Parser, linkage: FnLinkage, is_tail: bool) -> RawFunction fails { IrError } {
+    let sp = p.peek_span()
+    let name = p.expect_global()?
+    p.expect_lparen()?
+    let params: Vec<RawParam> = []
+    while !(p.tokens[p.pos].kind is .RParen) {
+        let psp = p.peek_span()
+        let pname = p.expect_local()?
+        p.expect_colon()?
+        let pty = p.parse_type()?
+        let pattr = p.parse_opt_param_attr()?
+        params.push(RawParam { name: pname, ty: pty, attr: pattr, span: psp })
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rparen()?
+    p.expect_arrow()?
+    let rets = p.parse_ret_types()?
+    let attrs = p.parse_opt_fn_attrs()?
+    let loc = p.parse_opt_loc()?
+    p.expect_lbrace()?
+
+    let debug_vars: Vec<RawDbgVar> = []
+    while p.eat_ident("dbg_var") {
+        let dsp = p.peek_span()
+        let vname = p.expect_str()?
+        p.expect_eq()?
+        let vval = p.expect_local()?
+        let vty: Option<DebugTypeRef> = if p.tokens[p.pos].kind is .Colon { p.pos += 1; .Some(p.parse_dbg_type_ref()?) } else { .None }
+        let arg_i: Option<u32> = if p.eat_ident("arg") { .Some(p.parse_u64_lit()?.to_u32()) } else { .None }
+        let dloc = p.parse_opt_loc()?
+        debug_vars.push(RawDbgVar { name: vname, val: vval, ty: vty, arg_index: arg_i, loc: dloc, span: dsp })
+    }
+
+    let blocks: Vec<RawBlock> = []
+    while !(p.tokens[p.pos].kind is .RBrace) {
+        if p.is_eof() { fail IrError { code: "E_PARSE", message: "unclosed `{` in function `@$name`", span: .Some(sp) } }
+        blocks.push(p.parse_block()?)
+    }
+    p.expect_rbrace()?
+    RawFunction { name, linkage, is_tail, params: move params, rets: move rets, attrs, loc, debug_vars: move debug_vars, blocks: move blocks, span: sp }
+}
+
+priv fn split_schema_field(sf: str, sp: Span) -> (str, str) fails { IrError } {
+    let n = sf.len()
+    let last_dot: u64 = n
+    for i in 0..n {
+        if sf.byte(i) == '.' { last_dot = i }
+    }
+    if last_dot == n || last_dot == 0 || last_dot + 1 >= n {
+        fail IrError { code: "E_PARSE", message: "expected `@Schema.field`, got `@$sf`", span: .Some(sp) }
+    }
+    (sf[0..last_dot].clone(), sf[(last_dot + 1)..n].clone())
+}
+
+priv fn resolve_soa_field(soas: Vec<SoaSchema>, soa_map: Map<str, SoaId>, sf: str, sp: Span) -> (SoaId, u32, IrType) fails { IrError } {
+    let (sname, fname) = split_schema_field(sf, sp)?
+    let .Some(sid) = soa_map.get_cloned(sname) else {
+        fail IrError { code: "E_PARSE", message: "unknown soa schema `@$sname`", span: .Some(sp) }
+    }
+    let sc = soas[sid.id.to_u64()]
+    for fi in 0..sc.fields.len() {
+        if sc.fields[fi].name == fname {
+            return (sid, fi.to_u32(), sc.fields[fi].ty)
+        }
+    }
+    fail IrError { code: "E_PARSE", message: "unknown field `$fname` on soa `@$sname`", span: .Some(sp) }
+}
+
+priv fn resolve_val(vals: Map<str, ValueId>, name: str, sp: Span) -> ValueId fails { IrError } {
+    if vals.get_cloned(name) is .Some(v) { v }
+    else { fail IrError { code: "E_PARSE", message: "undefined SSA value `%$name`", span: .Some(sp) } }
+}
+
+priv fn resolve_branch(raw: RawBranchTarget, block_map: Map<str, BlockId>, val_map: Map<str, ValueId>) -> BranchTarget fails { IrError } {
+    let .Some(bid) = block_map.get_cloned(raw.label) else {
+        fail IrError { code: "E_PARSE", message: "undefined block label `${raw.label}`", span: .Some(raw.span) }
+    }
+    let args: Vec<ValueId> = []
+    for a in raw.args { args.push(resolve_val(val_map, a, raw.span)?) }
+    BranchTarget { block: bid, args: move args }
+}
+
+priv fn define_val(mut val_map: Map<str, ValueId>, mut value_types: Vec<IrType>, name: str, ty: IrType, sp: Span) -> ValueId fails { IrError } {
+    if val_map.contains(name) {
+        fail IrError { code: "E_PARSE", message: "duplicate SSA definition `%$name`", span: .Some(sp) }
+    }
+    let id = ValueId { id: value_types.len().to_u32() }
+    value_types.push(ty)
+    val_map.insert(name.clone(), id)
+    id
+}
+
+priv fn define_multi_dsts(
+    mut val_map: Map<str, ValueId>,
+    mut value_types: Vec<IrType>,
+    dsts: Vec<Option<str>>,
+    ret_tys: Vec<IrType>,
+    sp: Span,
+) -> Vec<ValueId> fails { IrError } {
+    if dsts.is_empty() { return [] }
+    let out: Vec<ValueId> = []
+    for i in 0..dsts.len() {
+        let ty: IrType = if i < ret_tys.len() { ret_tys[i] } else { .Void }
+        if dsts[i] is .Some(dn) {
+            out.push(define_val(mut val_map, mut value_types, dn, ty, sp)?)
+        } else {
+            let id = ValueId { id: value_types.len().to_u32() }
+            value_types.push(ty)
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Parses canonical `.brir` text into a resolved `Module` (ready for `verify_module_all`).
+pub fn parse_module(src: str) -> Module fails { IrError } {
+    let tokens = lex_brir(src)?
+    let p = Parser {
+        tokens,
+        pos: 0,
+        soa_map: Map.new(),
+        tbaa_map: Map.new(),
+        dbg_type_map: Map.new(),
+    }
+
+    let raw_data: Vec<RawDataDecl> = []
+    let soas: Vec<SoaSchema> = []
+    let debug_types: Vec<DebugTypeDecl> = []
+    let tbaa_types: Vec<TbaaTypeDecl> = []
+    let externs: Vec<ExternDecl> = []
+    let raw_trap_handler: Option<(str, Span)> = .None
+    let raw_funcs: Vec<RawFunction> = []
+
+    while !p.is_eof() {
+        let sp = p.peek_span()
+        if p.eat_ident("soa") {
+            let sname = p.expect_global()?
+            p.expect_lbrace()?
+            let fields: Vec<SoaField> = []
+            while !(p.tokens[p.pos].kind is .RBrace) {
+                let fname = p.expect_ident("soa field name")?
+                p.expect_colon()?
+                let fty = p.parse_type()?
+                fields.push(SoaField { name: fname, ty: fty })
+                if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+            }
+            p.expect_rbrace()?
+            let sid = SoaId { id: soas.len().to_u32() }
+            p.soa_map.insert(sname.clone(), sid)
+            soas.push(SoaSchema { name: sname, fields: move fields })
+        } else if p.eat_ident("tbaa") {
+            let tname = p.expect_global()?
+            let parent: Option<TbaaTypeId> = if p.tokens[p.pos].kind is .Colon {
+                p.pos += 1
+                let pname = p.expect_global()?
+                let .Some(pid) = p.tbaa_map.get_cloned(pname) else {
+                    fail IrError { code: "E_PARSE", message: "unknown tbaa parent `@$pname`", span: .Some(sp) }
+                }
+                .Some(pid)
+            } else {
+                .None
+            }
+            let tid = TbaaTypeId { id: tbaa_types.len().to_u32() }
+            p.tbaa_map.insert(tname.clone(), tid)
+            tbaa_types.push(TbaaTypeDecl { name: tname, parent })
+        } else if p.eat_ident("dbg_type") {
+            let dname = p.expect_global()?
+            p.expect_eq()?
+            let kw = p.expect_ident("dbg_type kind")?
+            let kind: DebugTypeKind = if kw == "struct" || kw == "union" {
+                if !p.eat_ident("size") { fail IrError { code: "E_PARSE", message: "expected `size`", span: .Some(p.peek_span()) } }
+                let sz = p.parse_u64_lit()?.to_u32()
+                if !p.eat_ident("align") { fail IrError { code: "E_PARSE", message: "expected `align`", span: .Some(p.peek_span()) } }
+                let al = p.parse_u64_lit()?.to_u32()
+                p.expect_lbrace()?
+                let fields: Vec<DebugField> = []
+                while !(p.tokens[p.pos].kind is .RBrace) {
+                    let fn_ = p.expect_ident("field name")?; p.expect_colon()?
+                    let fty = p.parse_dbg_type_ref()?
+                    if !p.eat_ident("offset") { fail IrError { code: "E_PARSE", message: "expected `offset`", span: .Some(p.peek_span()) } }
+                    let off = p.parse_u64_lit()?.to_u32()
+                    fields.push(DebugField { name: fn_, ty: fty, offset_bytes: off })
+                    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+                }
+                p.expect_rbrace()?
+                if kw == "struct" { .Struct { size_bytes: sz, align_bytes: al, fields: move fields } }
+                else { .Union { size_bytes: sz, align_bytes: al, fields: move fields } }
+            } else if kw == "array" {
+                let elem = p.parse_dbg_type_ref()?
+                p.expect_lbracket()?; let len = p.parse_u64_lit()?.to_u32(); p.expect_rbracket()?
+                if !p.eat_ident("size") { fail IrError { code: "E_PARSE", message: "expected `size`", span: .Some(p.peek_span()) } }
+                let sz = p.parse_u64_lit()?.to_u32()
+                if !p.eat_ident("align") { fail IrError { code: "E_PARSE", message: "expected `align`", span: .Some(p.peek_span()) } }
+                let al = p.parse_u64_lit()?.to_u32()
+                .Array { elem, len, size_bytes: sz, align_bytes: al }
+            } else if kw == "ptr" {
+                .Ptr { pointee: p.parse_dbg_type_ref()? }
+            } else {
+                fail IrError { code: "E_PARSE", message: "unknown dbg_type kind `$kw`", span: .Some(sp) }
+            }
+            let did = DebugTypeId { id: debug_types.len().to_u32() }
+            p.dbg_type_map.insert(dname.clone(), did)
+            debug_types.push(DebugTypeDecl { name: dname, kind: move kind })
+        } else if p.eat_ident("trap_handler") {
+            let h = p.expect_global()?
+            raw_trap_handler = .Some((h, sp))
+        } else if p.eat_ident("data") {
+            raw_data.push(p.parse_data_decl(.Local)?)
+        } else if p.eat_ident("extern") {
+            if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.Extern)?) }
+            else if p.eat_ident("fn") { externs.push(p.parse_extern_fn()?) }
+            else { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `extern`", span: .Some(p.peek_span()) } }
+        } else if p.eat_ident("export") {
+            if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.Export)?) }
+            else {
+                let is_tail = p.eat_ident("tail")
+                if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `export`", span: .Some(p.peek_span()) } }
+                raw_funcs.push(p.parse_function(.Export, is_tail)?)
+            }
+        } else if p.eat_ident("linkonce") {
+            if p.eat_ident("data") { raw_data.push(p.parse_data_decl(.LinkOnce)?) }
+            else {
+                let is_tail = p.eat_ident("tail")
+                if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` or `data` after `linkonce`", span: .Some(p.peek_span()) } }
+                raw_funcs.push(p.parse_function(.LinkOnce, is_tail)?)
+            }
+        } else if p.eat_ident("tail") {
+            if !p.eat_ident("fn") { fail IrError { code: "E_PARSE", message: "expected `fn` after `tail`", span: .Some(p.peek_span()) } }
+            raw_funcs.push(p.parse_function(.Local, true)?)
+        } else if p.eat_ident("fn") {
+            raw_funcs.push(p.parse_function(.Local, false)?)
+        } else {
+            fail IrError { code: "E_PARSE", message: "expected top-level declaration", span: .Some(sp) }
+        }
+    }
+
+    // Build global symbol maps
+    let data_map: Map<str, DataId> = Map.new()
+    for i in 0..raw_data.len() {
+        let dname = raw_data[i].name.clone()
+        if data_map.contains(dname) { fail IrError { code: "E_PARSE", message: "duplicate data symbol `@$dname`", span: .Some(raw_data[i].span) } }
+        data_map.insert(dname, DataId { id: i.to_u32() })
+    }
+
+    let callee_map: Map<str, Callee> = Map.new()
+    let callee_rets: Map<str, Vec<IrType>> = Map.new()
+    let func_map: Map<str, FuncId> = Map.new()
+    let extern_map: Map<str, ExternId> = Map.new()
+
+    for i in 0..externs.len() {
+        let ename = externs[i].name.clone()
+        if callee_map.contains(ename) { fail IrError { code: "E_PARSE", message: "duplicate callable symbol `@$ename`", span: .None } }
+        let eid = ExternId { id: i.to_u32() }
+        extern_map.insert(ename.clone(), eid)
+        callee_map.insert(ename.clone(), .Extern { id: eid })
+        callee_rets.insert(ename, externs[i].rets.clone())
+    }
+    for i in 0..raw_funcs.len() {
+        let fname = raw_funcs[i].name.clone()
+        if callee_map.contains(fname) { fail IrError { code: "E_PARSE", message: "duplicate function symbol `@$fname`", span: .Some(raw_funcs[i].span) } }
+        let fid = FuncId { id: i.to_u32() }
+        func_map.insert(fname.clone(), fid)
+        callee_map.insert(fname.clone(), .Func { id: fid })
+        callee_rets.insert(fname, raw_funcs[i].rets.clone())
+    }
+
+    // Resolve data initializers (including relocations)
+    let data: Vec<DataDecl> = []
+    for rd in raw_data {
+        let items: Vec<DataInit> = []
+        for item in rd.items {
+            match item {
+                .Bytes { bytes } => items.push(.Bytes { bytes: bytes.clone() })
+                .Zero { len } => items.push(.Zero { len })
+                .IntScalar { ty, value } => items.push(.IntScalar { ty, value })
+                .FloatScalar { ty, bits } => items.push(.FloatScalar { ty, bits })
+                .SymAddr { kind, name, addend, span } => {
+                    let target: DataRelocTarget = if kind == "data" {
+                        let .Some(did) = data_map.get_cloned(name) else { fail IrError { code: "E_PARSE", message: "undefined data `@$name`", span: .Some(span) } }
+                        .Data { id: did }
+                    } else if kind == "func" {
+                        let .Some(fid) = func_map.get_cloned(name) else { fail IrError { code: "E_PARSE", message: "undefined func `@$name`", span: .Some(span) } }
+                        .Func { id: fid }
+                    } else if kind == "tail_func" {
+                        let .Some(fid) = func_map.get_cloned(name) else { fail IrError { code: "E_PARSE", message: "undefined tail_func `@$name`", span: .Some(span) } }
+                        .TailFunc { id: fid }
+                    } else {
+                        let .Some(eid) = extern_map.get_cloned(name) else { fail IrError { code: "E_PARSE", message: "undefined extern `@$name`", span: .Some(span) } }
+                        .Extern { id: eid }
+                    }
+                    items.push(.SymAddr { target, addend })
+                }
+            }
+        }
+        data.push(DataDecl {
+            name: rd.name.clone(),
+            symbol: rd.symbol.clone(),
+            linkage: rd.linkage,
+            thread_local: rd.thread_local,
+            writable: rd.writable,
+            align: rd.align,
+            items: move items,
+        })
+    }
+
+    let trap_handler: Option<Callee> = if raw_trap_handler is .Some((hname, hsp)) {
+        let .Some(c) = callee_map.get_cloned(hname) else {
+            fail IrError { code: "E_PARSE", message: "undefined trap_handler `@$hname`", span: .Some(hsp) }
+        }
+        .Some(c)
+    } else {
+        .None
+    }
+
+    // Lower raw functions into indexed SSA `Function`s
+    let functions: Vec<Function> = []
+    for rf in raw_funcs {
+        let block_map: Map<str, BlockId> = Map.new()
+        for bi in 0..rf.blocks.len() {
+            let bname = rf.blocks[bi].name.clone()
+            if block_map.contains(bname) { fail IrError { code: "E_PARSE", message: "duplicate block `$bname`", span: .Some(rf.blocks[bi].span) } }
+            block_map.insert(bname, BlockId { id: bi.to_u32() })
+        }
+
+        let val_map: Map<str, ValueId> = Map.new()
+        let value_types: Vec<IrType> = []
+        let fn_params: Vec<ValueId> = []
+        let fn_pattrs: Vec<Option<ParamAttr>> = []
+        for rp in rf.params {
+            fn_params.push(define_val(mut val_map, mut value_types, rp.name, rp.ty, rp.span)?)
+            fn_pattrs.push(rp.attr)
+        }
+
+        let block_param_ids: Vec<Vec<ValueId>> = []
+        for rb in rf.blocks {
+            let bp_ids: Vec<ValueId> = []
+            for bp in rb.params {
+                bp_ids.push(define_val(mut val_map, mut value_types, bp.name, bp.ty, bp.span)?)
+            }
+            block_param_ids.push(move bp_ids)
+        }
+
+        let blocks: Vec<Block> = []
+        for bi in 0..rf.blocks.len() {
+            let rb = rf.blocks[bi]
+            let insts: Vec<Inst> = []
+            for ri in rb.insts {
+                match ri {
+                    .IConst { dst, ty, value, span } => {
+                        let d = define_val(mut val_map, mut value_types, dst, ty, span)?
+                        insts.push(.IConst { dst: d, ty, value })
+                    }
+                    .FConst { dst, ty, bits, span } => {
+                        let d = define_val(mut val_map, mut value_types, dst, ty, span)?
+                        insts.push(.FConst { dst: d, ty, bits })
+                    }
+                    .IntBin { dst, op, lhs, rhs, flags, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?; let rv = resolve_val(val_map, rhs, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[lv.id.to_u64()], span)?
+                        insts.push(.IntBin { dst: d, op, lhs: lv, rhs: rv, flags })
+                    }
+                    .IntOverflow { dst_val, dst_ovf, op, lhs, rhs, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?; let rv = resolve_val(val_map, rhs, span)?
+                        let dv = define_val(mut val_map, mut value_types, dst_val, value_types[lv.id.to_u64()], span)?
+                        let dov = define_val(mut val_map, mut value_types, dst_ovf, .Bool, span)?
+                        insts.push(.IntOverflow { dst_val: dv, dst_ovf: dov, op, lhs: lv, rhs: rv })
+                    }
+                    .FloatUnary { dst, op, val, fmf, span } => {
+                        let vv = resolve_val(val_map, val, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[vv.id.to_u64()], span)?
+                        insts.push(.FloatUnary { dst: d, op, val: vv, fmf })
+                    }
+                    .FloatBin { dst, op, lhs, rhs, fmf, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?; let rv = resolve_val(val_map, rhs, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[lv.id.to_u64()], span)?
+                        insts.push(.FloatBin { dst: d, op, lhs: lv, rhs: rv, fmf })
+                    }
+                    .Fma { dst, a, b, c, fmf, span } => {
+                        let av = resolve_val(val_map, a, span)?; let bv = resolve_val(val_map, b, span)?; let cv = resolve_val(val_map, c, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[av.id.to_u64()], span)?
+                        insts.push(.Fma { dst: d, a: av, b: bv, c: cv, fmf })
+                    }
+                    .VReduceAdd { dst, val, fmf, span } => {
+                        let vv = resolve_val(val_map, val, span)?
+                        let ety = value_types[vv.id.to_u64()].vec_elem() ?? .Void
+                        let d = define_val(mut val_map, mut value_types, dst, ety, span)?
+                        insts.push(.VReduceAdd { dst: d, val: vv, fmf })
+                    }
+                    .HalfConvert { dst, op, val, span } => {
+                        let vv = resolve_val(val_map, val, span)?
+                        let sty = value_types[vv.id.to_u64()]
+                        let dty: IrType = match op {
+                            .F16ToF32 => .F32
+                            .F32ToF16 => .U16
+                            .Bf16ToF32 => if sty is .V16U8 || sty is .V8U16 { .V8F32 } else if sty is .V32U8 { .V16F32 } else { .F32 }
+                            .F32ToBf16 => if sty is .V8F32 { .V8U16 } else if sty is .V16F32 { .V32U8 } else { .U16 }
+                        }
+                        let d = define_val(mut val_map, mut value_types, dst, dty, span)?
+                        insts.push(.HalfConvert { dst: d, op, val: vv })
+                    }
+                    .Icmp { dst, op, lhs, rhs, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?; let rv = resolve_val(val_map, rhs, span)?
+                        let lty = value_types[lv.id.to_u64()]
+                        let rty: IrType = if lty.is_vec() { lty } else { .Bool }
+                        let d = define_val(mut val_map, mut value_types, dst, rty, span)?
+                        insts.push(.Icmp { dst: d, op, lhs: lv, rhs: rv })
+                    }
+                    .Fcmp { dst, op, lhs, rhs, fmf, span } => {
+                        let lv = resolve_val(val_map, lhs, span)?; let rv = resolve_val(val_map, rhs, span)?
+                        let lty = value_types[lv.id.to_u64()]
+                        let rty = lty.float_vec_mask() ?? .Bool
+                        let d = define_val(mut val_map, mut value_types, dst, rty, span)?
+                        insts.push(.Fcmp { dst: d, op, lhs: lv, rhs: rv, fmf })
+                    }
+                    .Select { dst, cond, on_true, on_false, span } => {
+                        let cv = resolve_val(val_map, cond, span)?; let tv = resolve_val(val_map, on_true, span)?; let fv = resolve_val(val_map, on_false, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[tv.id.to_u64()], span)?
+                        insts.push(.Select { dst: d, cond: cv, on_true: tv, on_false: fv })
+                    }
+                    .IntCast { dst, op, dst_ty, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.IntCast { dst: d, op, dst_ty, src: sv })
+                    }
+                    .IntToFloat { dst, dst_ty, src: csrc, signed, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.IntToFloat { dst: d, dst_ty, src: sv, signed })
+                    }
+                    .FloatToInt { dst, dst_ty, src: csrc, signed, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.FloatToInt { dst: d, dst_ty, src: sv, signed })
+                    }
+                    .FpExt { dst, dst_ty, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.FpExt { dst: d, dst_ty, src: sv })
+                    }
+                    .FpTrunc { dst, dst_ty, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.FpTrunc { dst: d, dst_ty, src: sv })
+                    }
+                    .Bitcast { dst, dst_ty, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.Bitcast { dst: d, dst_ty, src: sv })
+                    }
+                    .PtrToInt { dst, dst_ty, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.PtrToInt { dst: d, dst_ty, src: sv })
+                    }
+                    .IntToPtr { dst, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.IntToPtr { dst: d, src: sv })
+                    }
+                    .Bswap { dst, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
+                        insts.push(.Bswap { dst: d, src: sv })
+                    }
+                    .Popcnt { dst, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
+                        insts.push(.Popcnt { dst: d, src: sv })
+                    }
+                    .Ctz { dst, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
+                        insts.push(.Ctz { dst: d, src: sv })
+                    }
+                    .Clz { dst, src: csrc, span } => {
+                        let sv = resolve_val(val_map, csrc, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
+                        insts.push(.Clz { dst: d, src: sv })
+                    }
+                    .VSplat { dst, dst_ty, val, span } => {
+                        let vv = resolve_val(val_map, val, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.VSplat { dst: d, dst_ty, val: vv })
+                    }
+                    .VScale { dst, dst_ty, span } => {
+                        let d = define_val(mut val_map, mut value_types, dst, dst_ty, span)?
+                        insts.push(.VScale { dst: d, dst_ty })
+                    }
+                    .VBitmask { dst, val, span } => {
+                        let vv = resolve_val(val_map, val, span)?
+                        let bty = value_types[vv.id.to_u64()].bitmask_type() ?? .I32
+                        let d = define_val(mut val_map, mut value_types, dst, bty, span)?
+                        insts.push(.VBitmask { dst: d, val: vv })
+                    }
+                    .VExtract { dst, vec, lane, span } => {
+                        let vv = resolve_val(val_map, vec, span)?
+                        let ety = value_types[vv.id.to_u64()].vec_elem() ?? .Void
+                        let d = define_val(mut val_map, mut value_types, dst, ety, span)?
+                        insts.push(.VExtract { dst: d, vec: vv, lane })
+                    }
+                    .VInsert { dst, vec, val, lane, span } => {
+                        let vv = resolve_val(val_map, vec, span)?; let xv = resolve_val(val_map, val, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[vv.id.to_u64()], span)?
+                        insts.push(.VInsert { dst: d, vec: vv, val: xv, lane })
+                    }
+                    .VShuffle { dst, a, b, lanes, span } => {
+                        let av = resolve_val(val_map, a, span)?; let bv = resolve_val(val_map, b, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[av.id.to_u64()], span)?
+                        insts.push(.VShuffle { dst: d, a: av, b: bv, lanes: lanes.clone() })
+                    }
+                    .VSelect { dst, mask, on_true, on_false, span } => {
+                        let mv = resolve_val(val_map, mask, span)?; let tv = resolve_val(val_map, on_true, span)?; let fv = resolve_val(val_map, on_false, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[tv.id.to_u64()], span)?
+                        insts.push(.VSelect { dst: d, mask: mv, on_true: tv, on_false: fv })
+                    }
+                    .StackAlloc { dst, size, align, span } => {
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.StackAlloc { dst: d, size, align })
+                    }
+                    .DataAddr { dst, sym, span } => {
+                        let .Some(did) = data_map.get_cloned(sym) else { fail IrError { code: "E_PARSE", message: "undefined data `@$sym`", span: .Some(span) } }
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.DataAddr { dst: d, data: did })
+                    }
+                    .FuncAddr { dst, sym, span } => {
+                        let .Some(cal) = callee_map.get_cloned(sym) else { fail IrError { code: "E_PARSE", message: "undefined callee `@$sym`", span: .Some(span) } }
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.FuncAddr { dst: d, callee: cal })
+                    }
+                    .TailFuncAddr { dst, sym, span } => {
+                        let .Some(fid) = func_map.get_cloned(sym) else { fail IrError { code: "E_PARSE", message: "undefined tail_func `@$sym`", span: .Some(span) } }
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.TailFuncAddr { dst: d, func: fid })
+                    }
+                    .PtrAdd { dst, base, offset, inbounds, span } => {
+                        let bv = resolve_val(val_map, base, span)?; let ov = resolve_val(val_map, offset, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.PtrAdd { dst: d, base: bv, offset: ov, inbounds })
+                    }
+                    .Load { dst, ty, addr, attrs, span } => {
+                        let av = resolve_val(val_map, addr, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, ty, span)?
+                        insts.push(.Load { dst: d, ty, addr: av, attrs })
+                    }
+                    .Store { ty, addr, val, attrs, span } => {
+                        let av = resolve_val(val_map, addr, span)?; let vv = resolve_val(val_map, val, span)?
+                        insts.push(.Store { ty, addr: av, val: vv, attrs })
+                    }
+                    .Memcpy { dst, src: msrc, len, span } => {
+                        insts.push(.Memcpy { dst: resolve_val(val_map, dst, span)?, src: resolve_val(val_map, msrc, span)?, len: resolve_val(val_map, len, span)? })
+                    }
+                    .Memmove { dst, src: msrc, len, span } => {
+                        insts.push(.Memmove { dst: resolve_val(val_map, dst, span)?, src: resolve_val(val_map, msrc, span)?, len: resolve_val(val_map, len, span)? })
+                    }
+                    .Memset { dst, val, len, span } => {
+                        insts.push(.Memset { dst: resolve_val(val_map, dst, span)?, val: resolve_val(val_map, val, span)?, len: resolve_val(val_map, len, span)? })
+                    }
+                    .AtomicLoad { dst, ty, addr, order, span } => {
+                        let av = resolve_val(val_map, addr, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, ty, span)?
+                        insts.push(.AtomicLoad { dst: d, ty, addr: av, order })
+                    }
+                    .AtomicStore { ty, addr, val, order, span } => {
+                        insts.push(.AtomicStore { ty, addr: resolve_val(val_map, addr, span)?, val: resolve_val(val_map, val, span)?, order })
+                    }
+                    .AtomicRmw { dst, op, addr, val, order, span } => {
+                        let av = resolve_val(val_map, addr, span)?; let vv = resolve_val(val_map, val, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[vv.id.to_u64()], span)?
+                        insts.push(.AtomicRmw { dst: d, op, addr: av, val: vv, order })
+                    }
+                    .AtomicCmpxchg { dst_old, dst_ok, addr, expected, desired, success, failure, span } => {
+                        let av = resolve_val(val_map, addr, span)?; let ev = resolve_val(val_map, expected, span)?; let dv = resolve_val(val_map, desired, span)?
+                        let d0 = define_val(mut val_map, mut value_types, dst_old, value_types[ev.id.to_u64()], span)?
+                        let d1 = define_val(mut val_map, mut value_types, dst_ok, .Bool, span)?
+                        insts.push(.AtomicCmpxchg { dst_old: d0, dst_ok: d1, addr: av, expected: ev, desired: dv, success, failure })
+                    }
+                    .Fence { order, .. } => insts.push(.Fence { order })
+                    .Call { dsts, callee, args, arg_attrs, span } => {
+                        let .Some(cal) = callee_map.get_cloned(callee) else { fail IrError { code: "E_PARSE", message: "undefined callee `@$callee`", span: .Some(span) } }
+                        let rtys = callee_rets.get_cloned(callee) ?? []
+                        let rargs: Vec<ValueId> = []
+                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, rtys, span)?
+                        insts.push(.Call { dsts: move rdsts, callee: cal, args: move rargs, arg_attrs: arg_attrs.clone() })
+                    }
+                    .CallIndirect { dsts, callee_ptr, param_tys, param_attrs, ret_tys, args, span } => {
+                        let fp = resolve_val(val_map, callee_ptr, span)?
+                        let rargs: Vec<ValueId> = []
+                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, ret_tys, span)?
+                        insts.push(.CallIndirect { dsts: move rdsts, callee_ptr: fp, param_tys: param_tys.clone(), param_attrs: param_attrs.clone(), ret_tys: ret_tys.clone(), args: move rargs })
+                    }
+                    .TrapIf { cond, msg, loc, span } => {
+                        insts.push(.TrapIf { cond: resolve_val(val_map, cond, span)?, msg: msg.clone(), loc: loc.clone() })
+                    }
+                    .Assume { cond, span } => insts.push(.Assume { cond: resolve_val(val_map, cond, span)? })
+                    .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect, span } => {
+                        let rargs: Vec<ValueId> = []
+                        for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                        let rdsts = define_multi_dsts(mut val_map, mut value_types, dsts, ret_tys, span)?
+                        insts.push(.InlineAsm { dsts: move rdsts, template: template.clone(), constraints: constraints.clone(), args: move rargs, ret_tys: ret_tys.clone(), side_effects, align_stack, intel_dialect })
+                    }
+                    .SoaAlloc { dst, schema, count, allocator, span } => {
+                        let .Some(sid) = p.soa_map.get_cloned(schema) else { fail IrError { code: "E_PARSE", message: "unknown soa `@$schema`", span: .Some(span) } }
+                        let cv = resolve_val(val_map, count, span)?
+                        let al: Option<ValueId> = if allocator is .Some(a) { .Some(resolve_val(val_map, a, span)?) } else { .None }
+                        let d = define_val(mut val_map, mut value_types, dst, .Soa { id: sid }, span)?
+                        insts.push(.SoaAlloc { dst: d, schema: sid, count: cv, allocator: al })
+                    }
+                    .SoaFree { table, deallocator, span } => {
+                        let tv = resolve_val(val_map, table, span)?
+                        let dl: Option<ValueId> = if deallocator is .Some(d) { .Some(resolve_val(val_map, d, span)?) } else { .None }
+                        insts.push(.SoaFree { table: tv, deallocator: dl })
+                    }
+                    .SoaLoad { dst, schema_field, table, index, span } => {
+                        let (sid, fidx, fty) = resolve_soa_field(soas, p.soa_map, schema_field, span)?
+                        let tv = resolve_val(val_map, table, span)?; let iv = resolve_val(val_map, index, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, fty, span)?
+                        insts.push(.SoaLoad { dst: d, schema: sid, field: fidx, table: tv, index: iv })
+                    }
+                    .SoaStore { schema_field, table, index, val, span } => {
+                        let (sid, fidx, _) = resolve_soa_field(soas, p.soa_map, schema_field, span)?
+                        insts.push(.SoaStore { schema: sid, field: fidx, table: resolve_val(val_map, table, span)?, index: resolve_val(val_map, index, span)?, val: resolve_val(val_map, val, span)? })
+                    }
+                    .StreamSlice { dst, elem, base, len, alias_region, span } => {
+                        let bv = resolve_val(val_map, base, span)?; let lv = resolve_val(val_map, len, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Stream { elem }, span)?
+                        insts.push(.StreamSlice { dst: d, elem, base: bv, len: lv, alias_region })
+                    }
+                    .StreamSoa { dst, schema_field, table, len, span } => {
+                        let (sid, fidx, fty) = resolve_soa_field(soas, p.soa_map, schema_field, span)?
+                        let .Some(elem) = StreamElem.from_type(fty) else { fail IrError { code: "E_PARSE", message: "soa field type cannot stream", span: .Some(span) } }
+                        let tv = resolve_val(val_map, table, span)?; let lv = resolve_val(val_map, len, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Stream { elem }, span)?
+                        insts.push(.StreamSoa { dst: d, schema: sid, field: fidx, table: tv, len: lv })
+                    }
+                    .StreamRange { dst, start, end, span } => {
+                        let sv = resolve_val(val_map, start, span)?; let ev = resolve_val(val_map, end, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Stream { elem: .U64 }, span)?
+                        insts.push(.StreamRange { dst: d, start: sv, end: ev })
+                    }
+                    .StreamMap { dst, stream, func, env, span } => {
+                        let .Some(fid) = func_map.get_cloned(func) else { fail IrError { code: "E_PARSE", message: "undefined stream_map fn `@$func`", span: .Some(span) } }
+                        let sv = resolve_val(val_map, stream, span)?
+                        let renv: Vec<ValueId> = []
+                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let out_ty: IrType = if !raw_funcs[fid.id.to_u64()].rets.is_empty() { raw_funcs[fid.id.to_u64()].rets[0] } else { .Void }
+                        let elem = StreamElem.from_type(out_ty) ?? .U64
+                        let d = define_val(mut val_map, mut value_types, dst, .Stream { elem }, span)?
+                        insts.push(.StreamMap { dst: d, stream: sv, func: fid, env: move renv })
+                    }
+                    .StreamFilter { dst, stream, pred, env, span } => {
+                        let .Some(fid) = func_map.get_cloned(pred) else { fail IrError { code: "E_PARSE", message: "undefined stream_filter fn `@$pred`", span: .Some(span) } }
+                        let sv = resolve_val(val_map, stream, span)?
+                        let renv: Vec<ValueId> = []
+                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[sv.id.to_u64()], span)?
+                        insts.push(.StreamFilter { dst: d, stream: sv, pred: fid, env: move renv })
+                    }
+                    .StreamReduce { dst, stream, init, func, env, span } => {
+                        let .Some(fid) = func_map.get_cloned(func) else { fail IrError { code: "E_PARSE", message: "undefined stream_reduce fn `@$func`", span: .Some(span) } }
+                        let sv = resolve_val(val_map, stream, span)?; let iv = resolve_val(val_map, init, span)?
+                        let renv: Vec<ValueId> = []
+                        for e in env { renv.push(resolve_val(val_map, e, span)?) }
+                        let d = define_val(mut val_map, mut value_types, dst, value_types[iv.id.to_u64()], span)?
+                        insts.push(.StreamReduce { dst: d, stream: sv, init: iv, func: fid, env: move renv })
+                    }
+                    .StreamCountEq { dst, stream, needle, span } => {
+                        let sv = resolve_val(val_map, stream, span)?; let nv = resolve_val(val_map, needle, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .U64, span)?
+                        insts.push(.StreamCountEq { dst: d, stream: sv, needle: nv })
+                    }
+                    .StreamFindEq { dst, stream, needle, span } => {
+                        let sv = resolve_val(val_map, stream, span)?; let nv = resolve_val(val_map, needle, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .U64, span)?
+                        insts.push(.StreamFindEq { dst: d, stream: sv, needle: nv })
+                    }
+                    .RegionEnter { dst, allocator, deallocator, span } => {
+                        let al: Option<ValueId> = if allocator is .Some(a) { .Some(resolve_val(val_map, a, span)?) } else { .None }
+                        let dl: Option<ValueId> = if deallocator is .Some(d) { .Some(resolve_val(val_map, d, span)?) } else { .None }
+                        let d = define_val(mut val_map, mut value_types, dst, .Region, span)?
+                        insts.push(.RegionEnter { dst: d, allocator: al, deallocator: dl })
+                    }
+                    .RegionAlloc { dst, reg, size, align, span } => {
+                        let rv = resolve_val(val_map, reg, span)?; let sv = resolve_val(val_map, size, span)?
+                        let d = define_val(mut val_map, mut value_types, dst, .Ptr, span)?
+                        insts.push(.RegionAlloc { dst: d, reg: rv, size: sv, align })
+                    }
+                    .RegionExit { reg, span } => {
+                        insts.push(.RegionExit { reg: resolve_val(val_map, reg, span)? })
+                    }
+                }
+            }
+
+            let term: Term = match rb.term {
+                .Ret { values, span } => {
+                    let rvals: Vec<ValueId> = []
+                    for vn in values { rvals.push(resolve_val(val_map, vn, span)?) }
+                    .Ret { values: move rvals }
+                }
+                .Br { target, loop_hint } => .Br { target: resolve_branch(target, block_map, val_map)?, loop_hint }
+                .BrIf { cond, then_target, else_target, loop_hint, span } => {
+                    .BrIf {
+                        cond: resolve_val(val_map, cond, span)?,
+                        then_target: resolve_branch(then_target, block_map, val_map)?,
+                        else_target: resolve_branch(else_target, block_map, val_map)?,
+                        loop_hint,
+                    }
+                }
+                .Switch { scrutinee, default_target, cases, span } => {
+                    let sv = resolve_val(val_map, scrutinee, span)?
+                    let dt = resolve_branch(default_target, block_map, val_map)?
+                    let rcases: Vec<SwitchCase> = []
+                    for c in cases {
+                        rcases.push(SwitchCase { value: c.value, target: resolve_branch(c.target, block_map, val_map)? })
+                    }
+                    .Switch { scrutinee: sv, default_target: move dt, cases: move rcases }
+                }
+                .TailCall { callee, args, span } => {
+                    let .Some(cal) = callee_map.get_cloned(callee) else { fail IrError { code: "E_PARSE", message: "undefined tail_call `@$callee`", span: .Some(span) } }
+                    let rargs: Vec<ValueId> = []
+                    for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                    .TailCall { callee: cal, args: move rargs }
+                }
+                .TailCallIndirect { callee_ptr, param_tys, ret_tys, args, span } => {
+                    let fp = resolve_val(val_map, callee_ptr, span)?
+                    let rargs: Vec<ValueId> = []
+                    for a in args { rargs.push(resolve_val(val_map, a, span)?) }
+                    .TailCallIndirect { callee_ptr: fp, param_tys: param_tys.clone(), ret_tys: ret_tys.clone(), args: move rargs }
+                }
+                .Trap { msg, loc, .. } => .Trap { msg: msg.clone(), loc: loc.clone() }
+                .Unreachable { .. } => .Unreachable
+            }
+
+            blocks.push(Block {
+                id: BlockId { id: bi.to_u32() },
+                name: rb.name.clone(),
+                params: block_param_ids[bi].clone(),
+                insts: move insts,
+                inst_locs: rb.inst_locs.clone(),
+                term: move term,
+                term_loc: rb.term_loc.clone(),
+            })
+        }
+
+        let dbg_vars: Vec<DebugVar> = []
+        for dv in rf.debug_vars {
+            dbg_vars.push(DebugVar {
+                name: dv.name.clone(),
+                val: resolve_val(val_map, dv.val, dv.span)?,
+                ty: dv.ty,
+                arg_index: dv.arg_index,
+                loc: dv.loc.clone(),
+            })
+        }
+
+        functions.push(Function {
+            name: rf.name.clone(),
+            linkage: rf.linkage,
+            is_tail: rf.is_tail,
+            params: move fn_params,
+            param_attrs: move fn_pattrs,
+            rets: rf.rets.clone(),
+            attrs: rf.attrs,
+            loc: rf.loc.clone(),
+            debug_vars: move dbg_vars,
+            value_types: move value_types,
+            blocks: move blocks,
+        })
+    }
+
+    Module {
+        data: move data,
+        soas: move soas,
+        debug_types: move debug_types,
+        tbaa_types: move tbaa_types,
+        externs: move externs,
+        trap_handler,
+        functions: move functions,
+    }
+}

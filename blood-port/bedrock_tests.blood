@@ -1,0 +1,277 @@
+namespace bedrock
+
+// ---- 1. Int128 unit & property tests ----
+
+test "i128 decimal, hex, binary parsing and formatting" {
+    let a = Int128.parse_unsigned("340282366920938463463374607431768211455")?
+    assert a.lo == 0xffff_ffff_ffff_ffffu64 && a.hi == 0xffff_ffff_ffff_ffffu64
+    assert i128_to_unsigned_str(a) == "340282366920938463463374607431768211455"
+    assert i128_to_signed_str(a) == "-1"
+
+    let hex = Int128.parse_unsigned("0x1_0000_0000_0000_0000")?
+    assert hex.lo == 0u64 && hex.hi == 1u64
+    assert i128_to_unsigned_str(hex) == "18446744073709551616"
+
+    let bin = Int128.parse_unsigned("0b1010_0101")?
+    assert bin.lo == 165u64 && bin.hi == 0u64
+
+    let neg = i128_from_i64(-42)
+    assert i128_to_signed_str(neg) == "-42"
+    assert i128_to_signed_str(neg.wrapping_neg()) == "42"
+}
+
+test "i128 add/sub/mul/format property roundtrip" (seed: u64, mut random: std.Tape) {
+    let a_lo = random.pick(1_000_000_000u64)
+    let a_hi = random.pick(1_000_000u64)
+    let b_lo = random.pick(1_000_000_000u64)
+    let b_hi = random.pick(1_000_000u64)
+    let a = Int128 { lo: a_lo, hi: a_hi }
+    let b = Int128 { lo: b_lo, hi: b_hi }
+
+    // Roundtrip unsigned decimal formatting & parsing.
+    let s = i128_to_unsigned_str(a)
+    let reparsed = Int128.parse_unsigned(s)?
+    assert reparsed == a
+
+    // Additive inverse holds mod 2^128.
+    let sum = a.wrapping_add(b)
+    assert sum.wrapping_sub(b) == a
+    assert a.wrapping_mul(b) == b.wrapping_mul(a)
+}
+
+// ---- 2. Parser, printer, verifier, optimizer tests ----
+
+const FIB_BRIR: str = """
+; Iterative Fibonacci in canonical .brir
+export fn @fib(%n: i64) -> i64 {
+  entry:
+    %zero = iconst i64 0
+    %one = iconst i64 1
+    br loop(%zero, %zero, %one)
+
+  loop(%i: i64, %a: i64, %b: i64):
+    %done = icmp sge %i, %n
+    br_if %done, exit(%a), body
+
+  body:
+    %next = add %a, %b
+    %step = iconst i64 1
+    %i_next = add %i, %step
+    br loop(%i_next, %b, %next)
+
+  exit(%res: i64):
+    ret %res
+}
+
+export fn @main() -> i32 {
+  entry:
+    %n = iconst i64 10
+    %f = call @fib(%n)
+    %r = trunc i32 %f
+    ret %r
+}
+"""
+
+test "parse, verify, print, reparse roundtrip on iterative fib" {
+    let m1 = parse_module(FIB_BRIR)?
+    verify_module(m1)?
+    let text1 = format_module(m1)
+    let m2 = parse_module(text1)?
+    verify_module(m2)?
+    let text2 = format_module(m2)
+    assert text1 == text2
+}
+
+test "verifier catches type mismatch, dominance error, and bad align" {
+    let bad_type = """
+    fn @bad(%x: i64) -> i32 {
+      entry:
+        ret %x
+    }
+    """
+    let m1 = parse_module(bad_type)?
+    let e1 = verify_module_all(m1)
+    assert !e1.is_empty() && e1[0].code == "E_VERIFY_RET"
+
+    let bad_dom = """
+    fn @bad_dom(%c: bool) -> i64 {
+      entry:
+        br_if %c, left, right
+
+      left:
+        %x = iconst i64 7
+        br merge
+
+      right:
+        br merge
+
+      merge:
+        ret %x
+    }
+    """
+    let m2 = parse_module(bad_dom)?
+    let e2 = verify_module_all(m2)
+    assert !e2.is_empty() && e2[0].code == "E_VERIFY_DOM"
+
+    let bad_align = """
+    fn @bad_align() -> ptr {
+      entry:
+        %p = stack_alloc 16, align 3
+        ret %p
+    }
+    """
+    let m3 = parse_module(bad_align)?
+    let e3 = verify_module_all(m3)
+    assert !e3.is_empty() && e3[0].code == "E_VERIFY_ALIGN"
+}
+
+test "optimizer folds constants, branches, and eliminates dead instructions" {
+    let src = """
+    export fn @folded() -> i64 {
+      entry:
+        %a = iconst i64 20
+        %b = iconst i64 22
+        %c = add %a, %b
+        %dead = mul %a, %b
+        %cond = icmp eq %c, %c
+        br_if %cond, yes, no
+
+      yes:
+        ret %c
+
+      no:
+        %z = iconst i64 0
+        ret %z
+    }
+    """
+    let m = parse_module(src)?
+    verify_module(m)?
+    optimize_module(mut m)
+    verify_module(m)?
+    let formatted = format_module(m)
+    assert formatted.contains("iconst i64 42")
+    assert !formatted.contains("mul ")
+    assert formatted.contains("br yes")
+    assert !formatted.contains("br_if")
+}
+
+// ---- 3. Property-based random valid .brir roundtrip + opt invariance ----
+
+priv fn gen_random_brir(mut random: std.Tape) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("export fn @prop(%p0: i64, %p1: i64) -> i64 {\n  entry:\n")
+    let num_insts = 3u64 + random.pick(8u64)
+    let names: Vec<str> = ["p0", "p1"]
+    for i in 0..num_insts {
+        let kind = random.pick(4u64)
+        let dst = "v${i}"
+        if kind == 0 {
+            let val = random.pick(1000u64).to_i64() - 500i64
+            out.push_str("    %$dst = iconst i64 ")
+            out.push_i64(val)
+            out.push_byte('\n')
+        } else if kind == 1 || kind == 2 {
+            let l = names[random.pick(names.len())]
+            let r = names[random.pick(names.len())]
+            let op_idx = random.pick(6u64)
+            let op = if op_idx == 0 { "add" }
+                else if op_idx == 1 { "sub" }
+                else if op_idx == 2 { "mul" }
+                else if op_idx == 3 { "and" }
+                else if op_idx == 4 { "or" }
+                else { "xor" }
+            out.push_str("    %$dst = $op %$l, %$r\n")
+        } else {
+            let l = names[random.pick(names.len())]
+            let r = names[random.pick(names.len())]
+            let c = "cmp_${i}"
+            out.push_str("    %$c = icmp slt %$l, %$r\n")
+            out.push_str("    %$dst = select %$c, %$l, %$r\n")
+        }
+        names.push(dst)
+    }
+    let last = names[names.len() - 1]
+    out.push_str("    ret %$last\n}\n")
+    out.to_str() ?? ""
+}
+
+test "property: random valid .brir survives parse -> verify -> opt -> print -> reparse -> emit_llvm" (seed: u64, mut random: std.Tape) {
+    let src = gen_random_brir(mut random)
+    let m1 = parse_module(src)?
+    verify_module(m1)?
+    let p1 = format_module(m1)
+    let m2 = parse_module(p1)?
+    verify_module(m2)?
+    assert format_module(m2) == p1
+
+    optimize_module(mut m2)
+    verify_module(m2)?
+    let p_opt = format_module(m2)
+    let m3 = parse_module(p_opt)?
+    verify_module(m3)?
+
+    let ll = emit_llvm_ir(m3, "prop")
+    assert ll.contains("define i64 @prop(")
+}
+
+// ---- 4. Effect-based MemFs testing (no real filesystem touched!) ----
+
+test "write_llvm_file and CLI check work under MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        std.sys.write_text("fib.brir", FIB_BRIR)?
+        let ll = pipeline_emit_llvm(FIB_BRIR, "fib", true)?
+        write_llvm_file("fib.ll", ll)?
+        let stored = std.sys.Fs.read_text("fib.ll")?
+        assert stored.contains("define i64 @fib(")
+        assert stored.contains("phi i64")
+    }
+}
+
+// ---- 5. End-to-end native compilation + execution via clang ----
+
+test "compile iterative fib .brir to native executable and verify fib(10) == 55" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let exe_path = std.path.join(tmp.path(), "fib_bin")
+        build_native(FIB_BRIR, exe_path, BuildOptions { module_name: "fib", optimize: true })?
+
+        let cmd = std.sys.command(exe_path)
+        let out = std.sys.Process.run_status(cmd)?
+        // fib(10) = 55 -> process exit code 55!
+        assert out.status is std.sys.Exit.Code { code: 55 }
+    }
+}
+
+test "compile float + data_addr + puts .brir program to native executable" {
+    provide { std.sys.Host } {
+        let src = """
+        data @hello = "hello from blood-bedrock\0"
+        extern fn @puts(ptr) -> i32
+
+        export fn @main() -> i32 {
+          entry:
+            %p = data_addr @hello
+            _ = call @puts(%p)
+            %a = fconst f64 2.5
+            %b = fconst f64 1.5
+            %s = fadd %a, %b
+            %four = fconst f64 4.0
+            %ok = fcmp eq %s, %four
+            %zero = iconst i32 0
+            %one = iconst i32 1
+            %rc = select %ok, %zero, %one
+            ret %rc
+        }
+        """
+        let tmp = std.r#test.TempDir.with_prefix("bedrock-hello")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let exe_path = std.path.join(tmp.path(), "hello_bin")
+        build_native(src, exe_path, BuildOptions { module_name: "hello", optimize: true })?
+
+        let out = std.sys.Process.run(std.sys.command(exe_path))?
+        assert out.stdout.trim() == "hello from blood-bedrock"
+    }
+}

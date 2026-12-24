@@ -1,0 +1,371 @@
+namespace bedrock
+
+@derive(Copy, Eq, Show)
+pub enum OutputKind {
+    Executable
+    Object
+    StaticLib
+    SharedLib
+}
+
+@derive(Copy, Eq, Show)
+pub enum OptLevel {
+    None
+    O1
+    O2
+    Speed
+    Size
+}
+
+pub fn OptLevel.clang_flag(level: OptLevel) -> str {
+    match level {
+        .None => "-O0"
+        .O1 => "-O1"
+        .O2 => "-O2"
+        .Speed => "-O3"
+        .Size => "-Os"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LtoMode {
+    None
+    Thin
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub enum PgoMode {
+    None
+    Generate
+    Use
+}
+
+pub struct BuildOptions {
+    pub module_name: str = "bedrock_module"
+    pub optimize: bool = true
+    pub opt_level: OptLevel = .Speed
+    pub debug_info: bool = false
+    pub output_kind: OutputKind = .Executable
+    pub lto: LtoMode = .None
+    pub pgo_mode: PgoMode = .None
+    pub pgo_path: Option<str> = .None
+    pub target_triple: Option<str> = .None
+    pub cpu: Option<str> = .None
+    pub features: Vec<str> = []
+    pub linker: Option<str> = .None
+    pub cache_dir: Option<str> = .None
+    pub extra_link_args: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct BuildStats {
+    pub compiled: u64
+    pub cached: u64
+}
+
+@derive(Eq, Show)
+pub struct DriverError {
+    pub code: str
+    pub message: str
+}
+
+/// Discovers `clang` via `BEDROCK_CLANG` env var or `PATH`.
+pub fn find_clang() -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
+    if std.sys.Env.var("BEDROCK_CLANG") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.which("clang", .AllowScripts) is .Some(found) { return found }
+    fail DriverError { code: "E_NO_CLANG", message: "could not locate `clang` on PATH (or set BEDROCK_CLANG)" }
+}
+
+/// Discovers `llvm-profdata` for PGO profile merging.
+pub fn find_llvm_profdata() -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
+    if std.sys.Env.var("BEDROCK_LLVM_PROFDATA") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.which("llvm-profdata", .AllowScripts) is .Some(found) { return found }
+    fail DriverError { code: "E_NO_PROFDATA", message: "could not locate `llvm-profdata` on PATH" }
+}
+
+/// Merges `.profraw` PGO profiles into a `.profdata` file via `llvm-profdata merge`.
+pub fn merge_pgo_profiles(inputs: Vec<str>, output_profdata: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DriverError } {
+    if inputs.is_empty() { fail DriverError { code: "E_INVALID_ARG", message: "no .profraw inputs provided", } }
+    let tool = find_llvm_profdata()?
+    let cmd = std.sys.command(tool)
+    cmd.args.push("merge")
+    cmd.args.push("-output=${output_profdata}")
+    for inp in inputs { cmd.args.push(inp.clone()) }
+    run_tool(cmd, "llvm-profdata")?
+}
+
+/// Parses, verifies, optionally optimizes, and returns canonical `.brir` text.
+pub fn pipeline_emit_ir(src: str, optimize: bool) -> str fails { IrError } {
+    let m = parse_module(src)?
+    verify_module(m)?
+    if optimize {
+        optimize_module(mut m)
+        verify_module(m)?
+    }
+    format_module(m)
+}
+
+/// Parses, verifies, lowers High-IR (and optimizes if enabled), and emits LLVM `.ll` text.
+pub fn pipeline_emit_llvm_with_options(src: str, opts: BuildOptions) -> str fails { IrError } {
+    let m = parse_module(src)?
+    verify_module(m)?
+    if opts.optimize {
+        optimize_module(mut m)
+    } else {
+        lower_high_ir_module(mut m)
+    }
+    verify_module(m)?
+    emit_llvm_ir_with_options(m, LlvmEmitOptions {
+        module_name: opts.module_name.clone(),
+        target_triple: opts.target_triple.clone(),
+        debug_info: opts.debug_info,
+    })
+}
+
+pub fn pipeline_emit_llvm(src: str, module_name: str, optimize: bool) -> str fails { IrError } {
+    pipeline_emit_llvm_with_options(src, BuildOptions { module_name: module_name.clone(), optimize })?
+}
+
+/// Writes `.ll` text to `ll_path` (testable under `provide { std.sys.MemFs }`).
+pub fn write_llvm_file(ll_path: str, ll_text: str) needs { std.sys.Fs } fails { DriverError } {
+    try { std.sys.write_text(ll_path, ll_text)? } catch {
+        std.sys.IoError { path, .. } => fail DriverError { code: "E_IO", message: "failed to write `$path`" }
+    }
+}
+
+/// Deterministic FNV-1a 64-bit content hash for incremental `.o` cache keys.
+@overflow(wrap)
+priv fn fnv1a_hex(data: str) -> str {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..data.len() {
+        h = h ^ data.byte(i).to_u64()
+        h = h * 0x100000001b3u64
+    }
+    let out = std.bytes.Bytes.new()
+    push_hex_u64_16(mut out, h)
+    out.to_str() ?? "0"
+}
+
+priv fn push_compile_flags(mut args: Vec<str>, opts: BuildOptions) {
+    let opt_flag = if opts.optimize { opts.opt_level.clang_flag() } else { "-O0" }
+    args.push(opt_flag); args.push("-fPIC"); args.push("-Wno-override-module"); args.push("-x"); args.push("ir")
+    if opts.debug_info { args.push("-g") }
+    let is_arm64 = if opts.target_triple is .Some(tr) {
+        args.push("--target=$tr")
+        tr.contains("aarch64") || tr.contains("arm64")
+    } else {
+        std.os.target() is .MacOs
+    }
+    if opts.cpu is .Some(cpu) {
+        if is_arm64 { args.push("-mcpu=$cpu") }
+        else { args.push("-march=$cpu") }
+    }
+    for feat in opts.features {
+        if feat.starts_with("-") { args.push("-mno-${feat[1..feat.len()].clone()}") }
+        else { args.push("-m$feat") }
+    }
+    match opts.lto {
+        .Thin => args.push("-flto=thin")
+        .Full => args.push("-flto=full")
+        .None => {}
+    }
+    match opts.pgo_mode {
+        .Generate => {
+            if opts.pgo_path is .Some(p) { args.push("-fprofile-generate=$p") }
+            else { args.push("-fprofile-generate") }
+        }
+        .Use => {
+            if opts.pgo_path is .Some(p) { args.push("-fprofile-use=$p") }
+        }
+        .None => {}
+    }
+}
+
+/// Compiles one or more `(module_name, brir_source)` modules with cross-module verification,
+/// optional content-hashed incremental `.o` caching, LTO/PGO/linker flags, and parallel `clang`.
+pub fn build_modules_native(
+    inputs: Vec<(str, str)>,
+    output_path: str,
+    opts: BuildOptions,
+) -> BuildStats needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { IrError, DriverError } {
+    if inputs.is_empty() {
+        fail DriverError { code: "E_INVALID_ARG", message: "at least one module is required" }
+    }
+
+    // 1. Parse and verify every module, then run cross-module link verification.
+    let parsed_mods: Vec<Module> = []
+    for pair in inputs {
+        let (_, src) = pair
+        let m = parse_module(src)?
+        verify_module(m)?
+        parsed_mods.push(move m)
+    }
+    if parsed_mods.len() > 1 {
+        let lerrs = verify_modules_link(parsed_mods)
+        if !lerrs.is_empty() { fail lerrs[0].clone() }
+    }
+
+    // 2. Optimize/lower and emit `.ll` for each module.
+    let ll_texts: Vec<(str, str)> = []
+    for i in 0..parsed_mods.len() {
+        let (mname, _) = inputs[i]
+        let m = parsed_mods[i]
+        if opts.optimize { optimize_module(mut m) } else { lower_high_ir_module(mut m) }
+        verify_module(m)?
+        let ll = emit_llvm_ir_with_options(m, LlvmEmitOptions {
+            module_name: mname.clone(),
+            target_triple: opts.target_triple.clone(),
+            debug_info: opts.debug_info,
+        })
+        ll_texts.push((mname.clone(), ll))
+    }
+
+    let clang = find_clang()?
+    let tmp = try { std.r#test.TempDir.with_prefix("bedrock-blood")? } catch {
+        std.sys.IoError { .. } => fail DriverError { code: "E_IO", message: "failed to create temp directory" }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    if opts.cache_dir is .Some(cd) {
+        try { std.sys.Fs.make_dir_all(cd)? } catch {
+            std.sys.IoError { .. } => fail DriverError { code: "E_IO", message: "failed to create cache_dir `$cd`" }
+        }
+    }
+
+    // 3. Compile each module `.ll` -> `.o` (reusing cached `.o` when cache_dir hits; batching misses!).
+    let obj_paths: Vec<str> = []
+    let compile_cmds: Vec<std.sys.Command> = []
+    let cache_copies: Vec<(str, str)> = []
+    let compiled: u64 = 0
+    let cached: u64 = 0
+
+    for i in 0..ll_texts.len() {
+        let (mname, ll) = ll_texts[i]
+        let tr_s = opts.target_triple ?? ""
+        let cpu_s = opts.cpu ?? ""
+        let key = fnv1a_hex("${ll}|${opts.optimize}|${opts.opt_level.clang_flag()}|${opts.debug_info}|${tr_s}|${cpu_s}")
+        let hit_path: Option<str> = if opts.cache_dir is .Some(cd) {
+            let cp = std.path.join(cd, "${key}.o")
+            if (std.sys.Fs.exists(cp) ?? false) { .Some(cp) } else { .None }
+        } else { .None }
+
+        if hit_path is .Some(hp) {
+            obj_paths.push(hp)
+            cached += 1
+        } else {
+            let ll_path = std.path.join(tmp.path(), "mod_${i}_${mname}.ll")
+            let obj_path = if (opts.output_kind is .Object) && ll_texts.len() == 1 {
+                output_path.clone()
+            } else {
+                std.path.join(tmp.path(), "mod_${i}_${mname}.o")
+            }
+            write_llvm_file(ll_path, ll)?
+            let cmd = std.sys.command(clang)
+            push_compile_flags(mut cmd.args, opts)
+            cmd.args.push("-c")
+            cmd.args.push(ll_path)
+            cmd.args.push("-o")
+            cmd.args.push(obj_path.clone())
+            compile_cmds.push(move cmd)
+            obj_paths.push(obj_path.clone())
+            if opts.cache_dir is .Some(cd) {
+                cache_copies.push((obj_path, std.path.join(cd, "${key}.o")))
+            }
+            compiled += 1
+        }
+    }
+
+    if !compile_cmds.is_empty() {
+        let width: u64 = if compile_cmds.len() > 4 { 4u64 } else { compile_cmds.len() }
+        let results = try { std.sys.run_batch(compile_cmds, width)? } catch {
+            std.sys.IoError { .. } => fail DriverError { code: "E_BACKEND", message: "failed to spawn clang batch" }
+        }
+        for res in results {
+            if !(res.status is std.sys.Exit.Code { code: 0 }) {
+                fail DriverError { code: "E_BACKEND", message: "clang failed: ${res.stderr}" }
+            }
+        }
+        for pair in cache_copies {
+            let (src_o, dst_o) = pair
+            let copied = try {
+                let bytes = std.sys.Fs.read(src_o)?
+                std.sys.Fs.write(dst_o, bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = copied
+        }
+    }
+
+    // 4. Link / archive final artifact.
+    match opts.output_kind {
+        .Object => {
+            // If single-module object came from cache, copy it to output_path.
+            if compiled == 0 && !obj_paths.is_empty() {
+                try {
+                    let bytes = std.sys.Fs.read(obj_paths[0])?
+                    std.sys.Fs.write(output_path, bytes)?
+                } catch {
+                    std.sys.IoError { .. } => fail DriverError { code: "E_IO", message: "failed writing cached object to `$output_path`" }
+                }
+            }
+        }
+        .StaticLib => {
+            let ar_cmd = std.sys.command("ar")
+            ar_cmd.args.push("rcs")
+            ar_cmd.args.push(output_path.clone())
+            for op in obj_paths { ar_cmd.args.push(op.clone()) }
+            run_tool(ar_cmd, "ar")?
+        }
+        .Executable | .SharedLib => {
+            let ld = std.sys.command(clang)
+            if opts.output_kind is .SharedLib { ld.args.push("-shared") }
+            if opts.target_triple is .Some(tr) { ld.args.push("--target=$tr") }
+            if opts.linker is .Some(lk) { ld.args.push("-fuse-ld=$lk") }
+            match opts.lto {
+                .Thin => ld.args.push("-flto=thin")
+                .Full => ld.args.push("-flto=full")
+                .None => {}
+            }
+            match opts.pgo_mode {
+                .Generate => {
+                    if opts.pgo_path is .Some(p) { ld.args.push("-fprofile-generate=$p") }
+                    else { ld.args.push("-fprofile-generate") }
+                }
+                .Use => {
+                    if opts.pgo_path is .Some(p) { ld.args.push("-fprofile-use=$p") }
+                }
+                .None => {}
+            }
+            for op in obj_paths { ld.args.push(op.clone()) }
+            for a in opts.extra_link_args { ld.args.push(a.clone()) }
+            ld.args.push("-o")
+            ld.args.push(output_path.clone())
+            run_tool(ld, "clang link")?
+        }
+    }
+
+    BuildStats { compiled, cached }
+}
+
+/// Convenience single-module wrapper over `build_modules_native`.
+pub fn build_native(
+    src: str,
+    output_path: str,
+    opts: BuildOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { IrError, DriverError } {
+    let _ = build_modules_native([(opts.module_name.clone(), src.clone())], output_path, opts)?
+}
+
+priv fn run_tool(cmd: std.sys.Command, label: str) needs { std.sys.Process } fails { DriverError } {
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail DriverError { code: "E_BACKEND", message: "failed to spawn `$label`" }
+        std.sys.Nonzero { output } => fail DriverError { code: "E_BACKEND", message: "`$label` failed: ${output.stderr}" }
+    }
+}

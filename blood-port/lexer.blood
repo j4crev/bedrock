@@ -1,0 +1,287 @@
+namespace bedrock
+
+@derive(Eq, Show)
+pub enum TokKind {
+    Ident { text: str }
+    Global { name: str }
+    Local { name: str }
+    IntLit { text: str, negative: bool }
+    FloatLit { text: str }
+    StrLit { bytes: Vec<u8> }
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LAngle
+    RAngle
+    Comma
+    Colon
+    Eq
+    Arrow
+    FatArrow
+    Plus
+    Minus
+    DotDot
+    Ellipsis
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokKind
+    pub span: Span
+}
+
+priv fn is_alpha(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+priv fn is_digit(ch: u8) -> bool {
+    ch >= '0' && ch <= '9'
+}
+
+priv fn is_alnum(ch: u8) -> bool {
+    is_alpha(ch) || is_digit(ch)
+}
+
+priv fn is_hex(ch: u8) -> bool {
+    is_digit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+priv fn hex_val(ch: u8) -> u8 {
+    if ch >= '0' && ch <= '9' {
+        ch - '0'
+    } else if ch >= 'a' && ch <= 'f' {
+        ch - 'a' + 10u8
+    } else {
+        ch - 'A' + 10u8
+    }
+}
+
+/// Lexes `.brir` source text into tokens with 1-based line/column spans.
+pub fn lex_brir(src: str) -> Vec<Token> fails { IrError } {
+    let tokens: Vec<Token> = []
+    let n = src.len()
+    let pos: u64 = 0
+    let line: u32 = 1
+    let col: u32 = 1
+
+    while pos < n {
+        let ch = src.byte(pos)
+
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            pos += 1; col += 1; continue
+        }
+        if ch == '\n' {
+            pos += 1; line += 1; col = 1; continue
+        }
+
+        // Comments: `; ...` or `// ...`
+        if ch == ';' || (ch == '/' && pos + 1 < n && src.byte(pos + 1) == '/') {
+            while pos < n && src.byte(pos) != '\n' { pos += 1 }
+            continue
+        }
+
+        let sp = Span { line, col }
+
+        if ch == '(' { tokens.push(Token { kind: .LParen, span: sp }); pos += 1; col += 1; continue }
+        if ch == ')' { tokens.push(Token { kind: .RParen, span: sp }); pos += 1; col += 1; continue }
+        if ch == '{' { tokens.push(Token { kind: .LBrace, span: sp }); pos += 1; col += 1; continue }
+        if ch == '}' { tokens.push(Token { kind: .RBrace, span: sp }); pos += 1; col += 1; continue }
+        if ch == '[' { tokens.push(Token { kind: .LBracket, span: sp }); pos += 1; col += 1; continue }
+        if ch == ']' { tokens.push(Token { kind: .RBracket, span: sp }); pos += 1; col += 1; continue }
+        if ch == '<' { tokens.push(Token { kind: .LAngle, span: sp }); pos += 1; col += 1; continue }
+        if ch == '>' { tokens.push(Token { kind: .RAngle, span: sp }); pos += 1; col += 1; continue }
+        if ch == ',' { tokens.push(Token { kind: .Comma, span: sp }); pos += 1; col += 1; continue }
+        if ch == ':' { tokens.push(Token { kind: .Colon, span: sp }); pos += 1; col += 1; continue }
+        if ch == '+' { tokens.push(Token { kind: .Plus, span: sp }); pos += 1; col += 1; continue }
+
+        if ch == '=' {
+            if pos + 1 < n && src.byte(pos + 1) == '>' {
+                tokens.push(Token { kind: .FatArrow, span: sp })
+                pos += 2; col += 2
+            } else {
+                tokens.push(Token { kind: .Eq, span: sp })
+                pos += 1; col += 1
+            }
+            continue
+        }
+
+        if ch == '-' && pos + 1 < n && src.byte(pos + 1) == '>' {
+            tokens.push(Token { kind: .Arrow, span: sp })
+            pos += 2; col += 2; continue
+        }
+
+        if ch == '.' {
+            if pos + 2 < n && src.byte(pos + 1) == '.' && src.byte(pos + 2) == '.' {
+                tokens.push(Token { kind: .Ellipsis, span: sp })
+                pos += 3; col += 3; continue
+            }
+            if pos + 1 < n && src.byte(pos + 1) == '.' {
+                tokens.push(Token { kind: .DotDot, span: sp })
+                pos += 2; col += 2; continue
+            }
+            fail IrError { code: "E_LEX", message: "unexpected `.`", span: .Some(sp) }
+        }
+
+        // Global symbol: `@[A-Za-z_][A-Za-z0-9_.]*`
+        if ch == '@' {
+            pos += 1; col += 1
+            let start = pos
+            if pos >= n || !is_alpha(src.byte(pos)) {
+                fail IrError { code: "E_LEX", message: "expected global symbol name after `@`", span: .Some(sp) }
+            }
+            while pos < n && (is_alnum(src.byte(pos)) || src.byte(pos) == '.') {
+                pos += 1; col += 1
+            }
+            let name = src[start..pos].clone()
+            tokens.push(Token { kind: .Global { name }, span: sp })
+            continue
+        }
+
+        // Local SSA value: `%[A-Za-z0-9_]+`
+        if ch == '%' {
+            pos += 1; col += 1
+            let start = pos
+            if pos >= n || !is_alnum(src.byte(pos)) {
+                fail IrError { code: "E_LEX", message: "expected local SSA value name after `%`", span: .Some(sp) }
+            }
+            while pos < n && is_alnum(src.byte(pos)) {
+                pos += 1; col += 1
+            }
+            let name = src[start..pos].clone()
+            tokens.push(Token { kind: .Local { name }, span: sp })
+            continue
+        }
+
+        // String / byte literal
+        if ch == '"' {
+            pos += 1; col += 1
+            let buf: Vec<u8> = []
+            let closed = false
+            while pos < n {
+                let c = src.byte(pos)
+                if c == '"' {
+                    pos += 1; col += 1; closed = true; break
+                }
+                if c == '\n' {
+                    fail IrError { code: "E_LEX", message: "unterminated string literal", span: .Some(sp) }
+                }
+                if c == '\\' {
+                    pos += 1; col += 1
+                    if pos >= n {
+                        fail IrError { code: "E_LEX", message: "unterminated escape in string literal", span: .Some(sp) }
+                    }
+                    let esc = src.byte(pos)
+                    if esc == 'n' { buf.push('\n'); pos += 1; col += 1 }
+                    else if esc == 'r' { buf.push('\r'); pos += 1; col += 1 }
+                    else if esc == 't' { buf.push('\t'); pos += 1; col += 1 }
+                    else if esc == '\\' { buf.push('\\'); pos += 1; col += 1 }
+                    else if esc == '"' { buf.push('"'); pos += 1; col += 1 }
+                    else if esc == '0' { buf.push(0u8); pos += 1; col += 1 }
+                    else if esc == 'x' {
+                        if pos + 2 >= n || !is_hex(src.byte(pos + 1)) || !is_hex(src.byte(pos + 2)) {
+                            fail IrError { code: "E_LEX", message: "invalid \\xHH escape", span: .Some(sp) }
+                        }
+                        let b = (hex_val(src.byte(pos + 1)) << 4u8) | hex_val(src.byte(pos + 2))
+                        buf.push(b); pos += 3; col += 3
+                    } else {
+                        fail IrError { code: "E_LEX", message: "unknown string escape", span: .Some(sp) }
+                    }
+                } else {
+                    buf.push(c); pos += 1; col += 1
+                }
+            }
+            if !closed {
+                fail IrError { code: "E_LEX", message: "unterminated string literal", span: .Some(sp) }
+            }
+            tokens.push(Token { kind: .StrLit { bytes: move buf }, span: sp })
+            continue
+        }
+
+        // Minus: standalone `-`, `-inf`/`-nan`, or negative number
+        if ch == '-' {
+            let start = pos
+            pos += 1; col += 1
+            if pos < n && is_alpha(src.byte(pos)) {
+                while pos < n && is_alnum(src.byte(pos)) { pos += 1; col += 1 }
+                let word = src[start..pos].clone()
+                if word == "-inf" || word == "-nan" || word == "-NaN" {
+                    tokens.push(Token { kind: .FloatLit { text: word }, span: sp })
+                    continue
+                }
+                fail IrError { code: "E_LEX", message: "unexpected token `$word`", span: .Some(sp) }
+            }
+            if pos >= n || !is_digit(src.byte(pos)) {
+                tokens.push(Token { kind: .Minus, span: sp })
+                continue
+            }
+            let num_start = pos
+            let is_float = false
+            if pos + 1 < n && src.byte(pos) == '0' && (src.byte(pos + 1) == 'x' || src.byte(pos + 1) == 'X' || src.byte(pos + 1) == 'b' || src.byte(pos + 1) == 'B') {
+                pos += 2; col += 2
+                while pos < n && (is_hex(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+            } else {
+                while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+                if pos < n && src.byte(pos) == '.' && pos + 1 < n && src.byte(pos + 1) != '.' {
+                    is_float = true; pos += 1; col += 1
+                    while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+                }
+                if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
+                    is_float = true; pos += 1; col += 1
+                    if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1; col += 1 }
+                    while pos < n && is_digit(src.byte(pos)) { pos += 1; col += 1 }
+                }
+            }
+            if is_float {
+                tokens.push(Token { kind: .FloatLit { text: src[start..pos].clone() }, span: sp })
+            } else {
+                tokens.push(Token { kind: .IntLit { text: src[num_start..pos].clone(), negative: true }, span: sp })
+            }
+            continue
+        }
+
+        // Positive number
+        if is_digit(ch) {
+            let start = pos
+            let is_float = false
+            if pos + 1 < n && ch == '0' && (src.byte(pos + 1) == 'x' || src.byte(pos + 1) == 'X' || src.byte(pos + 1) == 'b' || src.byte(pos + 1) == 'B') {
+                pos += 2; col += 2
+                while pos < n && (is_hex(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+            } else {
+                while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+                if pos < n && src.byte(pos) == '.' && pos + 1 < n && src.byte(pos + 1) != '.' {
+                    is_float = true; pos += 1; col += 1
+                    while pos < n && (is_digit(src.byte(pos)) || src.byte(pos) == '_') { pos += 1; col += 1 }
+                }
+                if pos < n && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
+                    is_float = true; pos += 1; col += 1
+                    if pos < n && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1; col += 1 }
+                    while pos < n && is_digit(src.byte(pos)) { pos += 1; col += 1 }
+                }
+            }
+            let text = src[start..pos].clone()
+            if is_float {
+                tokens.push(Token { kind: .FloatLit { text }, span: sp })
+            } else {
+                tokens.push(Token { kind: .IntLit { text, negative: false }, span: sp })
+            }
+            continue
+        }
+
+        // Identifier / keyword
+        if is_alpha(ch) {
+            let start = pos
+            while pos < n && is_alnum(src.byte(pos)) { pos += 1; col += 1 }
+            let text = src[start..pos].clone()
+            tokens.push(Token { kind: .Ident { text }, span: sp })
+            continue
+        }
+
+        fail IrError { code: "E_LEX", message: "unexpected character at byte ${pos}", span: .Some(sp) }
+    }
+
+    tokens.push(Token { kind: .Eof, span: Span { line, col } })
+    tokens
+}

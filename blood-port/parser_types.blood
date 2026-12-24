@@ -1,0 +1,538 @@
+namespace bedrock
+
+// Raw AST types & parser helpers for full `.brir` parsing.
+
+pub struct RawParam {
+    pub name: str
+    pub ty: IrType
+    pub attr: Option<ParamAttr>
+    pub span: Span
+}
+
+pub struct RawBranchTarget {
+    pub label: str
+    pub args: Vec<str>
+    pub span: Span
+}
+
+pub struct RawSwitchCase {
+    pub value: Int128
+    pub target: RawBranchTarget
+}
+
+pub enum RawDataInit {
+    Bytes { bytes: Vec<u8> }
+    Zero { len: u64 }
+    IntScalar { ty: IrType, value: Int128 }
+    FloatScalar { ty: IrType, bits: u64 }
+    SymAddr { kind: str, name: str, addend: i64, span: Span }
+}
+
+pub struct RawDataDecl {
+    pub name: str
+    pub symbol: str
+    pub linkage: DataLinkage
+    pub thread_local: bool
+    pub writable: bool
+    pub align: u32
+    pub items: Vec<RawDataInit>
+    pub span: Span
+}
+
+pub struct RawDbgVar {
+    pub name: str
+    pub val: str
+    pub ty: Option<DebugTypeRef>
+    pub arg_index: Option<u32>
+    pub loc: Option<SourceLoc>
+    pub span: Span
+}
+
+pub enum RawInst {
+    IConst { dst: str, ty: IrType, value: Int128, span: Span }
+    FConst { dst: str, ty: IrType, bits: u64, span: Span }
+    IntBin { dst: str, op: IntBinOp, lhs: str, rhs: str, flags: IntFlags, span: Span }
+    IntOverflow { dst_val: str, dst_ovf: str, op: OverflowOp, lhs: str, rhs: str, span: Span }
+    FloatUnary { dst: str, op: FloatUnaryOp, val: str, fmf: FastMathFlags, span: Span }
+    FloatBin { dst: str, op: FloatBinOp, lhs: str, rhs: str, fmf: FastMathFlags, span: Span }
+    Fma { dst: str, a: str, b: str, c: str, fmf: FastMathFlags, span: Span }
+    VReduceAdd { dst: str, val: str, fmf: FastMathFlags, span: Span }
+    HalfConvert { dst: str, op: HalfConvertOp, val: str, span: Span }
+    Icmp { dst: str, op: IcmpOp, lhs: str, rhs: str, span: Span }
+    Fcmp { dst: str, op: FcmpOp, lhs: str, rhs: str, fmf: FastMathFlags, span: Span }
+    Select { dst: str, cond: str, on_true: str, on_false: str, span: Span }
+    IntCast { dst: str, op: IntCastOp, dst_ty: IrType, src: str, span: Span }
+    IntToFloat { dst: str, dst_ty: IrType, src: str, signed: bool, span: Span }
+    FloatToInt { dst: str, dst_ty: IrType, src: str, signed: bool, span: Span }
+    FpExt { dst: str, dst_ty: IrType, src: str, span: Span }
+    FpTrunc { dst: str, dst_ty: IrType, src: str, span: Span }
+    Bitcast { dst: str, dst_ty: IrType, src: str, span: Span }
+    PtrToInt { dst: str, dst_ty: IrType, src: str, span: Span }
+    IntToPtr { dst: str, src: str, span: Span }
+    Bswap { dst: str, src: str, span: Span }
+    Popcnt { dst: str, src: str, span: Span }
+    Ctz { dst: str, src: str, span: Span }
+    Clz { dst: str, src: str, span: Span }
+    VSplat { dst: str, dst_ty: IrType, val: str, span: Span }
+    VScale { dst: str, dst_ty: IrType, span: Span }
+    VBitmask { dst: str, val: str, span: Span }
+    VExtract { dst: str, vec: str, lane: u32, span: Span }
+    VInsert { dst: str, vec: str, val: str, lane: u32, span: Span }
+    VShuffle { dst: str, a: str, b: str, lanes: Vec<u32>, span: Span }
+    VSelect { dst: str, mask: str, on_true: str, on_false: str, span: Span }
+    StackAlloc { dst: str, size: u64, align: u32, span: Span }
+    DataAddr { dst: str, sym: str, span: Span }
+    FuncAddr { dst: str, sym: str, span: Span }
+    TailFuncAddr { dst: str, sym: str, span: Span }
+    PtrAdd { dst: str, base: str, offset: str, inbounds: bool, span: Span }
+    Load { dst: str, ty: IrType, addr: str, attrs: MemAttrs, span: Span }
+    Store { ty: IrType, addr: str, val: str, attrs: MemAttrs, span: Span }
+    Memcpy { dst: str, src: str, len: str, span: Span }
+    Memmove { dst: str, src: str, len: str, span: Span }
+    Memset { dst: str, val: str, len: str, span: Span }
+    AtomicLoad { dst: str, ty: IrType, addr: str, order: MemOrder, span: Span }
+    AtomicStore { ty: IrType, addr: str, val: str, order: MemOrder, span: Span }
+    AtomicRmw { dst: str, op: AtomicRmwOp, addr: str, val: str, order: MemOrder, span: Span }
+    AtomicCmpxchg { dst_old: str, dst_ok: str, addr: str, expected: str, desired: str, success: MemOrder, failure: MemOrder, span: Span }
+    Fence { order: MemOrder, span: Span }
+    Call { dsts: Vec<Option<str>>, callee: str, args: Vec<str>, arg_attrs: Vec<Option<ParamAttr>>, span: Span }
+    CallIndirect { dsts: Vec<Option<str>>, callee_ptr: str, param_tys: Vec<IrType>, param_attrs: Vec<Option<ParamAttr>>, ret_tys: Vec<IrType>, args: Vec<str>, span: Span }
+    TrapIf { cond: str, msg: str, loc: Option<SourceLoc>, span: Span }
+    Assume { cond: str, span: Span }
+    InlineAsm { dsts: Vec<Option<str>>, template: str, constraints: str, args: Vec<str>, ret_tys: Vec<IrType>, side_effects: bool, align_stack: bool, intel_dialect: bool, span: Span }
+    SoaAlloc { dst: str, schema: str, count: str, allocator: Option<str>, span: Span }
+    SoaFree { table: str, deallocator: Option<str>, span: Span }
+    SoaLoad { dst: str, schema_field: str, table: str, index: str, span: Span }
+    SoaStore { schema_field: str, table: str, index: str, val: str, span: Span }
+    StreamSlice { dst: str, elem: StreamElem, base: str, len: str, alias_region: Option<u32>, span: Span }
+    StreamSoa { dst: str, schema_field: str, table: str, len: str, span: Span }
+    StreamRange { dst: str, start: str, end: str, span: Span }
+    StreamMap { dst: str, stream: str, func: str, env: Vec<str>, span: Span }
+    StreamFilter { dst: str, stream: str, pred: str, env: Vec<str>, span: Span }
+    StreamReduce { dst: str, stream: str, init: str, func: str, env: Vec<str>, span: Span }
+    StreamCountEq { dst: str, stream: str, needle: str, span: Span }
+    StreamFindEq { dst: str, stream: str, needle: str, span: Span }
+    RegionEnter { dst: str, allocator: Option<str>, deallocator: Option<str>, span: Span }
+    RegionAlloc { dst: str, reg: str, size: str, align: u32, span: Span }
+    RegionExit { reg: str, span: Span }
+}
+
+pub enum RawTerm {
+    Ret { values: Vec<str>, span: Span }
+    Br { target: RawBranchTarget, loop_hint: LoopHint }
+    BrIf { cond: str, then_target: RawBranchTarget, else_target: RawBranchTarget, loop_hint: LoopHint, span: Span }
+    Switch { scrutinee: str, default_target: RawBranchTarget, cases: Vec<RawSwitchCase>, span: Span }
+    TailCall { callee: str, args: Vec<str>, span: Span }
+    TailCallIndirect { callee_ptr: str, param_tys: Vec<IrType>, ret_tys: Vec<IrType>, args: Vec<str>, span: Span }
+    Trap { msg: str, loc: Option<SourceLoc>, span: Span }
+    Unreachable { span: Span }
+}
+
+pub struct RawBlock {
+    pub name: str
+    pub params: Vec<RawParam>
+    pub insts: Vec<RawInst>
+    pub inst_locs: Vec<Option<SourceLoc>>
+    pub term: RawTerm
+    pub term_loc: Option<SourceLoc>
+    pub span: Span
+}
+
+pub struct RawFunction {
+    pub name: str
+    pub linkage: FnLinkage
+    pub is_tail: bool
+    pub params: Vec<RawParam>
+    pub rets: Vec<IrType>
+    pub attrs: FnAttrs
+    pub loc: Option<SourceLoc>
+    pub debug_vars: Vec<RawDbgVar>
+    pub blocks: Vec<RawBlock>
+    pub span: Span
+}
+
+pub struct Parser {
+    pub tokens: Vec<Token>
+    pub pos: u64
+    pub soa_map: Map<str, SoaId>
+    pub tbaa_map: Map<str, TbaaTypeId>
+    pub dbg_type_map: Map<str, DebugTypeId>
+}
+
+pub fn Parser.peek_span(p: Parser) -> Span { p.tokens[p.pos].span }
+pub fn Parser.is_eof(p: Parser) -> bool { p.tokens[p.pos].kind is .Eof }
+
+pub fn Parser.is_ident(p: Parser, want: str) -> bool {
+    match p.tokens[p.pos].kind {
+        .Ident { text } => text == want
+        _ => false
+    }
+}
+
+pub fn Parser.eat_ident(mut p: Parser, want: str) -> bool {
+    if p.is_ident(want) { p.pos += 1; true } else { false }
+}
+
+pub fn Parser.expect_ident(mut p: Parser, what: str) -> str fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .Ident { text } => { let out = text.clone(); p.pos += 1; out }
+        _ => fail IrError { code: "E_PARSE", message: "expected $what", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.expect_global(mut p: Parser) -> str fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .Global { name } => { let out = name.clone(); p.pos += 1; out }
+        _ => fail IrError { code: "E_PARSE", message: "expected `@symbol`", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.expect_local(mut p: Parser) -> str fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .Local { name } => { let out = name.clone(); p.pos += 1; out }
+        _ => fail IrError { code: "E_PARSE", message: "expected `%value`", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.expect_str_bytes(mut p: Parser) -> Vec<u8> fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .StrLit { bytes } => { let out = bytes.clone(); p.pos += 1; out }
+        _ => fail IrError { code: "E_PARSE", message: "expected string literal", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.expect_str(mut p: Parser) -> str fails { IrError } {
+    let sp = p.peek_span()
+    let bytes = p.expect_str_bytes()?
+    try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail IrError { code: "E_PARSE", message: "invalid UTF-8 in string literal", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.expect_lparen(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .LParen { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `(`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_rparen(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .RParen { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `)`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_lbrace(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .LBrace { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `{`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_rbrace(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .RBrace { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `}`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_lbracket(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .LBracket { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `[`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_rbracket(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .RBracket { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `]`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_comma(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `,`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_colon(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .Colon { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `:`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_eq(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .Eq { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `=`", span: .Some(p.peek_span()) } }
+}
+pub fn Parser.expect_arrow(mut p: Parser) fails { IrError } {
+    if p.tokens[p.pos].kind is .Arrow { p.pos += 1 } else { fail IrError { code: "E_PARSE", message: "expected `->`", span: .Some(p.peek_span()) } }
+}
+
+pub fn Parser.parse_u64_lit(mut p: Parser) -> u64 fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .IntLit { text, negative } => {
+            if negative { fail IrError { code: "E_PARSE", message: "expected non-negative integer", span: .Some(sp) } }
+            let s = text.clone(); p.pos += 1
+            let v = try { Int128.parse_unsigned(s)? } catch {
+                std.Malformed { .. } => fail IrError { code: "E_PARSE", message: "invalid integer literal", span: .Some(sp) }
+                std.Overflow { .. } => fail IrError { code: "E_PARSE", message: "integer literal out of u64 range", span: .Some(sp) }
+            }
+            if v.hi != 0 { fail IrError { code: "E_PARSE", message: "integer literal out of u64 range", span: .Some(sp) } }
+            v.lo
+        }
+        _ => fail IrError { code: "E_PARSE", message: "expected integer literal", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.parse_i128_lit(mut p: Parser) -> Int128 fails { IrError } {
+    let sp = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .IntLit { text, negative } => {
+            let s = text.clone(); let neg = negative; p.pos += 1
+            let mag = try { Int128.parse_unsigned(s)? } catch {
+                std.Malformed { .. } => fail IrError { code: "E_PARSE", message: "invalid integer literal", span: .Some(sp) }
+                std.Overflow { .. } => fail IrError { code: "E_PARSE", message: "integer literal out of 128-bit range", span: .Some(sp) }
+            }
+            if neg { mag.wrapping_neg() } else { mag }
+        }
+        _ => fail IrError { code: "E_PARSE", message: "expected integer literal", span: .Some(sp) }
+    }
+}
+
+pub fn Parser.parse_type(mut p: Parser) -> IrType fails { IrError } {
+    let sp = p.peek_span()
+    let name = p.expect_ident("type name")?
+    if name == "soa" {
+        if !(p.tokens[p.pos].kind is .LAngle) { fail IrError { code: "E_PARSE", message: "expected `<` after `soa`", span: .Some(p.peek_span()) } }
+        p.pos += 1
+        let sname = p.expect_global()?
+        if !(p.tokens[p.pos].kind is .RAngle) { fail IrError { code: "E_PARSE", message: "expected `>` after `soa<@...`", span: .Some(p.peek_span()) } }
+        p.pos += 1
+        let .Some(sid) = p.soa_map.get_cloned(sname) else {
+            fail IrError { code: "E_PARSE", message: "unknown soa schema `@$sname`", span: .Some(sp) }
+        }
+        return .Soa { id: sid }
+    }
+    if name == "stream" {
+        if !(p.tokens[p.pos].kind is .LAngle) { fail IrError { code: "E_PARSE", message: "expected `<` after `stream`", span: .Some(p.peek_span()) } }
+        p.pos += 1
+        let et = p.parse_type()?
+        if !(p.tokens[p.pos].kind is .RAngle) { fail IrError { code: "E_PARSE", message: "expected `>` after `stream<...`", span: .Some(p.peek_span()) } }
+        p.pos += 1
+        let .Some(se) = StreamElem.from_type(et) else {
+            fail IrError { code: "E_PARSE", message: "invalid stream element type `${et.name()}`", span: .Some(sp) }
+        }
+        return .Stream { elem: se }
+    }
+    if IrType.from_name(name) is .Some(t) { t }
+    else { fail IrError { code: "E_PARSE", message: "unknown type `$name`", span: .Some(sp) } }
+}
+
+pub fn Parser.parse_ret_types(mut p: Parser) -> Vec<IrType> fails { IrError } {
+    if p.tokens[p.pos].kind is .LParen {
+        p.pos += 1
+        let rets: Vec<IrType> = []
+        while !(p.tokens[p.pos].kind is .RParen) {
+            rets.push(p.parse_type()?)
+            if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+        }
+        p.expect_rparen()?
+        return rets
+    }
+    let t = p.parse_type()?
+    if t is .Void { [] } else { [t] }
+}
+
+pub fn Parser.parse_opt_param_attr(mut p: Parser) -> Option<ParamAttr> fails { IrError } {
+    if p.eat_ident("byval") {
+        p.expect_lparen()?
+        let sz = p.parse_u64_lit()?.to_u32()
+        p.expect_comma()?
+        let al = p.parse_u64_lit()?.to_u32()
+        p.expect_rparen()?
+        return .Some(.ByVal { size: sz, align: al })
+    }
+    if p.eat_ident("sret") {
+        p.expect_lparen()?
+        let sz = p.parse_u64_lit()?.to_u32()
+        p.expect_comma()?
+        let al = p.parse_u64_lit()?.to_u32()
+        p.expect_rparen()?
+        return .Some(.SRet { size: sz, align: al })
+    }
+    if p.eat_ident("noundef") {
+        return .Some(.NoUndef)
+    }
+    if p.eat_ident("noalias") {
+        let readonly = false
+        let nonnull = false
+        let deref: Option<u32> = .None
+        if p.tokens[p.pos].kind is .LParen {
+            p.pos += 1
+            while !(p.tokens[p.pos].kind is .RParen) {
+                let sp = p.peek_span()
+                let k = p.expect_ident("noalias modifier")?
+                if k == "readonly" { readonly = true }
+                else if k == "nonnull" { nonnull = true }
+                else if k == "deref" { p.expect_eq()?; deref = .Some(p.parse_u64_lit()?.to_u32()) }
+                else { fail IrError { code: "E_PARSE", message: "unknown noalias modifier `$k`", span: .Some(sp) } }
+                if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+            }
+            p.expect_rparen()?
+        }
+        return .Some(.NoAlias { readonly, nonnull, deref })
+    }
+    .None
+}
+
+pub fn Parser.parse_opt_fn_attrs(mut p: Parser) -> FnAttrs fails { IrError } {
+    let attrs = FnAttrs {}
+    if !(p.tokens[p.pos].kind is .LBracket) { return attrs }
+    p.pos += 1
+    while !(p.tokens[p.pos].kind is .RBracket) {
+        let sp = p.peek_span()
+        let k = p.expect_ident("function attribute")?
+        if k == "pure" { attrs.memory = .None }
+        else if k == "readonly" { attrs.memory = .Read }
+        else if k == "argmem_read" { attrs.memory = .ArgMemRead }
+        else if k == "argmem_readwrite" { attrs.memory = .ArgMemReadWrite }
+        else if k == "willreturn" { attrs.willreturn = true }
+        else if k == "speculatable" { attrs.speculatable = true }
+        else if k == "noundef" { attrs.ret_noundef = true }
+        else if k == "noinline" { attrs.inline = .NoInline }
+        else if k == "alwaysinline" { attrs.inline = .AlwaysInline }
+        else if k == "cold" { attrs.cold = true }
+        else { fail IrError { code: "E_PARSE", message: "unknown function attribute `$k`", span: .Some(sp) } }
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rbracket()?
+    attrs
+}
+
+pub fn Parser.parse_opt_loc(mut p: Parser) -> Option<SourceLoc> fails { IrError } {
+    let is_loc = match p.tokens[p.pos].kind {
+        .Global { name } => name == "loc"
+        _ => false
+    }
+    if !is_loc { return .None }
+    p.pos += 1
+    p.expect_lparen()?
+    let file = p.expect_str()?
+    p.expect_colon()?
+    let line = p.parse_u64_lit()?.to_u32()
+    p.expect_colon()?
+    let col = p.parse_u64_lit()?.to_u32()
+    p.expect_rparen()?
+    .Some(SourceLoc { file, line, col })
+}
+
+pub fn Parser.parse_fmf(mut p: Parser) -> FastMathFlags {
+    let fmf = FastMathFlags {}
+    loop {
+        if p.eat_ident("fast") { fmf = FastMathFlags.fast(); continue }
+        if p.eat_ident("nnan") { fmf.nnan = true; continue }
+        if p.eat_ident("ninf") { fmf.ninf = true; continue }
+        if p.eat_ident("nsz") { fmf.nsz = true; continue }
+        if p.eat_ident("arcp") { fmf.arcp = true; continue }
+        if p.eat_ident("contract") { fmf.contract = true; continue }
+        if p.eat_ident("afn") { fmf.afn = true; continue }
+        if p.eat_ident("reassoc") { fmf.reassoc = true; continue }
+        break fmf
+    }
+}
+
+pub fn Parser.parse_mem_order(mut p: Parser) -> MemOrder fails { IrError } {
+    let sp = p.peek_span()
+    let name = p.expect_ident("memory ordering")?
+    if name == "relaxed" { return .Relaxed }
+    if name == "acquire" { return .Acquire }
+    if name == "release" { return .Release }
+    if name == "acq_rel" { return .AcqRel }
+    if name == "seq_cst" { return .SeqCst }
+    fail IrError { code: "E_PARSE", message: "unknown memory ordering `$name`", span: .Some(sp) }
+}
+
+pub fn Parser.parse_opt_loop_hint(mut p: Parser) -> LoopHint fails { IrError } {
+    let h = LoopHint {}
+    if !(p.tokens[p.pos].kind is .LBracket) { return h }
+    p.pos += 1
+    let kw = p.expect_ident("`loop`")?
+    if kw != "loop" { fail IrError { code: "E_PARSE", message: "expected `loop(...)`", span: .Some(p.peek_span()) } }
+    p.expect_lparen()?
+    while !(p.tokens[p.pos].kind is .RParen) {
+        let sp = p.peek_span()
+        let k = p.expect_ident("loop hint")?
+        if k == "parallel" { h.parallel = true }
+        else if k == "vectorize" {
+            if p.tokens[p.pos].kind is .Eq {
+                p.pos += 1
+                if p.eat_ident("true") { h.vectorize = .Some(true) }
+                else if p.eat_ident("false") { h.vectorize = .Some(false) }
+                else { fail IrError { code: "E_PARSE", message: "expected true/false", span: .Some(p.peek_span()) } }
+            } else {
+                h.vectorize = .Some(true)
+            }
+        } else if k == "vectorize_width" {
+            p.expect_eq()?; h.vectorize_width = .Some(p.parse_u64_lit()?.to_u32())
+        } else if k == "interleave" {
+            p.expect_eq()?; h.interleave_count = .Some(p.parse_u64_lit()?.to_u32())
+        } else if k == "unroll" {
+            p.expect_eq()?
+            if p.eat_ident("disable") { h.unroll = .Some(.Disable) }
+            else if p.eat_ident("full") { h.unroll = .Some(.Full) }
+            else { h.unroll = .Some(.Count { n: p.parse_u64_lit()?.to_u32() }) }
+        } else {
+            fail IrError { code: "E_PARSE", message: "unknown loop hint `$k`", span: .Some(sp) }
+        }
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rparen()?
+    p.expect_rbracket()?
+    h
+}
+
+pub fn Parser.parse_dbg_type_ref(mut p: Parser) -> DebugTypeRef fails { IrError } {
+    if p.tokens[p.pos].kind is .Global {
+        let sp = p.peek_span()
+        let name = p.expect_global()?
+        let .Some(id) = p.dbg_type_map.get_cloned(name) else {
+            fail IrError { code: "E_PARSE", message: "unknown debug type `@$name`", span: .Some(sp) }
+        }
+        return .Named { id }
+    }
+    .Primitive { ty: p.parse_type()? }
+}
+
+pub fn Parser.parse_fconst_bits(mut p: Parser, ty: IrType) -> u64 fails { IrError } {
+    let sp = p.peek_span()
+    let text = match p.tokens[p.pos].kind {
+        .FloatLit { text } => { let s = text.clone(); p.pos += 1; s }
+        .IntLit { text, negative } => { let s = if negative { "-$text" } else { text.clone() }; p.pos += 1; s }
+        .Ident { text } => {
+            if text == "inf" || text == "nan" || text == "NaN" { let s = text.clone(); p.pos += 1; s }
+            else { fail IrError { code: "E_PARSE", message: "expected float literal", span: .Some(sp) } }
+        }
+        _ => fail IrError { code: "E_PARSE", message: "expected float literal", span: .Some(sp) }
+    }
+    if text == "inf" { return if ty is .F32 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 } }
+    if text == "-inf" { return if ty is .F32 { 0xff80_0000u64 } else { 0xfff0_0000_0000_0000u64 } }
+    if text == "nan" || text == "NaN" { return if ty is .F32 { 0x7fc0_0000u64 } else { 0x7ff8_0000_0000_0000u64 } }
+    if text == "-nan" || text == "-NaN" { return if ty is .F32 { 0xffc0_0000u64 } else { 0xfff8_0000_0000_0000u64 } }
+    let val = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => fail IrError { code: "E_PARSE", message: "invalid float literal `$text`", span: .Some(sp) }
+    }
+    if ty is .F32 { val.to_f32().to_bits().to_u64() } else { val.to_bits() }
+}
+
+pub fn Parser.parse_mem_attrs(mut p: Parser) -> MemAttrs fails { IrError } {
+    let attrs = MemAttrs {}
+    if !(p.tokens[p.pos].kind is .LBracket) { return attrs }
+    p.pos += 1
+    while !(p.tokens[p.pos].kind is .RBracket) {
+        let sp = p.peek_span()
+        let key = p.expect_ident("memory attribute")?
+        if key == "align" { p.expect_eq()?; attrs.align = p.parse_u64_lit()?.to_u32() }
+        else if key == "volatile" { attrs.volatile = true }
+        else if key == "readonly" { attrs.readonly = true }
+        else if key == "nonnull" { attrs.nonnull = true }
+        else if key == "region" { p.expect_eq()?; attrs.alias_region = .Some(p.parse_u64_lit()?.to_u32()) }
+        else if key == "range" {
+            p.expect_eq()?
+            let lo = p.parse_i128_lit()?
+            if !(p.tokens[p.pos].kind is .DotDot) { fail IrError { code: "E_PARSE", message: "expected `..` in range attribute", span: .Some(p.peek_span()) } }
+            p.pos += 1
+            let hi = p.parse_i128_lit()?
+            attrs.range_lo = .Some(lo)
+            attrs.range_hi = .Some(hi)
+        } else if key == "tbaa" {
+            p.expect_eq()?
+            let tname = p.expect_global()?
+            let .Some(tid) = p.tbaa_map.get_cloned(tname) else {
+                fail IrError { code: "E_PARSE", message: "unknown tbaa node `@$tname`", span: .Some(sp) }
+            }
+            attrs.tbaa = .Some(tid)
+        } else {
+            fail IrError { code: "E_PARSE", message: "unknown memory attribute `$key`", span: .Some(sp) }
+        }
+        if p.tokens[p.pos].kind is .Comma { p.pos += 1 } else { break }
+    }
+    p.expect_rbracket()?
+    attrs
+}

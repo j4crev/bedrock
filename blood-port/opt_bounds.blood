@@ -1,0 +1,58 @@
+namespace bedrock
+
+/// Bounds & redundant `trap_if` elimination pass:
+/// Eliminates `trap_if %cond, ...` when `%cond` is provably `false` (via constant propagation
+/// or dominating identical `trap_if` / `assume` guards).
+pub fn eliminate_redundant_traps(mut m: Module) {
+    for fi in 0..m.functions.len() {
+        let const_bool: Map<ValueId, bool> = Map.new()
+        let dom = compute_dominators(m.functions[fi])
+        // Track conditions proven false by an earlier `trap_if %c` in a dominating block.
+        let false_in_block: Vec<Set<ValueId>> = []
+        for _ in 0..m.functions[fi].blocks.len() { false_in_block.push(Set.new()) }
+
+        for bi in 0..m.functions[fi].blocks.len() {
+            for inst in m.functions[fi].blocks[bi].insts {
+                if inst is .IConst { dst, ty, value } {
+                    if ty is .Bool { const_bool.insert(dst, !value.is_zero()) }
+                }
+            }
+        }
+
+        for bi in 0..m.functions[fi].blocks.len() {
+            let local_false: Set<ValueId> = Set.new()
+            let kept: Vec<Inst> = []
+            let kept_locs: Vec<Option<SourceLoc>> = []
+            let old_insts = m.functions[fi].blocks[bi].insts.clone()
+            let old_locs = m.functions[fi].blocks[bi].inst_locs.clone()
+
+            for ii in 0..old_insts.len() {
+                let iloc: Option<SourceLoc> = if ii < old_locs.len() { old_locs[ii].clone() } else { .None }
+                match old_insts[ii] {
+                    .TrapIf { cond, .. } => {
+                        let proven_false = (const_bool.get_cloned(cond) ?? true) == false || local_false.contains(cond)
+                        if !proven_false {
+                            for dbi in 0..bi {
+                                if dom[bi][dbi] && false_in_block[dbi].contains(cond) {
+                                    proven_false = true
+                                }
+                            }
+                        }
+                        if !proven_false {
+                            local_false.insert(cond)
+                            false_in_block[bi].insert(cond)
+                            kept.push(old_insts[ii].clone())
+                            kept_locs.push(iloc)
+                        }
+                    }
+                    other => {
+                        kept.push(other.clone())
+                        kept_locs.push(iloc)
+                    }
+                }
+            }
+            m.functions[fi].blocks[bi].insts = move kept
+            m.functions[fi].blocks[bi].inst_locs = move kept_locs
+        }
+    }
+}

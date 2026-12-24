@@ -1,0 +1,196 @@
+namespace bedrock
+
+priv fn eval_int_bin(op: IntBinOp, ty: IrType, a: Int128, b: Int128) -> Option<Int128> {
+    if !ty.is_int() && !(ty is .Bool) { return .None }
+    let bits = ty.bit_width()
+    let signed = ty.is_signed_int()
+    let raw: Option<Int128> = match op {
+        .Add => .Some(a.wrapping_add(b))
+        .Sub => .Some(a.wrapping_sub(b))
+        .Mul => .Some(a.wrapping_mul(b))
+        .And => .Some(a.bit_and(b))
+        .Or => .Some(a.bit_or(b))
+        .Xor => .Some(a.bit_xor(b))
+        .Shl => if b.hi == 0 && b.lo < bits { .Some(a.shl(b.lo)) } else { .None }
+        .UShr => if b.hi == 0 && b.lo < bits { .Some(a.truncate_bits(bits, false).ushr(b.lo)) } else { .None }
+        .SShr => if b.hi == 0 && b.lo < bits { .Some(a.sshr(b.lo)) } else { .None }
+        _ => .None
+    }
+    if raw is .Some(v) {
+        if ty is .Bool { .Some(if (v.lo & 1u64) != 0 { Int128.one() } else { Int128.zero() }) }
+        else { .Some(v.truncate_bits(bits, signed)) }
+    } else { .None }
+}
+
+priv fn eval_icmp(op: IcmpOp, ty: IrType, a: Int128, b: Int128) -> bool {
+    let bits = ty.bit_width()
+    let au = a.truncate_bits(bits, false)
+    let bu = b.truncate_bits(bits, false)
+    let as_ = a.truncate_bits(bits, true)
+    let bs_ = b.truncate_bits(bits, true)
+    match op {
+        .Eq => au == bu
+        .Ne => au != bu
+        .Ult => au.cmp_u(bu) is .Less
+        .Ule => !(au.cmp_u(bu) is .Greater)
+        .Ugt => au.cmp_u(bu) is .Greater
+        .Uge => !(au.cmp_u(bu) is .Less)
+        .Slt => as_.cmp_s(bs_) is .Less
+        .Sle => !(as_.cmp_s(bs_) is .Greater)
+        .Sgt => as_.cmp_s(bs_) is .Greater
+        .Sge => !(as_.cmp_s(bs_) is .Less)
+    }
+}
+
+priv fn is_pure_inst(inst: Inst) -> bool {
+    match inst {
+        .IConst { .. } | .FConst { .. } | .Icmp { .. } | .Fcmp { .. }
+        | .Select { .. } | .IntCast { .. } | .IntToFloat { .. }
+        | .FpExt { .. } | .FpTrunc { .. } | .Bitcast { .. }
+        | .PtrToInt { .. } | .IntToPtr { .. } | .Bswap { .. }
+        | .Popcnt { .. } | .Ctz { .. } | .Clz { .. }
+        | .VSplat { .. } | .VScale { .. } | .VBitmask { .. }
+        | .VExtract { .. } | .VInsert { .. } | .VShuffle { .. } | .VSelect { .. }
+        | .DataAddr { .. } | .FuncAddr { .. } | .TailFuncAddr { .. } | .PtrAdd { .. }
+        | .FloatUnary { .. } | .FloatBin { .. } | .Fma { .. } | .VReduceAdd { .. }
+        | .HalfConvert { .. } => true
+        .IntBin { op, .. } => match op {
+            .SDiv | .UDiv | .SRem | .URem | .Shl | .UShr | .SShr => false
+            _ => true
+        }
+        _ => false
+    }
+}
+
+priv fn const_fold_and_dce(mut m: Module) {
+    for fi in 0..m.functions.len() {
+        let iconsts: Map<ValueId, Int128> = Map.new()
+
+        for bi in 0..m.functions[fi].blocks.len() {
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                let replacement: Option<Inst> = match m.functions[fi].blocks[bi].insts[ii] {
+                    .IConst { dst, value, .. } => { iconsts.insert(dst, value); .None }
+                    .IntBin { dst, op, lhs, rhs, .. } => {
+                        let lo = iconsts.get_cloned(lhs)
+                        let ro = iconsts.get_cloned(rhs)
+                        let ty = m.functions[fi].value_types[dst.id.to_u64()]
+                        if lo is .Some(a) {
+                            if ro is .Some(b) {
+                                if eval_int_bin(op, ty, a, b) is .Some(res) {
+                                    iconsts.insert(dst, res)
+                                    .Some(.IConst { dst, ty, value: res })
+                                } else { .None }
+                            } else { .None }
+                        } else { .None }
+                    }
+                    .Icmp { dst, op, lhs, rhs } => {
+                        let lo = iconsts.get_cloned(lhs)
+                        let ro = iconsts.get_cloned(rhs)
+                        let lty = m.functions[fi].value_types[lhs.id.to_u64()]
+                        if !lty.is_vec() {
+                            if lo is .Some(a) {
+                                if ro is .Some(b) {
+                                    let res = if eval_icmp(op, lty, a, b) { Int128.one() } else { Int128.zero() }
+                                    iconsts.insert(dst, res)
+                                    .Some(.IConst { dst, ty: .Bool, value: res })
+                                } else { .None }
+                            } else { .None }
+                        } else { .None }
+                    }
+                    .IntCast { dst, op, dst_ty, src } => {
+                        if iconsts.get_cloned(src) is .Some(v) {
+                            let st = m.functions[fi].value_types[src.id.to_u64()]
+                            let res: Int128 = match op {
+                                .ZExt => v.truncate_bits(st.bit_width(), false).truncate_bits(dst_ty.bit_width(), dst_ty.is_signed_int())
+                                .SExt => v.truncate_bits(st.bit_width(), true).truncate_bits(dst_ty.bit_width(), dst_ty.is_signed_int())
+                                .Trunc => v.truncate_bits(dst_ty.bit_width(), dst_ty.is_signed_int())
+                            }
+                            iconsts.insert(dst, res)
+                            .Some(.IConst { dst, ty: dst_ty, value: res })
+                        } else { .None }
+                    }
+                    .Select { dst, cond, on_true, on_false } => {
+                        if iconsts.get_cloned(cond) is .Some(cv) {
+                            let chosen = if !cv.is_zero() { on_true } else { on_false }
+                            if iconsts.get_cloned(chosen) is .Some(val) {
+                                let ty = m.functions[fi].value_types[dst.id.to_u64()]
+                                iconsts.insert(dst, val)
+                                .Some(.IConst { dst, ty, value: val })
+                            } else { .None }
+                        } else { .None }
+                    }
+                    _ => .None
+                }
+                if replacement is .Some(new_inst) {
+                    m.functions[fi].blocks[bi].insts[ii] = new_inst
+                }
+            }
+
+            let folded_term: Option<Term> = match m.functions[fi].blocks[bi].term {
+                .BrIf { cond, then_target, else_target, loop_hint } => {
+                    if iconsts.get_cloned(cond) is .Some(cv) {
+                        if !cv.is_zero() { .Some(.Br { target: then_target.clone(), loop_hint }) }
+                        else { .Some(.Br { target: else_target.clone(), loop_hint }) }
+                    } else { .None }
+                }
+                _ => .None
+            }
+            if folded_term is .Some(nt) { m.functions[fi].blocks[bi].term = nt }
+        }
+
+        // Iterative pure DCE.
+        let nvals = m.functions[fi].value_types.len()
+        let changed = true
+        while changed {
+            changed = false
+            let used: Vec<bool> = []
+            for _ in 0..nvals { used.push(false) }
+            for bi in 0..m.functions[fi].blocks.len() {
+                for inst in m.functions[fi].blocks[bi].insts {
+                    for u in inst_uses(inst) { used[u.id.to_u64()] = true }
+                }
+                for u in term_uses(m.functions[fi].blocks[bi].term) { used[u.id.to_u64()] = true }
+            }
+            for dv in m.functions[fi].debug_vars { used[dv.val.id.to_u64()] = true }
+
+            for bi in 0..m.functions[fi].blocks.len() {
+                let kept: Vec<Inst> = []
+                let kept_locs: Vec<Option<SourceLoc>> = []
+                for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                    let inst = m.functions[fi].blocks[bi].insts[ii]
+                    let drop_it = if is_pure_inst(inst) {
+                        let res = inst_results(inst)
+                        res.len() == 1 && !used[res[0].id.to_u64()]
+                    } else { false }
+                    if drop_it {
+                        changed = true
+                    } else {
+                        kept.push(inst.clone())
+                        let loc: Option<SourceLoc> = if ii < m.functions[fi].blocks[bi].inst_locs.len() { m.functions[fi].blocks[bi].inst_locs[ii].clone() } else { .None }
+                        kept_locs.push(loc)
+                    }
+                }
+                m.functions[fi].blocks[bi].insts = move kept
+                m.functions[fi].blocks[bi].inst_locs = move kept_locs
+            }
+        }
+    }
+}
+
+/// Lowers High-IR ops (`soa_*`, `stream_*`, `region_*`) without running full optimization passes
+/// (required before LLVM emission even at `-O0`).
+pub fn lower_high_ir_module(mut m: Module) {
+    lower_soa_module(mut m)
+    lower_streams_module(mut m)
+    lower_regions_module(mut m)
+}
+
+/// Runs the full `bedrock-opt` pipeline: High-IR lowering, inlining, constant folding,
+/// redundant trap elimination, and dead-code elimination.
+pub fn optimize_module(mut m: Module) {
+    lower_high_ir_module(mut m)
+    inline_module(mut m)
+    const_fold_and_dce(mut m)
+    eliminate_redundant_traps(mut m)
+    const_fold_and_dce(mut m)
+}

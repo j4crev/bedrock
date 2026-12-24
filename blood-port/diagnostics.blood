@@ -1,0 +1,39 @@
+namespace bedrock
+
+@derive(std.Json, Eq, Show)
+pub struct JsonDiagnostic {
+    pub severity: str
+    pub code: str
+    pub message: str
+    pub file: str
+    pub line: u32
+    pub col: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiagnosticsEnvelope {
+    pub ok: bool
+    pub diagnostics: Vec<JsonDiagnostic>
+}
+
+pub fn errors_to_json(file: str, errs: Vec<IrError>) -> str {
+    let diags: Vec<JsonDiagnostic> = []
+    for e in errs {
+        let line: u32 = if e.span is .Some(sp) { sp.line } else { 0u32 }
+        let col: u32 = if e.span is .Some(sp) { sp.col } else { 0u32 }
+        diags.push(JsonDiagnostic {
+            severity: "error",
+            code: e.code.clone(),
+            message: e.message.clone(),
+            file: file.clone(),
+            line,
+            col,
+        })
+    }
+    let env = DiagnosticsEnvelope { ok: diags.is_empty(), diagnostics: move diags }
+    std.json.encode<DiagnosticsEnvelope>(env)
+}
+
+pub fn single_error_json(file: str, err: IrError) -> str {
+    errors_to_json(file, [err.clone()])
+}

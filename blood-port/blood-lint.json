@@ -1,0 +1,3 @@
+{
+  "allow": ["unwired_export", "large_copy_struct"]
+}

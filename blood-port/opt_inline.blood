@@ -1,0 +1,210 @@
+namespace bedrock
+
+priv fn remap_val(vmap: Map<ValueId, ValueId>, v: ValueId) -> ValueId {
+    vmap.get_cloned(v) ?? v
+}
+
+priv fn remap_vals(vmap: Map<ValueId, ValueId>, vs: Vec<ValueId>) -> Vec<ValueId> {
+    let out: Vec<ValueId> = []
+    for v in vs { out.push(remap_val(vmap, v)) }
+    out
+}
+
+priv fn remap_branch(bmap: Map<BlockId, BlockId>, vmap: Map<ValueId, ValueId>, t: BranchTarget) -> BranchTarget {
+    BranchTarget { block: bmap.get_cloned(t.block) ?? t.block, args: remap_vals(vmap, t.args) }
+}
+
+priv fn remap_inst(vmap: Map<ValueId, ValueId>, inst: Inst) -> Inst {
+    match inst {
+        .IConst { dst, ty, value } => .IConst { dst: remap_val(vmap, dst), ty, value }
+        .FConst { dst, ty, bits } => .FConst { dst: remap_val(vmap, dst), ty, bits }
+        .IntBin { dst, op, lhs, rhs, flags } => .IntBin { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), flags }
+        .IntOverflow { dst_val, dst_ovf, op, lhs, rhs } => .IntOverflow { dst_val: remap_val(vmap, dst_val), dst_ovf: remap_val(vmap, dst_ovf), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs) }
+        .FloatUnary { dst, op, val, fmf } => .FloatUnary { dst: remap_val(vmap, dst), op, val: remap_val(vmap, val), fmf }
+        .FloatBin { dst, op, lhs, rhs, fmf } => .FloatBin { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), fmf }
+        .Fma { dst, a, b, c, fmf } => .Fma { dst: remap_val(vmap, dst), a: remap_val(vmap, a), b: remap_val(vmap, b), c: remap_val(vmap, c), fmf }
+        .VReduceAdd { dst, val, fmf } => .VReduceAdd { dst: remap_val(vmap, dst), val: remap_val(vmap, val), fmf }
+        .HalfConvert { dst, op, val } => .HalfConvert { dst: remap_val(vmap, dst), op, val: remap_val(vmap, val) }
+        .Icmp { dst, op, lhs, rhs } => .Icmp { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs) }
+        .Fcmp { dst, op, lhs, rhs, fmf } => .Fcmp { dst: remap_val(vmap, dst), op, lhs: remap_val(vmap, lhs), rhs: remap_val(vmap, rhs), fmf }
+        .Select { dst, cond, on_true, on_false } => .Select { dst: remap_val(vmap, dst), cond: remap_val(vmap, cond), on_true: remap_val(vmap, on_true), on_false: remap_val(vmap, on_false) }
+        .IntCast { dst, op, dst_ty, src } => .IntCast { dst: remap_val(vmap, dst), op, dst_ty, src: remap_val(vmap, src) }
+        .IntToFloat { dst, dst_ty, src, signed } => .IntToFloat { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src), signed }
+        .FloatToInt { dst, dst_ty, src, signed } => .FloatToInt { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src), signed }
+        .FpExt { dst, dst_ty, src } => .FpExt { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src) }
+        .FpTrunc { dst, dst_ty, src } => .FpTrunc { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src) }
+        .Bitcast { dst, dst_ty, src } => .Bitcast { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src) }
+        .PtrToInt { dst, dst_ty, src } => .PtrToInt { dst: remap_val(vmap, dst), dst_ty, src: remap_val(vmap, src) }
+        .IntToPtr { dst, src } => .IntToPtr { dst: remap_val(vmap, dst), src: remap_val(vmap, src) }
+        .Bswap { dst, src } => .Bswap { dst: remap_val(vmap, dst), src: remap_val(vmap, src) }
+        .Popcnt { dst, src } => .Popcnt { dst: remap_val(vmap, dst), src: remap_val(vmap, src) }
+        .Ctz { dst, src } => .Ctz { dst: remap_val(vmap, dst), src: remap_val(vmap, src) }
+        .Clz { dst, src } => .Clz { dst: remap_val(vmap, dst), src: remap_val(vmap, src) }
+        .VSplat { dst, dst_ty, val } => .VSplat { dst: remap_val(vmap, dst), dst_ty, val: remap_val(vmap, val) }
+        .VScale { dst, dst_ty } => .VScale { dst: remap_val(vmap, dst), dst_ty }
+        .VBitmask { dst, val } => .VBitmask { dst: remap_val(vmap, dst), val: remap_val(vmap, val) }
+        .VExtract { dst, vec, lane } => .VExtract { dst: remap_val(vmap, dst), vec: remap_val(vmap, vec), lane }
+        .VInsert { dst, vec, val, lane } => .VInsert { dst: remap_val(vmap, dst), vec: remap_val(vmap, vec), val: remap_val(vmap, val), lane }
+        .VShuffle { dst, a, b, lanes } => .VShuffle { dst: remap_val(vmap, dst), a: remap_val(vmap, a), b: remap_val(vmap, b), lanes: lanes.clone() }
+        .VSelect { dst, mask, on_true, on_false } => .VSelect { dst: remap_val(vmap, dst), mask: remap_val(vmap, mask), on_true: remap_val(vmap, on_true), on_false: remap_val(vmap, on_false) }
+        .StackAlloc { dst, size, align } => .StackAlloc { dst: remap_val(vmap, dst), size, align }
+        .DataAddr { dst, data } => .DataAddr { dst: remap_val(vmap, dst), data }
+        .FuncAddr { dst, callee } => .FuncAddr { dst: remap_val(vmap, dst), callee }
+        .TailFuncAddr { dst, func } => .TailFuncAddr { dst: remap_val(vmap, dst), func }
+        .PtrAdd { dst, base, offset, inbounds } => .PtrAdd { dst: remap_val(vmap, dst), base: remap_val(vmap, base), offset: remap_val(vmap, offset), inbounds }
+        .Load { dst, ty, addr, attrs } => .Load { dst: remap_val(vmap, dst), ty, addr: remap_val(vmap, addr), attrs }
+        .Store { ty, addr, val, attrs } => .Store { ty, addr: remap_val(vmap, addr), val: remap_val(vmap, val), attrs }
+        .Memcpy { dst, src, len } => .Memcpy { dst: remap_val(vmap, dst), src: remap_val(vmap, src), len: remap_val(vmap, len) }
+        .Memmove { dst, src, len } => .Memmove { dst: remap_val(vmap, dst), src: remap_val(vmap, src), len: remap_val(vmap, len) }
+        .Memset { dst, val, len } => .Memset { dst: remap_val(vmap, dst), val: remap_val(vmap, val), len: remap_val(vmap, len) }
+        .AtomicLoad { dst, ty, addr, order } => .AtomicLoad { dst: remap_val(vmap, dst), ty, addr: remap_val(vmap, addr), order }
+        .AtomicStore { ty, addr, val, order } => .AtomicStore { ty, addr: remap_val(vmap, addr), val: remap_val(vmap, val), order }
+        .AtomicRmw { dst, op, addr, val, order } => .AtomicRmw { dst: remap_val(vmap, dst), op, addr: remap_val(vmap, addr), val: remap_val(vmap, val), order }
+        .AtomicCmpxchg { dst_old, dst_ok, addr, expected, desired, success, failure } => .AtomicCmpxchg {
+            dst_old: remap_val(vmap, dst_old), dst_ok: remap_val(vmap, dst_ok),
+            addr: remap_val(vmap, addr), expected: remap_val(vmap, expected), desired: remap_val(vmap, desired),
+            success, failure,
+        }
+        .Fence { order } => .Fence { order }
+        .Call { dsts, callee, args, arg_attrs } => .Call { dsts: remap_vals(vmap, dsts), callee, args: remap_vals(vmap, args), arg_attrs: arg_attrs.clone() }
+        .CallIndirect { dsts, callee_ptr, param_tys, param_attrs, ret_tys, args } => .CallIndirect {
+            dsts: remap_vals(vmap, dsts), callee_ptr: remap_val(vmap, callee_ptr),
+            param_tys: param_tys.clone(), param_attrs: param_attrs.clone(), ret_tys: ret_tys.clone(),
+            args: remap_vals(vmap, args),
+        }
+        .TrapIf { cond, msg, loc } => .TrapIf { cond: remap_val(vmap, cond), msg: msg.clone(), loc: loc.clone() }
+        .Assume { cond } => .Assume { cond: remap_val(vmap, cond) }
+        .InlineAsm { dsts, template, constraints, args, ret_tys, side_effects, align_stack, intel_dialect } => .InlineAsm {
+            dsts: remap_vals(vmap, dsts), template: template.clone(), constraints: constraints.clone(),
+            args: remap_vals(vmap, args), ret_tys: ret_tys.clone(), side_effects, align_stack, intel_dialect,
+        }
+        other => other.clone()
+    }
+}
+
+priv fn is_inline_eligible(callee: Function) -> bool {
+    if callee.is_tail || (callee.attrs.inline is .NoInline) { return false }
+    if !callee.param_attrs.is_empty() {
+        for pa in callee.param_attrs {
+            if pa is .Some(a) {
+                if (a is .ByVal) || (a is .SRet) { return false }
+            }
+        }
+    }
+    let total_insts: u64 = 0
+    for b in callee.blocks {
+        total_insts += b.insts.len()
+        for inst in b.insts {
+            if (inst is .StackAlloc) || (inst is .RegionEnter) || (inst is .InlineAsm) { return false }
+        }
+    }
+    if callee.attrs.inline is .AlwaysInline { return total_insts <= 256 }
+    total_insts <= 24 && callee.blocks.len() <= 4
+}
+
+/// Cost-guided function inliner (respects `noinline`/`alwaysinline`, avoids self-recursion).
+pub fn inline_module(mut m: Module) {
+    let seq: u32 = 0
+    for fi in 0..m.functions.len() {
+        let inlines_done: u32 = 0
+        let bi: u64 = 0
+        while bi < m.functions[fi].blocks.len() && inlines_done < 8 {
+            let call_pos: Option<u64> = for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                if m.functions[fi].blocks[bi].insts[ii] is .Call { callee, .. } {
+                    if callee is .Func { id } {
+                        if id.id.to_u64() != fi && is_inline_eligible(m.functions[id.id.to_u64()]) {
+                            break .Some(ii)
+                        }
+                    }
+                }
+            } else { .None }
+
+            let .Some(ci) = call_pos else { bi += 1; continue }
+            let (call_dsts, callee_id, call_args) = match m.functions[fi].blocks[bi].insts[ci] {
+                .Call { dsts, callee, args, .. } => {
+                    let cid = match callee { .Func { id } => id, _ => FuncId { id: 0 } }
+                    (dsts.clone(), cid, args.clone())
+                }
+                _ => { bi += 1; continue }
+            }
+
+            let callee = m.functions[callee_id.id.to_u64()].clone()
+            // Split caller block at `ci`.
+            let prefix_i: Vec<Inst> = []
+            let prefix_l: Vec<Option<SourceLoc>> = []
+            let suffix_i: Vec<Inst> = []
+            let suffix_l: Vec<Option<SourceLoc>> = []
+            for ii in 0..m.functions[fi].blocks[bi].insts.len() {
+                let iloc: Option<SourceLoc> = if ii < m.functions[fi].blocks[bi].inst_locs.len() { m.functions[fi].blocks[bi].inst_locs[ii].clone() } else { .None }
+                if ii < ci { prefix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); prefix_l.push(iloc) }
+                else if ii > ci { suffix_i.push(m.functions[fi].blocks[bi].insts[ii].clone()); suffix_l.push(iloc) }
+            }
+            let orig_term = m.functions[fi].blocks[bi].term.clone()
+            let orig_tloc = m.functions[fi].blocks[bi].term_loc.clone()
+
+            let cont_bb = m.functions[fi].add_block("inl_cont_${seq}")
+            m.functions[fi].blocks[cont_bb.id.to_u64()].params = call_dsts.clone()
+            m.functions[fi].blocks[cont_bb.id.to_u64()].insts = move suffix_i
+            m.functions[fi].blocks[cont_bb.id.to_u64()].inst_locs = move suffix_l
+            m.functions[fi].blocks[cont_bb.id.to_u64()].term = move orig_term
+            m.functions[fi].blocks[cont_bb.id.to_u64()].term_loc = move orig_tloc
+
+            // Map callee values & blocks into caller.
+            let vmap: Map<ValueId, ValueId> = Map.new()
+            for pi in 0..callee.params.len() {
+                vmap.insert(callee.params[pi], call_args[pi])
+            }
+            for vi in 0..callee.value_types.len() {
+                let cv = ValueId { id: vi.to_u32() }
+                if !vmap.contains(cv) {
+                    let nv = m.functions[fi].alloc_value(callee.value_types[vi])
+                    vmap.insert(cv, nv)
+                }
+            }
+            let bmap: Map<BlockId, BlockId> = Map.new()
+            for cbi in 0..callee.blocks.len() {
+                let nb = m.functions[fi].add_block("inl_${seq}_${callee.blocks[cbi].name}")
+                bmap.insert(BlockId { id: cbi.to_u32() }, nb)
+            }
+            seq += 1
+
+            let entry_nb = bmap.get_cloned(BlockId { id: 0 }) ?? cont_bb
+            m.functions[fi].blocks[bi].insts = move prefix_i
+            m.functions[fi].blocks[bi].inst_locs = move prefix_l
+            m.functions[fi].blocks[bi].term = .Br { target: BranchTarget { block: entry_nb, args: [] }, loop_hint: LoopHint {} }
+
+            for cbi in 0..callee.blocks.len() {
+                let nb = bmap.get_cloned(BlockId { id: cbi.to_u32() }) ?? cont_bb
+                let nbi = nb.id.to_u64()
+                m.functions[fi].blocks[nbi].params = remap_vals(vmap, callee.blocks[cbi].params)
+                for ii in 0..callee.blocks[cbi].insts.len() {
+                    m.functions[fi].blocks[nbi].insts.push(remap_inst(vmap, callee.blocks[cbi].insts[ii]))
+                    let loc: Option<SourceLoc> = if ii < callee.blocks[cbi].inst_locs.len() { callee.blocks[cbi].inst_locs[ii].clone() } else { .None }
+                    m.functions[fi].blocks[nbi].inst_locs.push(loc)
+                }
+                let new_term: Term = match callee.blocks[cbi].term {
+                    .Ret { values } => {
+                        let rvals = if call_dsts.is_empty() { [] } else { remap_vals(vmap, values) }
+                        .Br { target: BranchTarget { block: cont_bb, args: move rvals }, loop_hint: LoopHint {} }
+                    }
+                    .Br { target, loop_hint } => .Br { target: remap_branch(bmap, vmap, target), loop_hint }
+                    .BrIf { cond, then_target, else_target, loop_hint } => .BrIf {
+                        cond: remap_val(vmap, cond),
+                        then_target: remap_branch(bmap, vmap, then_target),
+                        else_target: remap_branch(bmap, vmap, else_target),
+                        loop_hint,
+                    }
+                    .Switch { scrutinee, default_target, cases } => {
+                        let ncases: Vec<SwitchCase> = []
+                        for c in cases { ncases.push(SwitchCase { value: c.value, target: remap_branch(bmap, vmap, c.target) }) }
+                        .Switch { scrutinee: remap_val(vmap, scrutinee), default_target: remap_branch(bmap, vmap, default_target), cases: move ncases }
+                    }
+                    .Trap { msg, loc } => .Trap { msg: msg.clone(), loc: loc.clone() }
+                    _ => .Unreachable
+                }
+                m.functions[fi].blocks[nbi].term = move new_term
+            }
+            inlines_done += 1
+        }
+    }
+}

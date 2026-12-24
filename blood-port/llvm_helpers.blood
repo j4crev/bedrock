@@ -1,0 +1,238 @@
+namespace bedrock
+
+pub fn llvm_ty(t: IrType) -> str {
+    match t {
+        .Void => "void"
+        .Bool => "i1"
+        .I8 | .U8 => "i8"
+        .I16 | .U16 => "i16"
+        .I32 | .U32 => "i32"
+        .I64 | .U64 => "i64"
+        .I128 | .U128 => "i128"
+        .F32 => "float"
+        .F64 => "double"
+        .Ptr | .Soa { .. } | .Region => "ptr"
+        .V16U8 => "<16 x i8>"
+        .V32U8 => "<32 x i8>"
+        .V64U8 => "<64 x i8>"
+        .V8I16 | .V8U16 => "<8 x i16>"
+        .V4I32 => "<4 x i32>"
+        .V8I32 => "<8 x i32>"
+        .V16I32 => "<16 x i32>"
+        .V2I64 => "<2 x i64>"
+        .V4I64 => "<4 x i64>"
+        .V4F32 => "<4 x float>"
+        .V8F32 => "<8 x float>"
+        .V16F32 => "<16 x float>"
+        .V2F64 => "<2 x double>"
+        .V4F64 => "<4 x double>"
+        .NxV16U8 => "<vscale x 16 x i8>"
+        .NxV8I16 | .NxV8U16 => "<vscale x 8 x i16>"
+        .NxV4I32 => "<vscale x 4 x i32>"
+        .NxV2I64 => "<vscale x 2 x i64>"
+        .NxV4F32 => "<vscale x 4 x float>"
+        .NxV2F64 => "<vscale x 2 x double>"
+        .Stream { .. } => "ptr"
+    }
+}
+
+pub fn llvm_intrinsic_ty_suffix(t: IrType) -> str {
+    match t {
+        .Bool => "i1"
+        .I8 | .U8 => "i8"
+        .I16 | .U16 => "i16"
+        .I32 | .U32 => "i32"
+        .I64 | .U64 => "i64"
+        .I128 | .U128 => "i128"
+        .F32 => "f32"
+        .F64 => "f64"
+        .V16U8 => "v16i8"
+        .V32U8 => "v32i8"
+        .V64U8 => "v64i8"
+        .V8I16 | .V8U16 => "v8i16"
+        .V4I32 => "v4i32"
+        .V8I32 => "v8i32"
+        .V16I32 => "v16i32"
+        .V2I64 => "v2i64"
+        .V4I64 => "v4i64"
+        .V4F32 => "v4f32"
+        .V8F32 => "v8f32"
+        .V16F32 => "v16f32"
+        .V2F64 => "v2f64"
+        .V4F64 => "v4f64"
+        .NxV16U8 => "nxv16i8"
+        .NxV8I16 | .NxV8U16 => "nxv8i16"
+        .NxV4I32 => "nxv4i32"
+        .NxV2I64 => "nxv2i64"
+        .NxV4F32 => "nxv4f32"
+        .NxV2F64 => "nxv2f64"
+        _ => "i64"
+    }
+}
+
+pub fn llvm_ret_ty(rets: Vec<IrType>) -> str {
+    if rets.is_empty() { return "void" }
+    if rets.len() == 1 { return llvm_ty(rets[0]) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{ ")
+    for i in 0..rets.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(llvm_ty(rets[i]))
+    }
+    out.push_str(" }")
+    out.to_str() ?? "void"
+}
+
+pub fn push_llvm_param_attr(mut out: std.bytes.Bytes, attr: ParamAttr) {
+    match attr {
+        .ByVal { size, align } => {
+            out.push_str(" byval(["); out.push_u64(size.to_u64()); out.push_str(" x i8]) align "); out.push_u64(align.to_u64())
+        }
+        .SRet { size, align } => {
+            out.push_str(" sret(["); out.push_u64(size.to_u64()); out.push_str(" x i8]) align "); out.push_u64(align.to_u64())
+        }
+        .NoAlias { readonly, nonnull, deref } => {
+            out.push_str(" noalias")
+            if readonly { out.push_str(" readonly") }
+            if nonnull { out.push_str(" nonnull") }
+            if deref is .Some(d) { out.push_str(" dereferenceable("); out.push_u64(d.to_u64()); out.push_byte(')') }
+        }
+        .NoUndef => out.push_str(" noundef")
+    }
+}
+
+pub fn push_llvm_fn_attrs(mut out: std.bytes.Bytes, attrs: FnAttrs) {
+    match attrs.memory {
+        .None => out.push_str(" memory(none)")
+        .Read => out.push_str(" memory(read)")
+        .ArgMemRead => out.push_str(" memory(argmem: read)")
+        .ArgMemReadWrite => out.push_str(" memory(argmem: readwrite)")
+        .Default => {}
+    }
+    if attrs.willreturn { out.push_str(" willreturn") }
+    if attrs.speculatable { out.push_str(" speculatable") }
+    match attrs.inline {
+        .NoInline => out.push_str(" noinline")
+        .AlwaysInline => out.push_str(" alwaysinline")
+        .Default => {}
+    }
+    if attrs.cold { out.push_str(" cold") }
+}
+
+pub fn llvm_icmp_pred(op: IcmpOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Slt => "slt"
+        .Sle => "sle"
+        .Sgt => "sgt"
+        .Sge => "sge"
+        .Ult => "ult"
+        .Ule => "ule"
+        .Ugt => "ugt"
+        .Uge => "uge"
+    }
+}
+
+pub fn llvm_fcmp_pred(op: FcmpOp) -> str {
+    match op {
+        .Eq => "oeq"
+        .Ne => "une"
+        .Lt => "olt"
+        .Le => "ole"
+        .Gt => "ogt"
+        .Ge => "oge"
+    }
+}
+
+pub fn llvm_int_bin_op(op: IntBinOp) -> str {
+    match op {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .SDiv => "sdiv"
+        .UDiv => "udiv"
+        .SRem => "srem"
+        .URem => "urem"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Shl => "shl"
+        .UShr => "lshr"
+        .SShr => "ashr"
+        .Rotl => "fshl"
+        .Rotr => "fshr"
+    }
+}
+
+pub fn push_hex_u64_16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let shift: u64 = 60
+    loop (i: u64 = 0) {
+        if i >= 16 { break }
+        let nib = ((v >> (shift - i * 4u64)) & 15u64).to_u8()
+        let ch: u8 = if nib < 10 { '0' + nib } else { 'A' + (nib - 10u8) }
+        out.push_byte(ch)
+        continue(i + 1)
+    }
+}
+
+pub fn push_llvm_c_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str("c\"")
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x20u8 && b <= 0x7eu8 && b != '"' && b != '\\' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('\\')
+            let hi = (b >> 4u8) & 15u8
+            let lo = b & 15u8
+            let hch: u8 = if hi < 10 { '0' + hi } else { 'A' + (hi - 10u8) }
+            let lch: u8 = if lo < 10 { '0' + lo } else { 'A' + (lo - 10u8) }
+            out.push_byte(hch)
+            out.push_byte(lch)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn push_llvm_iconst(mut out: std.bytes.Bytes, ty: IrType, value: Int128) {
+    if ty is .Bool {
+        out.push_str(if value.is_zero() { "false" } else { "true" })
+    } else if ty is .Ptr {
+        if value.is_zero() {
+            out.push_str("null")
+        } else {
+            out.push_str("inttoptr (i64 "); out.push_u64(value.lo); out.push_str(" to ptr)")
+        }
+    } else if ty.is_signed_int() {
+        value.push_signed_dec(mut out)
+    } else {
+        value.push_unsigned_dec(mut out)
+    }
+}
+
+/// Returns LLVM data-layout string for standard Linux/macOS x86_64/aarch64 target triples.
+pub fn data_layout_for_triple(triple: str) -> Option<str> {
+    if triple.contains("x86_64") && triple.contains("linux") {
+        return .Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    }
+    if triple.contains("x86_64") && triple.contains("darwin") {
+        return .Some("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    }
+    if triple.contains("aarch64") && triple.contains("linux") {
+        return .Some("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128")
+    }
+    if (triple.contains("aarch64") || triple.contains("arm64")) && triple.contains("darwin") {
+        return .Some("e-m:o-i64:64-i128:128-n32:64-S128")
+    }
+    .None
+}
+
+pub fn host_data_layout() -> str {
+    if std.os.target() is .MacOs {
+        "e-m:o-i64:64-i128:128-n32:64-S128"
+    } else {
+        "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+    }
+}
