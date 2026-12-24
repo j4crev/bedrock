@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
 
     /* 1. bedrock_version & bedrock_spec */
     const char *ver = bedrock_version();
-    assert(ver != NULL && strcmp(ver, "0.3.0-blood") == 0);
+    assert(ver != NULL && strcmp(ver, "0.3.3-blood") == 0);
 
     const char *spec = bedrock_spec();
     assert(spec != NULL && strstr(spec, "# Bedrock IR (`.brir`) Canonical Specification") != NULL);

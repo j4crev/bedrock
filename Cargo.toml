@@ -11,7 +11,7 @@ members = [
 exclude = ["examples/minilang"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/j4crev/bedrock"
@@ -20,9 +20,9 @@ keywords = ["compiler", "ir", "llvm", "codegen", "ssa"]
 categories = ["compilers", "development-tools"]
 
 [workspace.dependencies]
-bedrock-ir = { version = "0.3.2", path = "crates/bedrock-ir" }
-bedrock-opt = { version = "0.3.2", path = "crates/bedrock-opt" }
-bedrock-backend = { version = "0.3.2", path = "crates/bedrock-backend" }
-bedrock-sdk = { version = "0.3.2", path = "crates/bedrock-sdk" }
+bedrock-ir = { version = "0.3.3", path = "crates/bedrock-ir" }
+bedrock-opt = { version = "0.3.3", path = "crates/bedrock-opt" }
+bedrock-backend = { version = "0.3.3", path = "crates/bedrock-backend" }
+bedrock-sdk = { version = "0.3.3", path = "crates/bedrock-sdk" }
 
 thiserror = "2"

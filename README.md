@@ -10,7 +10,7 @@ A toolkit for building and maintaining compiled native languages. Bedrock provid
 
 ## Benchmarks
 
-Head-to-head against algorithmically identical C baselines compiled with the **same `clang` backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.3.2`, best of 5):
+Head-to-head against algorithmically identical C baselines compiled with the **same `clang` backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.3.3`, best of 5):
 
 | Benchmark | Bedrock (`-O3 --cpu=native`) | C Baseline (`clang -O3`) | Speedup vs C |
 | :--- | ---: | ---: | ---: |

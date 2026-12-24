@@ -262,7 +262,7 @@ priv fn decode_build_options(options: Option<std.ffi.Ptr<CBuildOptions>>) -> Bui
 // ---- Direct exports matching bedrock.h ----
 
 @export("bedrock_version")
-pub fn bedrock_version() -> std.ffi.CStr { c"0.3.0-blood" }
+pub fn bedrock_version() -> std.ffi.CStr { c"0.3.3-blood" }
 
 @export("bedrock_spec")
 pub fn bedrock_spec() -> std.ffi.CStr { brir_spec_cstr() }
