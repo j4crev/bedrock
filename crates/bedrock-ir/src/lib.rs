@@ -10,6 +10,10 @@ pub mod verify;
 /// and `libbedrock`'s `bedrock_spec()`.
 pub const BRIR_SPEC: &str = include_str!("../brir-spec.md");
 
+/// Concrete frontend lowering recipes (`docs/lowering-guide.md`), embedded directly for
+/// `bedrock guide` and `bedrock spec --lowering`.
+pub const LOWERING_GUIDE: &str = include_str!("../lowering-guide.md");
+
 pub use builder::{FnBuilder, IrBuilder, ModuleBuilder};
 pub use cfg::CfgInfo;
 pub use ir::{

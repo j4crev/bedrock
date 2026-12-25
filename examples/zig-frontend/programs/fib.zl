@@ -1,0 +1,28 @@
+// Sample ZLang program: recursion, loops, conditionals, checked division, and C printf.
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn main() -> i64 {
+    let i = 0;
+    let sum = 0;
+    while i < 10 {
+        sum = sum + fib(i);
+        i = i + 1;
+    }
+    print(sum);
+    print(gcd(1071, 462));
+    return 0;
+}

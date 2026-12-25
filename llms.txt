@@ -1,0 +1,37 @@
+# bedrock
+
+> A pure-AOT compiler toolkit for building compiled native languages on Linux and macOS (`x86_64` and `aarch64`) with zero C++ `libLLVM` build dependencies. Rust frontends embed `bedrock-sdk`; non-Rust frontends emit `.brir` text for the `bedrock` CLI or embed `libbedrock` via `bedrock.h`.
+
+## Start Here (For AI Agents Building a Language)
+
+- [Agent Skill (`skills/bedrock/SKILL.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/skills/bedrock/SKILL.md): Concise workflow, integration decision tree (Rust SDK vs. CLI vs. `libbedrock`), and common LLVM-muscle-memory pitfalls.
+- [README (`README.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/README.md): Installation (`install.sh` / `cargo add bedrock-sdk`), minimal Rust and C/CLI hello-world examples, and benchmark overview.
+
+When `bedrock` is installed locally, agents can also inspect the authoritative docs offline:
+- `bedrock doctor --diagnostics=json` — verify `clang` 17+, linker, archiver, and `llvm-profdata`
+- `bedrock spec` — print the full canonical `.brir` specification (`docs/brir-spec.md`)
+- `bedrock guide` — print the frontend lowering guide (`docs/lowering-guide.md`; alias: `bedrock spec --lowering`)
+- `bedrock check - --diagnostics=json` — parse + verify `.brir` from stdin in one pass with spans and `fix_hint`s
+
+## Core Documentation
+
+- [Bedrock IR Specification (`docs/brir-spec.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/docs/brir-spec.md): Complete syntax, type system, instructions, UB contracts, terminators, CLI flags, and SDK/C-API summary.
+- [Frontend Lowering Guide (`docs/lowering-guide.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/docs/lowering-guide.md): Concrete recipes for control flow, SSA/stack locals, structs, tagged enums, slices, closures/vtables, multi-module builds, C FFI, optimization hints, LTO/PGO, scalable SIMD, inline asm, and fast CLI/TUI output.
+- [Optimizations Reference (`docs/optimizations.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/docs/optimizations.md): High-level `bedrock-opt` passes (SoA lowering, stream fusion, auto-SIMD, scoped regions, bounds-check elimination, loop-invariant div/rem strength reduction, bounded self-recursive inlining).
+- [Architecture & Design (`DESIGN.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/DESIGN.md): Crate architecture and design rationale.
+
+## SDK & C API Entrypoints
+
+- [C99 / C++17 Header (`crates/bedrock-capi/include/bedrock.h`)](https://raw.githubusercontent.com/j4crev/bedrock/main/crates/bedrock-capi/include/bedrock.h): Embeddable `libbedrock` API (`bedrock_check`, `bedrock_emit_ir`, `bedrock_emit_llvm`, `bedrock_build`, `bedrock_c_layout`, `bedrock_c_lower_sig`, `bedrock_c_emit_extern_wrapper`, `bedrock_c_emit_export_wrapper`).
+- [Rust SDK Entrypoint (`crates/bedrock-sdk/src/lib.rs`)](https://raw.githubusercontent.com/j4crev/bedrock/main/crates/bedrock-sdk/src/lib.rs): Single-crate Rust API re-exporting `bedrock-ir`, `bedrock-opt`, `bedrock-backend`, `LayoutEngine`, `c_abi`, diagnostics, and build driver.
+
+## Reference Frontends & Examples
+
+- [MiniLang — Rust Reference Compiler (`examples/minilang/README.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/examples/minilang/README.md): Full multi-file language frontend in Rust using `bedrock-sdk` (structs, enums/`match`, generics, DWARF `-g`, C FFI, incremental builds).
+- [Zig Reference Frontend (`examples/zig-frontend/README.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/examples/zig-frontend/README.md): Minimal non-Rust compiler in Zig showing lexing, parsing, `.brir` emission, `bedrock check --diagnostics=json`, CLI compilation, and in-process `libbedrock` embedding via `@cImport("bedrock.h")`.
+- [RefLang Full-Stack SDK Tests (`crates/bedrock-sdk/tests/reflang.rs`)](https://raw.githubusercontent.com/j4crev/bedrock/main/crates/bedrock-sdk/tests/reflang.rs): End-to-end Rust SDK lowering patterns (closures, arenas, atomics/threads, C struct FFI, ThinLTO, DWARF).
+- [Standalone `.brir` Examples (`examples/README.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/examples/README.md): SoA, fused streams, auto-SIMD, wide SIMD, and benchmark programs.
+
+## Optional (Contributing to Bedrock Itself)
+
+- [Contributor Guide (`AGENTS.md`)](https://raw.githubusercontent.com/j4crev/bedrock/main/AGENTS.md): Workspace invariants, verification commands, `blood-port/` parity, and commit conventions for modifying `bedrock` itself.

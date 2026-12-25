@@ -276,7 +276,8 @@ Every basic block must end with exactly one terminator (any terminator may carry
 
 ```bash
 bedrock doctor [--diagnostics=json]                               # Check host target & clang/linker/ar toolchain
-bedrock spec                                                      # Print this specification
+bedrock spec [--lowering]                                         # Print this specification (or `--lowering` for lowering guide)
+bedrock guide                                                     # Print the frontend lowering guide (`docs/lowering-guide.md`)
 bedrock --version                                                 # Print bedrock version (`-V`)
 bedrock check a.brir b.brir --diagnostics=json                    # Multi-module + cross-module ABI verification (single-pass recovery)
 bedrock check - < prog.brir                                       # Verify from stdin

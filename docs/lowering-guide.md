@@ -1,6 +1,6 @@
 # Bedrock Lowering Guide
 
-Concrete recipes for lowering common language constructs into Bedrock IR (`.brir`) or via the Rust `bedrock-sdk` SDK. For the complete instruction and syntax reference, see [docs/brir-spec.md](brir-spec.md) (or run `bedrock spec`).
+Concrete recipes for lowering common language constructs into Bedrock IR (`.brir`) or via the Rust `bedrock-sdk` SDK. You can print this guide anytime with `bedrock guide` (or `bedrock spec --lowering`). For the complete instruction and syntax reference, see [docs/brir-spec.md](brir-spec.md) (or run `bedrock spec`).
 
 ---
 
@@ -654,4 +654,4 @@ For CLI tools, log emitters, and interactive TUIs, I/O latency is almost always 
    - **CLI:** Run `bedrock check ... --diagnostics=json` (or `bedrock_check` in `libbedrock`) to get all parser, type, dominance, and link errors in a single pass with spans and `fix_hint`s.
    - **Rust SDK:** Call `module.verify()` to catch IR bugs before codegen, `module.to_string()` (or `format_module(&module)`) to inspect canonical `.brir` text, and `compile_and_run_captured(&module, &cfg, &[])` in integration tests to capture exit status, stdout, and stderr.
 3. Run `bedrock opt file.brir --dump-passes` to watch every high-level lowering pass (SoA, stream fusion, regions, bounds-check elimination) transform your IR step by step.
-4. For a complete standalone Rust compiler example (`cargo run --manifest-path examples/minilang/Cargo.toml -- run examples/minilang/programs/geometry.ml`), see [examples/minilang/](../examples/minilang/README.md); for a full-stack reference compiler test suite (generics, tagged enums, closures, arenas, atomic RC + threads, C struct FFI, ThinLTO, and DWARF), see [crates/bedrock-sdk/tests/reflang.rs](../crates/bedrock-sdk/tests/reflang.rs).
+4. For a complete standalone Rust compiler example (`cargo run --manifest-path examples/minilang/Cargo.toml -- run examples/minilang/programs/geometry.ml`), see [examples/minilang/](../examples/minilang/README.md); for a minimal non-Rust reference frontend in Zig (emitting `.brir` and compiling via the `bedrock` CLI or in-process `libbedrock`), see [examples/zig-frontend/](../examples/zig-frontend/README.md); for a full-stack reference compiler test suite (generics, tagged enums, closures, arenas, atomic RC + threads, C struct FFI, ThinLTO, and DWARF), see [crates/bedrock-sdk/tests/reflang.rs](../crates/bedrock-sdk/tests/reflang.rs).

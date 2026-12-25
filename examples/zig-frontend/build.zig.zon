@@ -1,0 +1,13 @@
+.{
+    .name = .zig_frontend,
+    .version = "0.1.0",
+    .fingerprint = 0xa9d2571ca108c357,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "programs",
+        "README.md",
+    },
+}

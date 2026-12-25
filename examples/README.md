@@ -2,11 +2,15 @@
 
 This directory contains three sets of examples covering the Rust SDK, raw `.brir` IR, and performance benchmarks:
 
-## 1. Standalone Compiled Language (`minilang/`)
+## 1. Standalone Compiled Languages (`minilang/` & `zig-frontend/`)
 
-- [`minilang/`](minilang/README.md) — A complete standalone compiler (`minilangc`) built on `bedrock-sdk` with structs, composite DWARF debug info (`-g`), tagged enums and `match`, `linkonce` monomorphized generics, checked integer division, multi-file incremental `.o` builds, ThinLTO, and C FFI:
+- [`minilang/`](minilang/README.md) — A complete standalone Rust compiler (`minilangc`) built on `bedrock-sdk` with structs, composite DWARF debug info (`-g`), tagged enums and `match`, `linkonce` monomorphized generics, checked integer division, multi-file incremental `.o` builds, ThinLTO, and C FFI:
   ```sh
   cargo run --manifest-path examples/minilang/Cargo.toml -- run examples/minilang/programs/geometry.ml
+  ```
+- [`zig-frontend/`](zig-frontend/README.md) — A minimal non-Rust reference compiler (`zlangc` / `zlangc-embed`) written in Zig showing `.brir` emission, stdin `bedrock check`/`build`/`run`, and in-process `libbedrock.a` embedding via `bedrock.h`:
+  ```sh
+  cd examples/zig-frontend && zig build run -- run programs/fib.zl
   ```
 
 ## 2. Standalone `.brir` IR Programs

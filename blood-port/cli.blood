@@ -84,16 +84,33 @@ priv fn parse_lto_mode(val: str) -> Option<LtoMode> {
     .None
 }
 
-/// Complete Bedrock CLI (`spec`, `doctor`, `check`, `emit-ir`, `emit-llvm`, `build`, `pgo-merge`).
+/// Complete Bedrock CLI (`spec`, `guide`, `doctor`, `check`, `emit-ir`, `emit-llvm`, `build`, `pgo-merge`).
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("usage: bedrock <spec|doctor|check|emit-ir|emit-llvm|build|pgo-merge> [files...] [flags]")
+        std.sys.Stdio.eprintln("usage: bedrock <spec|guide|doctor|check|emit-ir|emit-llvm|build|pgo-merge> [files...] [flags]")
         return 2u8
     }
     let sub = args[0]
 
     if sub == "spec" {
+        if args.len() > 1 {
+            if args.len() == 2 && args[1] == "--lowering" {
+                write_stdout_line(LOWERING_GUIDE)
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("error [E_CLI]: unknown argument `${args[1]}` for `bedrock spec` (expected optional `--lowering`)")
+            return 1u8
+        }
         write_stdout_line(BRIR_SPEC)
+        return 0u8
+    }
+
+    if sub == "guide" {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("error [E_CLI]: unexpected argument `${args[1]}` for `bedrock guide`")
+            return 1u8
+        }
+        write_stdout_line(LOWERING_GUIDE)
         return 0u8
     }
 

@@ -2963,3 +2963,44 @@ fn @main() -> i32 {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn cli_spec_and_guide_embed_docs() {
+    let spec_out = Command::new(bedrock_bin()).args(["spec"]).output().unwrap();
+    assert!(spec_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&spec_out.stdout),
+        bedrock_ir::BRIR_SPEC
+    );
+
+    let guide_out = Command::new(bedrock_bin())
+        .args(["guide"])
+        .output()
+        .unwrap();
+    assert!(guide_out.status.success());
+    let guide_txt = String::from_utf8_lossy(&guide_out.stdout);
+    assert_eq!(guide_txt, bedrock_ir::LOWERING_GUIDE);
+    assert!(guide_txt.contains("# Bedrock Lowering Guide"));
+
+    let alias_out = Command::new(bedrock_bin())
+        .args(["spec", "--lowering"])
+        .output()
+        .unwrap();
+    assert!(alias_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&alias_out.stdout),
+        bedrock_ir::LOWERING_GUIDE
+    );
+
+    let bad_spec = Command::new(bedrock_bin())
+        .args(["spec", "--unknown"])
+        .output()
+        .unwrap();
+    assert!(!bad_spec.status.success());
+
+    let bad_guide = Command::new(bedrock_bin())
+        .args(["guide", "extra"])
+        .output()
+        .unwrap();
+    assert!(!bad_guide.status.success());
+}

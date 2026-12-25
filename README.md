@@ -182,7 +182,12 @@ bedrock check hello.brir --diagnostics=json   # verify IR with structured diagno
 bedrock opt hello.brir --dump-passes          # inspect IR after every optimization pass
 bedrock emit-llvm hello.brir                  # inspect generated LLVM IR
 bedrock spec                                  # print the full .brir specification
+bedrock guide                                 # print the frontend lowering guide
 ```
+
+### Building with an AI Agent
+
+Point your coding agent at [`skills/bedrock/SKILL.md`](skills/bedrock/SKILL.md) (standard Agent Skill) or [`llms.txt`](llms.txt) for a low-token map of the IR spec, lowering recipes, C API header, reference compilers, and common LLVM-to-Bedrock pitfalls. With `bedrock` installed locally, agents can also run `bedrock spec`, `bedrock guide`, and `bedrock check - --diagnostics=json` offline.
 
 ### Next Steps
 
@@ -190,6 +195,7 @@ bedrock spec                                  # print the full .brir specificati
   ```sh
   cargo run --manifest-path examples/minilang/Cargo.toml -- run examples/minilang/programs/geometry.ml
   ```
+- Explore the [Zig reference frontend](examples/zig-frontend/README.md) (`examples/zig-frontend/`) — a minimal non-Rust compiler demonstrating `.brir` emission, stdin `bedrock check`/`build`/`run`, and in-process `libbedrock.a` embedding via `bedrock.h`.
 - Follow the lowering recipes in [docs/lowering-guide.md](docs/lowering-guide.md) (loops, structs, tagged enums, closures/vtables, slices, multi-module builds, optimization hints, Full LTO/PGO, scalable SIMD, and inline assembly).
 - Read the full IR reference in [docs/brir-spec.md](docs/brir-spec.md) (or run `bedrock spec`).
 - Explore the `.brir` programs in [examples/](examples/) for Struct-of-Arrays, fused streams, and SIMD pipelines.

@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use bedrock_ir::BRIR_SPEC;
+use bedrock_ir::{BRIR_SPEC, LOWERING_GUIDE};
 use bedrock_sdk::backend::{
     clang_major_version, clang_version_string, find_clang, find_llvm_profdata,
 };
@@ -39,7 +39,8 @@ fn usage() -> &'static str {
                    [--linker=<lld|mold|name>] [--cache-dir=<dir>]\n              \
                    [-L <dir>...] [-l <lib>...] [-Wl,<arg>...] [-- <args...>]\n  \
        bedrock doctor [--diagnostics=json]\n  \
-       bedrock spec\n  \
+       bedrock spec [--lowering]\n  \
+       bedrock guide\n  \
        bedrock --version | -V\n\n\
      Run `bedrock <subcommand> --help` for subcommand details.\n"
 }
@@ -91,8 +92,13 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
              Checks host target and external native toolchain availability (`clang` 17+, `lld`/`mold`, `llvm-ar`/`ar`).\n",
         ),
         "spec" => Some(
-            "USAGE:\n  bedrock spec\n\n\
-             Prints the full canonical Bedrock IR (`.brir`) specification to stdout.\n",
+            "USAGE:\n  bedrock spec [--lowering]\n\n\
+             Prints the full canonical Bedrock IR (`.brir`) specification to stdout.\n\
+             Pass `--lowering` to print the frontend lowering guide (`bedrock guide`).\n",
+        ),
+        "guide" => Some(
+            "USAGE:\n  bedrock guide\n\n\
+             Prints the Bedrock frontend lowering guide (`docs/lowering-guide.md`) to stdout.\n",
         ),
         "version" => Some("USAGE:\n  bedrock version | bedrock --version | bedrock -V\n"),
         _ => None,
@@ -692,7 +698,33 @@ fn run_cli(args: &[String], json_mode: bool) -> Result<(), CliError> {
         }
         "doctor" => run_doctor(args, json_mode),
         "spec" => {
-            print!("{BRIR_SPEC}");
+            let mut lowering = false;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--lowering" => lowering = true,
+                    other => {
+                        return Err(CliError::simple(
+                            "E_CLI",
+                            format!("unknown argument `{other}` for `bedrock spec` (expected optional `--lowering`)"),
+                        ));
+                    }
+                }
+            }
+            if lowering {
+                print!("{LOWERING_GUIDE}");
+            } else {
+                print!("{BRIR_SPEC}");
+            }
+            Ok(())
+        }
+        "guide" => {
+            if args.len() > 1 {
+                return Err(CliError::simple(
+                    "E_CLI",
+                    format!("unexpected argument `{}` for `bedrock guide`", args[1]),
+                ));
+            }
+            print!("{LOWERING_GUIDE}");
             Ok(())
         }
         "check" => {
