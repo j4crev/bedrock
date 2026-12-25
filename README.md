@@ -1,16 +1,16 @@
 # bedrock
 
-A toolkit for building and maintaining compiled native languages. Bedrock provides the compiler infrastructure you'd otherwise have to write yourself—whether you're starting a new language, taking an existing one native, or offloading backend plumbing so you can focus on your frontend.
+A toolkit for building and maintaining compiled native languages. Bedrock provides the compiler infrastructure you'd otherwise have to write yourself.
 
-- **Focus only on your frontend:** Bedrock handles SSA construction, struct/enum layout, DWARF debug info, and incremental builds in one Rust crate so you can ship your language much faster.
-- **Get LLVM performance without the LLVM headache:** Compile to fast, standalone native binaries on Linux and macOS (with Thin/Full LTO, PGO, TBAA, loop hints, scalable SIMD, and inline asm) with zero C++ `libLLVM` build dependencies and zero hidden runtime overhead.
+- **Focus only on your frontend:** Bedrock handles the backend so you can ship your language much faster.
+- **Get LLVM performance without the LLVM headache:** Compile to fast, standalone native binaries on Linux and macOS, with zero C++ libLLVM build dependencies and zero hidden runtime overhead.
 - **Go beyond what LLVM can infer:** Built-in IR primitives give your language high-level speed and safety without writing custom optimization passes yourself.
-- **Interop with C out of the box:** Call and export real C libraries—including structs, unions, and variadics—without writing C wrapper shims.
+- **Interop with C out of the box:** Call and export real C libraries without writing C wrapper shims.
 - **Debug and iterate faster:** A compact, readable IR with strict verification and actionable JSON diagnostics catches lowering mistakes immediately instead of failing deep in native codegen.
 
 ## Benchmarks
 
-Head-to-head against algorithmically identical C baselines compiled with the **same `clang` backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.3.3`, best of 5):
+Head-to-head against algorithmically identical C baselines compiled with the **same clang backend** (`-O3 -march=native`; Linux `x86_64`, AMD EPYC 9354P, `clang 19.1.7`, Bedrock `0.3.3`):
 
 | Benchmark | Bedrock (`-O3 --cpu=native`) | C Baseline (`clang -O3`) | Speedup vs C |
 | :--- | ---: | ---: | ---: |
@@ -42,26 +42,18 @@ See [examples/benchmarks/README.md](examples/benchmarks/README.md#third-party-su
 
 Bedrock targets **Linux and macOS** (`x86_64` and `aarch64`) and requires `clang` 17+ on your `PATH`.
 
-### CLI & `libbedrock` (C static/shared library + header)
+### CLI & libbedrock
+
+This downloads the prebuilt release archive for your platform into `~/.local` by default. If you already have Cargo, you can also install just the CLI with `cargo install bedrock-cli`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/j4crev/bedrock/main/install.sh | sh
 ```
 
-This downloads the prebuilt release archive for your platform (`bedrock` CLI, `libbedrock.a`/`.so`/`.dylib`, and `bedrock.h`) into `~/.local` by default. If you already have Cargo, you can also install just the CLI with `cargo install bedrock-cli`.
-
-Verify your native toolchain (`clang`, linker, archiver, and optional `llvm-profdata`) with:
+Verify your native toolchain with:
 
 ```sh
 bedrock doctor
-```
-
-### Rust library
-
-For Rust-hosted language frontends, add the single `bedrock-sdk` crate:
-
-```sh
-cargo add bedrock-sdk
 ```
 
 ## Getting Started
@@ -70,7 +62,11 @@ Pick the integration that matches the language your compiler frontend is written
 
 ### 1. Rust frontend
 
-Walk your typed AST and build IR directly in Rust with `ModuleBuilder` / `IrBuilder` (using `IrBuilder`'s integrated SSA for locals via `declare_named_var`/`def_var`/`use_var`, plus `LayoutEngine` and `c_abi` when you need structs/enums or C FFI), then compile and link in-process:
+```sh
+cargo add bedrock-sdk
+```
+
+Walk your typed AST and build IR directly in Rust, then compile and link in-process:
 
 ```rust
 use std::path::Path;
@@ -107,11 +103,9 @@ fn main() {
 }
 ```
 
-> `bedrock_sdk::ir` re-exports the entire `bedrock-ir` API (`ModuleBuilder`, `IrBuilder`, `Type`, `ValueId`, `FuncId`, `ExternId`, `Callee`, etc.), so Rust frontends only need the single `bedrock-sdk` dependency.
-
 ### 2. Non-Rust frontend
 
-If your compiler is written in C, C++, Go, Zig, Python, Swift, or another language, lower your AST into Bedrock IR (`.brir`) text—for example:
+If your compiler is written in C, C++, Go, Zig, Python, Swift, or another language, lower your AST into Bedrock IR (`.brir`) text (`hello.brir`):
 
 ```brir
 data @msg = "Hello from Bedrock!\0"
@@ -126,7 +120,15 @@ fn @main() -> i32 {
 }
 ```
 
-Then compile it either **in-process via `libbedrock`** (linking `libbedrock.a`/`.so`/`.dylib` with [crates/bedrock-capi/include/bedrock.h](crates/bedrock-capi/include/bedrock.h) so your users never need a separate `bedrock` binary):
+Compile it by invoking the **`bedrock` CLI** directly (from a file or stdin `-`):
+
+```sh
+bedrock run hello.brir                  # compile & run immediately
+bedrock build hello.brir -o hello       # build a standalone native executable
+./hello
+```
+
+Or embed **`libbedrock`** in-process (`host.c`):
 
 ```c
 #include <stdio.h>
@@ -158,22 +160,16 @@ int main(void) {
 }
 ```
 
-Compile and link `host.c` against `libbedrock.a` (or link dynamically with `-L"$HOME/.local/lib" -lbedrock`):
+Compile and link `host.c` against `libbedrock` (installed in `~/.local`):
 
 ```sh
-# Linux (omit -ldl on macOS)
+# Static link (Linux; omit -ldl on macOS)
 clang -std=c99 host.c -I"$HOME/.local/include" "$HOME/.local/lib/libbedrock.a" -lpthread -ldl -lm -o my_compiler
+
+# Or dynamic link (Linux & macOS)
+clang -std=c99 host.c -I"$HOME/.local/include" -L"$HOME/.local/lib" -Wl,-rpath,"$HOME/.local/lib" -lbedrock -o my_compiler
+
 ./my_compiler && ./hello
-```
-
-> `bedrock.h` also exposes `bedrock_c_layout`, `bedrock_c_lower_sig`, `bedrock_c_emit_extern_wrapper`, and `bedrock_c_emit_export_wrapper` so non-Rust frontends get target-accurate struct/enum layouts and zero-shim C FFI wrappers without hand-coding SysV64/AAPCS64 ABI rules.
-
-Or invoke the **`bedrock` CLI** directly (from a file or stdin `-`):
-
-```sh
-bedrock run hello.brir                  # compile & run immediately
-bedrock build hello.brir -o hello       # build a standalone native executable
-./hello
 ```
 
 ### 3. Debugging & inspecting IR (`bedrock` CLI)
