@@ -492,7 +492,16 @@ priv fn c_emit_extern_wrapper_impl(
     let vs: Option<str> = if variadic_arg_specs is .Some(v) {
         .Some(try { read_c_bytes(v, 0)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) })
     } else { .None }
-    let brir = try { emit_c_extern_wrapper_brir(cabi, wn, cs, ps, rs, vs)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    let brir = try {
+        emit_c_extern_wrapper_brir(CExternWrapperSpec {
+            abi: cabi,
+            wrapper_name: wn,
+            c_symbol: cs,
+            params_spec: ps,
+            ret_spec: rs,
+            variadic_specs: vs,
+        })?
+    } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
     write_out_or_oom(out_brir, brir)?
 }
 
@@ -528,7 +537,15 @@ priv fn c_emit_export_wrapper_impl(
     let inf = require_c_str(internal_fn_name, "internal_fn_name")?
     let ps = opt_c_str_or_empty(params_spec)?
     let rs = opt_c_str_or_empty(ret_spec)?
-    let brir = try { emit_c_export_wrapper_brir(cabi, es, inf, ps, rs)? } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
+    let brir = try {
+        emit_c_export_wrapper_brir(CExportWrapperSpec {
+            abi: cabi,
+            export_c_symbol: es,
+            internal_fn_name: inf,
+            params_spec: ps,
+            ret_spec: rs,
+        })?
+    } catch { IrError { code, message, span } => fail capi_from_ir("<capi>", STATUS_ERR_INVALID_ARG, IrError { code, message, span }) }
     write_out_or_oom(out_brir, brir)?
 }
 

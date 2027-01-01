@@ -1,6 +1,6 @@
 # `bedrock` Blood Port
 
-Full-stack port of the Bedrock compiler toolkit from Rust to **Blood `0.0.21`** on branch `blood-port` (keeping the existing Rust workspace completely untouched).
+Full-stack port of the Bedrock compiler toolkit from Rust to **Blood `0.0.30`** on branch `blood-port` (keeping the existing Rust workspace completely untouched).
 
 ## Ported Architecture
 
@@ -18,7 +18,7 @@ Full-stack port of the Bedrock compiler toolkit from Rust to **Blood `0.0.21`** 
 | `diagnostics.blood`, `driver.blood` | `bedrock-sdk/src/{diagnostics,driver}.rs` | `@derive(std.Json)` diagnostics, parallel multi-module compilation (`std.sys.run_batch`), content-hashed incremental `.o` cache, LTO, PGO (`merge_pgo_profiles`), target triple/CPU/features, linker selection |
 | `spec.blood`, `cli.blood` | `bedrock-cli/src/main.rs` | Embedded `docs/brir-spec.md` + full CLI (`spec`, `doctor`, `check`, `emit-ir`, `emit-llvm`, `build`, `pgo-merge`) |
 | `capi.blood`, `capi_shim.c` | `bedrock-capi/src/lib.rs` | **All 12 `crates/bedrock-capi/include/bedrock.h` entrypoints** with C99 trap-firewall shim translating Blood traps (`0` + `blood_cdylib_last_trap() != 0`) into `BEDROCK_ERR_INTERNAL` (`6`) |
-| `bedrock_tests.blood`, `full_suite_tests.blood`, `tests/c_harness.c` | Workspace test suites | 15 Blood tests (unit, `std.Tape` property tests, `MemFs`, live `clang` e2e) + strict C99 & C++17 harness covering all 12 `bedrock.h` APIs |
+| `bedrock_tests.blood`, `full_suite_tests.blood`, `tests/c_harness.c` | Workspace test suites | 25 Blood tests (unit, `std.Tape` property tests, `MemFs`, live `clang` e2e) + strict C99 & C++17 harness covering all 12 `bedrock.h` APIs |
 
 ## Running
 
@@ -26,7 +26,7 @@ Full-stack port of the Bedrock compiler toolkit from Rust to **Blood `0.0.21`** 
 export PATH="$HOME/.blood/bin:$PATH"
 cd blood-port
 
-blood check && blood test && blood lint
+blood check && blood lint --offline && blood test
 
 # Build native CLI binary
 blood build bedrock.main -o build/bedrock-blood

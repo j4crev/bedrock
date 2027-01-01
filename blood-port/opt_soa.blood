@@ -1291,7 +1291,7 @@ pub fn lower_streams_module(mut m: Module) {
                     })
                 }
                 .StreamFindAny { needles, .. } => {
-                    let any_eq = emit_eq_any(mut m.functions[fi], cur_bb, elem_val, needles.clone(), .Bool)
+                    let any_eq = emit_eq_any(mut m.functions[fi], cur_bb, elem_val, needles, .Bool)
                     m.functions[fi].set_term(cur_bb, .BrIf {
                         cond: any_eq,
                         then_target: BranchTarget { block: cont_bb, args: [idx_param] },

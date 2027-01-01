@@ -10,9 +10,8 @@ Package {
             "bedrock_*",
             "blood_bedrock_*",
         ]
-        common: Link {
-            c_sources: ["capi_shim.c"]
-            c_flags: ["-std=c99", "-Wall", "-Wextra"]
-        }
+        links: [
+            Link { c_sources: ["capi_shim.c"], c_flags: ["-std=c99", "-Wall", "-Wextra"] }
+        ]
     }
 }
