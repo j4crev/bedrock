@@ -4,13 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS CI jobs (10x Actions minute multiplier)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +26,7 @@ jobs:
   lint:
     name: Format & Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,16 +55,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Test (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux x86_64
-            os: ubuntu-latest
-          - name: macOS aarch64
-            os: macos-latest
+    name: Test (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -66,7 +67,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install clang, lld & llvm (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm
@@ -95,7 +95,6 @@ jobs:
         run: cargo test --workspace
 
       - name: Run C API static-link test under ASan/UBSan (Linux)
-        if: runner.os == 'Linux'
         env:
           BEDROCK_CAPI_SANITIZERS: "1"
         run: cargo test -p bedrock-capi --test c_static_link
@@ -116,9 +115,64 @@ jobs:
             ./target/release/bedrock check "$f"
           done
 
+  test-macos:
+    name: Test (macOS aarch64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_macos != false) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-macos'))
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Run workspace tests (debug, warnings as errors)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+      - name: Run workspace tests (release)
+        run: cargo test --workspace --release
+
+      - name: Run standalone MiniLang showcase tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path examples/minilang/Cargo.toml
+
+      - name: Verify all .brir examples
+        run: |
+          set -euo pipefail
+          for f in examples/*.brir examples/benchmarks/*.brir; do
+            echo "Checking $f"
+            ./target/release/bedrock check "$f"
+          done
+
   clang-17-floor:
     name: Clang 17 Floor (Linux x86_64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
