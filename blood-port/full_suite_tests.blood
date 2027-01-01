@@ -360,10 +360,22 @@ test "LayoutEngine and c_abi match SysV64 and AAPCS64 ABI rules" {
     assert sig_arm.contains("\"mode\":\"indirect_copy\"")
 
     // Wrapper generation produces verified .brir
-    let w_ext = emit_c_extern_wrapper_brir(.SysV64, "call_pt", "c_sum_pt", "struct { i32, i32 }", "i64", .None)?
+    let w_ext = emit_c_extern_wrapper_brir(CExternWrapperSpec {
+        abi: .SysV64,
+        wrapper_name: "call_pt",
+        c_symbol: "c_sum_pt",
+        params_spec: "struct { i32, i32 }",
+        ret_spec: "i64",
+    })?
     assert w_ext.contains("export fn @call_pt(") && w_ext.contains("extern fn @__c_c_sum_pt")
 
-    let w_exp = emit_c_export_wrapper_brir(.SysV64, "c_make_pt", "internal_make_pt", "i64, i64", "struct { i64, i64 }")?
+    let w_exp = emit_c_export_wrapper_brir(CExportWrapperSpec {
+        abi: .SysV64,
+        export_c_symbol: "c_make_pt",
+        internal_fn_name: "internal_make_pt",
+        params_spec: "i64, i64",
+        ret_spec: "struct { i64, i64 }",
+    })?
     assert w_exp.contains("export fn @c_make_pt(") && w_exp.contains("extern fn @internal_make_pt")
 }
 
@@ -607,7 +619,13 @@ test "security: Blood blocks LLVM IR, .brir, linker, and target injection" {
 
     // 5. C-ABI wrapper .brir injection via crafted wrapper_name / c_symbol rejected.
     let bad_wrap = try {
-        let _ = emit_c_extern_wrapper_brir(.SysV64, "ok() -> void { entry: ret }\nexport fn @pwn", "puts", "ptr", "i32", .None)?
+        let _ = emit_c_extern_wrapper_brir(CExternWrapperSpec {
+            abi: .SysV64,
+            wrapper_name: "ok() -> void { entry: ret }\nexport fn @pwn",
+            c_symbol: "puts",
+            params_spec: "ptr",
+            ret_spec: "i32",
+        })?
         false
     } catch { IrError { .. } => true }
     assert bad_wrap
@@ -617,12 +635,24 @@ test "security: Blood blocks LLVM IR, .brir, linker, and target injection" {
     assert dos_json.contains("\"params\"")
 
     // 7. AAPCS64 f32 HFA uses 4-byte stride (not 8-byte OOB) and small structs use staging buffer.
-    let hfa_brir = emit_c_extern_wrapper_brir(.Aapcs64, "call_hfa", "c_hfa", "struct { f32, f32, f32, f32 }", "void", .None)?
+    let hfa_brir = emit_c_extern_wrapper_brir(CExternWrapperSpec {
+        abi: .Aapcs64,
+        wrapper_name: "call_hfa",
+        c_symbol: "c_hfa",
+        params_spec: "struct { f32, f32, f32, f32 }",
+        ret_spec: "void",
+    })?
     assert hfa_brir.contains("iconst u64 4")
     assert hfa_brir.contains("iconst u64 12")
     assert !hfa_brir.contains("iconst u64 24")
 
-    let small_brir = emit_c_extern_wrapper_brir(.SysV64, "call_s3", "c_s3", "struct { u8, u8, u8 }", "void", .None)?
+    let small_brir = emit_c_extern_wrapper_brir(CExternWrapperSpec {
+        abi: .SysV64,
+        wrapper_name: "call_s3",
+        c_symbol: "c_s3",
+        params_spec: "struct { u8, u8, u8 }",
+        ret_spec: "void",
+    })?
     assert small_brir.contains("memset") && small_brir.contains("memcpy")
 }
 

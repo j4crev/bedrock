@@ -820,16 +820,25 @@ priv fn emit_c_call_arg(
     }
 }
 
+/// Specification for `emit_c_extern_wrapper_brir`.
+pub struct CExternWrapperSpec {
+    pub abi: CAbi
+    pub wrapper_name: str
+    pub c_symbol: str
+    pub params_spec: str
+    pub ret_spec: str
+    pub variadic_specs: Option<str> = .None
+}
+
 /// Emits a verified `.brir` module defining `@wrapper_name` calling external C function `c_symbol`
 /// with full SysV64/AAPCS64 lowering (matching `bedrock_c_emit_extern_wrapper` in `bedrock.h`).
-pub fn emit_c_extern_wrapper_brir(
-    abi: CAbi,
-    wrapper_name: str,
-    c_symbol: str,
-    params_spec: str,
-    ret_spec: str,
-    variadic_specs: Option<str>,
-) -> str fails { IrError } {
+pub fn emit_c_extern_wrapper_brir(spec: CExternWrapperSpec) -> str fails { IrError } {
+    let abi = spec.abi
+    let wrapper_name = spec.wrapper_name
+    let c_symbol = spec.c_symbol
+    let params_spec = spec.params_spec
+    let ret_spec = spec.ret_spec
+    let variadic_specs = spec.variadic_specs
     if !is_valid_ir_ident(wrapper_name) {
         fail IrError { code: "E_INVALID_ARG", message: "invalid `wrapper_name` `$wrapper_name`", span: .None }
     }
@@ -923,15 +932,23 @@ pub fn emit_c_extern_wrapper_brir(
     format_module(m)
 }
 
+/// Specification for `emit_c_export_wrapper_brir`.
+pub struct CExportWrapperSpec {
+    pub abi: CAbi
+    pub export_c_symbol: str
+    pub internal_fn_name: str
+    pub params_spec: str
+    pub ret_spec: str
+}
+
 /// Emits a verified `.brir` module defining C-ABI exported `@export_c_symbol` forwarding to
 /// uniform Bedrock function `@internal_fn_name` (matching `bedrock_c_emit_export_wrapper`).
-pub fn emit_c_export_wrapper_brir(
-    abi: CAbi,
-    export_c_symbol: str,
-    internal_fn_name: str,
-    params_spec: str,
-    ret_spec: str,
-) -> str fails { IrError } {
+pub fn emit_c_export_wrapper_brir(spec: CExportWrapperSpec) -> str fails { IrError } {
+    let abi = spec.abi
+    let export_c_symbol = spec.export_c_symbol
+    let internal_fn_name = spec.internal_fn_name
+    let params_spec = spec.params_spec
+    let ret_spec = spec.ret_spec
     if !is_valid_c_symbol(export_c_symbol) {
         fail IrError { code: "E_INVALID_ARG", message: "invalid `export_c_symbol` `$export_c_symbol`", span: .None }
     }
